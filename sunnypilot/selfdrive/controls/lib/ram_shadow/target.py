@@ -83,6 +83,7 @@ class ShadowInputs:
   lead_a: float = 0.             # aLeadK
   lead_prob: float = 0.          # radarState modelProb
   model_lead_prob: float = 0.    # modelV2.leadsV3[0].prob
+  model_lead_v0: float = 0.      # leadsV3[0].v at t = 0
   model_lead_v2: float = 0.      # leadsV3[0].v at t = 2 s
 
   lp_source_is_cruise: bool = True
@@ -187,8 +188,10 @@ class ShadowPolicy:
       d.v_lead_filt = self._v_lead_filt.update(inp.lead_v_lead, inp.dt)
       d.closing = self._closing_filt.update(-inp.lead_v_rel, inp.dt)
       d.time_gap = inp.lead_d_rel / max(inp.v_ego, 1.0)
-      if inp.model_lead_prob >= C.LEAD_PROB_MIN and inp.model_lead_v2 > 0.:
-        d.v_lead_pred2 = inp.model_lead_v2
+      # Predicted lead speed 2 s out: the model's own predicted change applied to the filtered current lead speed.
+      # The model's absolute lead speed carries a bias of up to ~0.8 m/s against radar; its delta does not.
+      if inp.model_lead_prob >= C.LEAD_PROB_MIN and inp.model_lead_v0 > 0. and inp.model_lead_v2 >= 0.:
+        d.v_lead_pred2 = max(0., d.v_lead_filt + (inp.model_lead_v2 - inp.model_lead_v0))
       else:
         d.v_lead_pred2 = d.v_lead_filt
       d.v_flow = min(inp.v_ego, d.v_lead_filt)
@@ -221,7 +224,7 @@ class ShadowPolicy:
       return Reason.coastClosing
     if inp.lead_a <= -C.COAST_LEAD_DECEL_MS2 and inp.lead_prob >= C.COAST_PROB_MIN:
       return Reason.coastLeadDecel
-    if (inp.v_ego - d.v_lead_pred2) >= C.COAST_PRED_GAP_MS:
+    if (d.v_lead_filt - d.v_lead_pred2) >= C.COAST_PRED_DROP_MS:
       return Reason.coastPredicted
     return Reason.none
 

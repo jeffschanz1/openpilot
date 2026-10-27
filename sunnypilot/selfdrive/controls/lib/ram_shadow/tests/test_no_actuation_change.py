@@ -46,7 +46,6 @@ def _plan_sp_dict_and_bytes(lpsp_bytes):
 
 def _icbm_trace(lpsp_bytes_list):
   """Run the ICBM controller over the longitudinalPlanSP stream with a fixed, matching carState/carControl."""
-  from cereal import car
   CP = H.make_cp()
   CP_SP = H.make_cp_sp(pcm_cruise_speed=False)   # ICBM only runs when pcmCruiseSpeed is false
   icbm = IntelligentCruiseButtonManagement(CP, CP_SP)
@@ -133,7 +132,7 @@ def test_longitudinal_plan_identical(runs, other):
   a = runs["active"][1]
   b = runs[other][1]
   assert len(a) == len(b) == N_CYCLES
-  for i, ((lp_a, _), (lp_b, _)) in enumerate(zip(a, b)):
+  for i, ((lp_a, _), (lp_b, _)) in enumerate(zip(a, b, strict=False)):
     assert _plan_dict(lp_a) == _plan_dict(lp_b), f"longitudinalPlan differs at cycle {i} (active vs {other})"
 
 
@@ -141,7 +140,7 @@ def test_longitudinal_plan_identical(runs, other):
 def test_longitudinal_plan_sp_identical_outside_shadow(runs, other):
   a = runs["active"][1]
   b = runs[other][1]
-  for i, ((_, sp_a), (_, sp_b)) in enumerate(zip(a, b)):
+  for i, ((_, sp_a), (_, sp_b)) in enumerate(zip(a, b, strict=False)):
     va, da, ca, _ = _plan_sp_dict_and_bytes(sp_a)
     vb, db, cb, _ = _plan_sp_dict_and_bytes(sp_b)
     assert va == vb

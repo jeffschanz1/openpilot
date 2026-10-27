@@ -35,7 +35,7 @@ def test_cadence_two_on_three_off_four_per_second():
   outs = run(s, 40, target=50)   # 20 taps needed, 2 s window
   starts = [i for i, o in enumerate(outs) if o.press_started]
   assert starts[:5] == [0, 5, 10, 15, 20]
-  assert all(b - a == 5 for a, b in zip(starts, starts[1:]))
+  assert all(b - a == 5 for a, b in zip(starts, starts[1:], strict=False))
   # at most TAPS_PER_SECOND_MAX taps started in any trailing second
   assert max(o.taps_last_second for o in outs) <= C.TAPS_PER_SECOND_MAX
   # 2 s at 4 taps/s -> 8 taps landed (minus latency on the last)
@@ -56,7 +56,7 @@ def test_press_never_exceeds_max_and_gap_respected():
   # gaps between presses are at least TAP_GAP_S
   starts = [i for i, o in enumerate(outs) if o.press_started]
   ends = [i for i in range(1, len(outs)) if outs[i - 1].press_active and not outs[i].press_active]
-  for e, nxt in zip(ends, [st for st in starts if st > ends[0]]):
+  for e, nxt in zip(ends, [st for st in starts if st > ends[0]], strict=False):
     assert (nxt - e) * DT >= C.TAP_GAP_S - 1e-9
 
 

@@ -1,5 +1,4 @@
 """Scenario tests for the pure shadow policy (target.py) with the virtual tap scheduler in the loop."""
-import pytest
 
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import constants as C
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.target import State, Reason, ShadowPolicy, ShadowInputs
@@ -165,7 +164,7 @@ class TestEarlyCoast:
     sim.run_seconds(4, a_lead=-1.0)
     rows = [r for r in sim.trace.rows if r["state"] == State.earlyCoast]
     targets = [r["target_units"] for r in rows]
-    assert targets and all(b <= a for a, b in zip(targets, targets[1:]))
+    assert targets and all(b <= a for a, b in zip(targets, targets[1:], strict=False))
 
 
 class TestDriverWins:

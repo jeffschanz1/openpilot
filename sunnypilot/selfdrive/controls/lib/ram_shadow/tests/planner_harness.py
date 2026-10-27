@@ -4,16 +4,15 @@ SubMaster/PubMaster over a synthetic Ram-like drive. Used by test_no_actuation_c
 usable from the replay tool. Installs import stubs only where native modules are missing.
 """
 import os
-import sys
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), *([".."] * 6)))
 
-from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.tests import stubs  # noqa: E402
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.tests import stubs
 STUBS_INSTALLED = stubs.install_if_needed(REPO_ROOT)
 
-import numpy as np  # noqa: E402
-from cereal import log, car, custom  # noqa: E402
-from openpilot.selfdrive.modeld.constants import ModelConstants  # noqa: E402
+import numpy as np
+from cereal import log, car, custom
+from openpilot.selfdrive.modeld.constants import ModelConstants
 
 MPH = 0.44704
 DT = 0.05
@@ -26,12 +25,12 @@ class FakeSubMaster:
 
   def __init__(self):
     self.msgs = {}
-    self.logMonoTime = {s: 0 for s in SERVICES}
+    self.logMonoTime = dict.fromkeys(SERVICES, 0)
     self.frame = 0
-    self.updated = {s: True for s in SERVICES}
-    self.alive = {s: True for s in SERVICES}
-    self.valid = {s: True for s in SERVICES}
-    self.rcv_frame = {s: 0 for s in SERVICES}
+    self.updated = dict.fromkeys(SERVICES, True)
+    self.alive = dict.fromkeys(SERVICES, True)
+    self.valid = dict.fromkeys(SERVICES, True)
+    self.rcv_frame = dict.fromkeys(SERVICES, 0)
     for s in SERVICES:
       e = log.Event.new_message()
       e.init(s)

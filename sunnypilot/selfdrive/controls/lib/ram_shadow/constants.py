@@ -59,7 +59,9 @@ COAST_TIME_GAP_MAX_S = 4.0      # [redneck] proactive-coast headway; redneck_com
 COAST_CLOSING_MIN_MS = 1.0      # [redneck comparison] Redneck's 0.5 mph (0.22 m/s) sits below vision rel-speed noise; 1.0 m/s is above.
 COAST_LEAD_DECEL_MS2 = 0.75     # [guess] aLeadK is the model's instantaneous output and noisy (feasibility E).
 COAST_PROB_MIN = 0.7            # [guess] stricter than LEAD_PROB_MIN for the lead-decel trigger.
-COAST_PRED_GAP_MS = 1.0         # [guess] leadsV3 speed at t = 2 s below ego by this much counts as "lead will be slowing".
+COAST_PRED_DROP_MS = 1.0        # [guess] model predicts the lead to lose this much speed over the next 2 s (leadsV3 v[2 s] - v[0]).
+                                # Uses the model's own delta, not its absolute speed: in the 2021 Toyota replay logs the model's lead
+                                # speed read a median 0.77 m/s below radar, which would have tripped an absolute test on bias alone.
 COAST_DROP_MPH = 2.0            # [redneck] coast buffer 1.0 mph base plus up to 3.0; [fleet] a set-speed drop yields only
                                 # 0.1 to 0.5 m/s2 so magnitude matters less than timing.
 COAST_BELOW_EGO_MIN_MPH = 1.0   # [guess] the coast target must sit below current speed or the DASM has nothing to coast toward.

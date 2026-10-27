@@ -92,6 +92,11 @@ class RamShadowController:
     self._read_params(force=True)
 
   # ------------------------------------------------------------------------------------------
+  def set_platform_ok(self, ok: bool) -> None:
+    """Offline replay only: the platform gate comes from the logged carParams instead of the constructor."""
+    self.platform_ok = ok
+    self._read_params(force=True)
+
   def _read_params(self, force: bool = False) -> None:
     if force or self.frame % int(C.PARAMS_UPDATE_PERIOD_S / C.DT_PLANNER) == 0:
       try:
@@ -143,7 +148,7 @@ class RamShadowController:
     inp.gas_pressed = bool(CS.gasPressed)
     inp.brake_pressed = bool(CS.brakePressed)
     inp.cruise_enabled = bool(CS.cruiseState.enabled)
-    inp.v_cluster = float(CS.cruiseState.speedCluster)
+    inp.v_cluster = float(CS.cruiseState.speedCluster) or float(CS.cruiseState.speed)  # older logs lack speedCluster
     v_cruise_kph = float(CS.vCruise)
     inp.v_driver = v_cruise_kph * C.KPH_TO_MS if 0. < v_cruise_kph < C.V_CRUISE_UNSET else inp.v_cluster
     self._buttons(sm, inp, msg)
@@ -160,6 +165,7 @@ class RamShadowController:
       l0 = leads[0]
       inp.model_lead_prob = float(l0.prob)
       if len(l0.v) > 1:
+        inp.model_lead_v0 = float(l0.v[0])
         inp.model_lead_v2 = float(l0.v[1])
 
     inp.lp_source_is_cruise = planner.source == LongitudinalPlanSource.cruise

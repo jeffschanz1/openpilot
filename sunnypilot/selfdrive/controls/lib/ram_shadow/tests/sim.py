@@ -109,6 +109,7 @@ class Sim:
         lead_present=w.lead, lead_d_rel=w.d_rel, lead_v_rel=(w.v_lead - w.v_ego) if w.lead else 0.,
         lead_v_lead=w.v_lead if w.lead else 0., lead_a=w.a_lead if w.lead else 0., lead_prob=w.prob if w.lead else 0.,
         model_lead_prob=w.model_prob if w.lead else 0.,
+        model_lead_v0=w.v_lead if w.lead else 0.,
         model_lead_v2=(w.model_v2 if w.model_v2 is not None else max(0., w.v_lead + 2. * w.a_lead)) if w.lead else 0.,
         lp_source_is_cruise=w.lp_source_is_cruise, lp_v_target=w.lp_v_target,
         sla_engaged=w.sla_engaged, scc_active=w.scc_active,
