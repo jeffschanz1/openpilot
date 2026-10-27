@@ -196,6 +196,7 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
   aTarget @5 :Float32;
   events @6 :List(OnroadEventSP.Event);
   e2eAlerts @7 :E2eAlerts;
+  ramShadow @8 :RamShadowLog;  # Ram 1500 passive longitudinal shadow (log only, never actuated)
 
   struct DynamicExperimentalControl {
     state @0 :DynamicExperimentalControlState;
@@ -455,6 +456,166 @@ struct ModelDataV2SP @0xa1680744031fdb2d {
     none @0;
     turnLeft @1;
     turnRight @2;
+  }
+}
+
+# Ram 1500 passive longitudinal shadow log.
+# Written by plannerd once per cycle (20 Hz) into longitudinalPlanSP.ramShadow so the
+# prebuilt loggerd records it (rlog 20 Hz, qlog decimated 10x). Nothing reads it on device.
+# Speeds are m/s unless the name ends in Mph (whole display units: mph, or km/h when IsMetric).
+struct RamShadowLog {
+  # bookkeeping
+  enabled @0 :Bool;                 # platform gate and param both true
+  frame @1 :UInt32;                 # planner frame counter
+  monoTime @2 :UInt64;              # time.monotonic_ns() at compute
+  computeTimeUs @3 :UInt16;         # wall time of the shadow update, saturates at 65535
+  errorCount @4 :UInt32;            # exceptions caught in the shadow since start
+  lastError @5 :Text;               # "ExcType: msg", truncated; empty if none
+  isMetric @6 :Bool;
+
+  # ego and driver
+  vEgo @7 :Float32;
+  aEgo @8 :Float32;
+  standstill @9 :Bool;
+  gear @10 :UInt8;                  # car.CarState.GearShifter raw value
+  gasPressed @11 :Bool;
+  brakePressed @12 :Bool;
+  cruiseEnabled @13 :Bool;
+  cruiseAvailable @14 :Bool;
+  vCluster @15 :Float32;            # carState.cruiseState.speedCluster (dash set speed)
+  vDriver @16 :Float32;             # carState.vCruise (equals the cluster with ICBM off)
+  buttonsPressedMask @17 :UInt16;   # selfdriveStateSP.buttonsPressed, bit = ButtonEvent.Type raw
+  buttonsReleasedMask @18 :UInt16;  # releases since last cycle (XOR of buttonsReleaseToggle)
+  buttonsEventMask @19 :UInt16;     # types present in the sampled carState.buttonEvents
+  accelHeldMs @20 :UInt16;          # current hold duration, 50 ms resolution
+  decelHeldMs @21 :UInt16;
+  lastReleasedHoldMs @22 :UInt16;   # duration of the most recent completed cruise-button press
+  clusterChanged @23 :Bool;
+  clusterDeltaMph @24 :Int16;
+
+  # leads (radarState, vision-only on Ram)
+  leadOne @25 :LeadSnapshot;
+  leadTwo @26 :LeadSnapshot;
+  # modelV2.leadsV3[0]
+  modelLeadProb @27 :Float32;
+  modelLeadX0 @28 :Float32;
+  modelLeadV0 @29 :Float32;
+  modelLeadA0 @30 :Float32;
+  modelLeadXStd0 @31 :Float32;
+  modelLeadVStd0 @32 :Float32;
+  modelLeadX2 @33 :Float32;         # t = 2 s horizon
+  modelLeadV2 @34 :Float32;
+  modelLeadV4 @35 :Float32;         # t = 4 s horizon
+
+  # trajectories, sampled
+  modelVel @36 :List(Float32);      # modelV2.velocity.x at t ~ 0, 1, 2, 4, 6 s
+  planSpeeds @37 :List(Float32);    # longitudinalPlan speeds at ~0, 0.5, 1, 2, 2.5 s (not actuated on Ram)
+  planATarget @38 :Float32;
+  planSource @39 :UInt8;            # log.LongitudinalPlan.LongitudinalPlanSource raw
+  planHasLead @40 :Bool;
+
+  # sunnypilot targets and states this cycle
+  slaState @41 :LongitudinalPlanSP.SpeedLimit.AssistState;
+  slaEnabled @42 :Bool;
+  slaVTarget @43 :Float32;
+  sccVisionState @44 :LongitudinalPlanSP.SmartCruiseControl.VisionState;
+  sccVisionVTarget @45 :Float32;
+  sccVisionCurLatAcc @46 :Float32;
+  sccVisionMaxPredLatAcc @47 :Float32;
+  sccMapState @48 :LongitudinalPlanSP.SmartCruiseControl.MapState;
+  sccMapVTarget @49 :Float32;
+  lpSource @50 :LongitudinalPlanSP.LongitudinalPlanSource;
+  lpVTarget @51 :Float32;
+  icbmState @52 :IntelligentCruiseButtonManagement.IntelligentCruiseButtonManagementState;
+  icbmSendButton @53 :IntelligentCruiseButtonManagement.SendButtonState;
+  icbmVTarget @54 :Float32;
+  icbmAvailable @55 :Bool;          # CP_SP.pcmCruiseSpeed is false
+
+  # derived inputs the policy used
+  leadValid @56 :Bool;
+  vFlow @57 :Float32;
+  vLeadFilt @58 :Float32;
+  closing @59 :Float32;             # positive when the gap is shrinking
+  timeGap @60 :Float32;
+  vLeadPred2 @61 :Float32;
+
+  # intended outputs (never sent)
+  state @62 :State;
+  reason @63 :Reason;
+  vDriverTarget @64 :Float32;
+  vShadowTarget @65 :Float32;
+  shadowTargetMph @66 :Int16;
+  vVirtual @67 :Float32;            # virtual dash = cluster + virtualOffset
+  virtualMph @68 :Int16;
+  virtualOffsetMph @69 :Int16;
+  deltaTapsNow @70 :Int16;          # round(target) - round(cluster)
+  plannedTaps @71 :Int16;           # round(target) - virtual, including in-flight taps
+  intendedPress @72 :Press;
+  pressActive @73 :Bool;
+  tapsInFlight @74 :UInt8;
+  timeSinceLastPress @75 :Float32;
+  timeSinceLastRelease @76 :Float32;
+  tapsLastSecond @77 :UInt8;
+
+  # flags
+  floorBlocked @78 :Bool;
+  hysteresisSuppressed @79 :Bool;
+  rateLimited @80 :Bool;
+  wouldConflictSla @81 :Bool;
+  wouldConflictScc @82 :Bool;
+  yieldToLowerSource @83 :Bool;
+  driverOverrideActive @84 :Bool;
+  leadFar @85 :Bool;
+  leadLowProb @86 :Bool;
+
+  struct LeadSnapshot {
+    present @0 :Bool;
+    dRel @1 :Float32;
+    vRel @2 :Float32;
+    vLead @3 :Float32;
+    aLeadK @4 :Float32;
+    aLeadTau @5 :Float32;
+    modelProb @6 :Float32;
+  }
+
+  enum State {
+    disabled @0;
+    idle @1;
+    trafficCap @2;
+    earlyCoast @3;
+    restore @4;
+    pausedOverride @5;
+  }
+
+  enum Reason {
+    none @0;
+    notRamPlatform @1;
+    paramOff @2;
+    cruiseOff @3;
+    standstill @4;
+    belowMinSpeed @5;
+    noLead @6;
+    leadFar @7;
+    leadLowProb @8;
+    leadNotSlower @9;
+    capping @10;
+    coastClosing @11;
+    coastLeadDecel @12;
+    coastPredicted @13;
+    restoring @14;
+    restoreComplete @15;
+    gasPressed @16;
+    brakePressed @17;
+    driverButton @18;
+    cancel @19;
+    yieldLowerSource @20;
+    error @21;
+  }
+
+  enum Press {
+    none @0;
+    accel @1;
+    decel @2;
   }
 }
 
