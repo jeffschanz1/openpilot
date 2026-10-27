@@ -1,0 +1,83 @@
+"""
+Every threshold, margin and timing used by the Ram shadow, in one place.
+
+Provenance tags on each value:
+  [fleet]       measured from 2,417 commaCarSegments Ram 1500 segments
+                (scratchpad/ccs/res/*.csv, summary.json; see ram1500_passive_longitudinal_brief.md section 3)
+  [feasibility] handoff/feasibility_report.md (section letter given)
+  [redneck]     handoff/redneck_comparison.md, StarPilot Redneck Cruise used as a design reference only
+  [vision]      camera-vs-radar lead accuracy table in the brief, section 4 (sedans, not a Ram)
+  [sunnypilot]  value already used by sunnypilot code
+  [guess]       no data yet; tune from Jeff's passive-phase logs
+
+This module has no imports from openpilot so the pure logic can run anywhere.
+"""
+
+MPH_TO_MS = 0.44704
+KPH_TO_MS = 1.0 / 3.6
+MS_TO_MPH = 1.0 / MPH_TO_MS
+MS_TO_KPH = 3.6
+
+DT_PLANNER = 0.05  # s. plannerd runs on modelV2 at 20 Hz. [sunnypilot] common/realtime.py DT_MDL
+
+# --- set-speed authority -------------------------------------------------------------------
+V_FLOOR_MPH = 20.0              # [fleet] minimum set speed ever observed while engaged (summary.json min_set_mph_active);
+                                # matches sunnypilot ICBM get_minimum_set_speed (30 km/h metric).
+V_FLOOR_KPH = 30.0              # [sunnypilot] ICBM metric floor.
+V_MIN_ACTIVE_MPH = 25.0         # [guess] floor plus a 5 mph band where set-speed changes have no authority
+                                # (feasibility F.5: "nothing in traffic below about 25 mph").
+V_CRUISE_UNSET = 255.0          # [sunnypilot] cruise.py; the planner treats 255 km/h as "no opinion".
+
+# --- virtual tap channel (what a real sender would have to do) -----------------------------
+TAP_PRESS_S = 0.10              # [fleet] press >= 100 ms accepted 98% of the time (feasibility C, n=440).
+TAP_GAP_S = 0.15                # [fleet] interval >= 150 ms between taps accepted 95 to 98%; < 150 ms only 60%.
+TAP_PRESS_MAX_S = 0.30          # [fleet] a held button snaps to the next multiple of 5 mph at ~0.78 s; the brief says never
+                                # exceed ~0.7 s. 0.3 s leaves a wide margin and is asserted, not just clipped.
+TAP_LATENCY_S = 0.08            # [fleet] wheel press to DAS_4 set-speed change: median 80 ms, p95 101 ms, max 440 ms.
+TAPS_PER_SECOND_MAX = 4         # [fleet] derived: 0.10 on + 0.15 off = 0.25 s per tap; feasibility C ceiling "4 to 5".
+TAP_STEP_UNITS = 1              # [fleet] 533/584 accel taps and 227/243 decel taps moved the set speed by exactly 1 mph.
+
+# --- lead gating ---------------------------------------------------------------------------
+LEAD_PROB_MIN = 0.5             # [sunnypilot] radard publishes a vision lead only above 0.5; brief: treat low prob cautiously.
+LEAD_MAX_DIST_M = 60.0          # [vision] median range error 1.5 m to 60 m, 3.3 m at 60 to 80 m, 7.7 m beyond 80 m.
+LEAD_V_FILTER_TAU_S = 0.5       # [guess] vLead noise 0.6 to 0.9 m/s inside 60 m [vision]; smooth before thresholding.
+LEAD_LOST_HOLD_S = 1.5          # [guess] radard decays lead prob with a 0.2 s tau; wait longer before calling traffic clear.
+
+# --- traffic set-speed cap -----------------------------------------------------------------
+CAP_MARGIN_MPH = 3.0            # [fleet] set-raise events: truck within ~6 mph below set -> median accel 0.15 m/s2, peak 0.43;
+                                # 6 to 10 mph below -> median 0.40, peak ~0.99. 3 mph plus the 2 mph hysteresis stays inside 6.
+                                # [redneck] departure boost is 1.25 to 3.0 mph, consistent.
+CAP_ENTER_GAP_MPH = 5.0         # [guess] only cap when the lead is at least this much slower than the driver's target.
+CAP_EXIT_GAP_MPH = 2.0          # [guess] hysteresis against CAP_ENTER_GAP: traffic is "clear" once the lead is within 2 mph.
+CAP_TIME_GAP_MAX_S = 3.5        # [guess] between Redneck's 1.8 s departure headway and its 4.0 s coast headway.
+CAP_HYST_MPH = 2.0              # [feasibility F.4] "hysteresis (several mph)" so the dash does not chatter.
+DWELL_DOWN_S = 1.0              # [feasibility F.4] "minimum dwell between changes (seconds, not frames)"; drop faster than raise.
+DWELL_UP_S = 3.0                # [feasibility C] a slower restore than drop is the mechanism that reduces the surge.
+
+# --- early coast ---------------------------------------------------------------------------
+COAST_TIME_GAP_MAX_S = 4.0      # [redneck] proactive-coast headway; redneck_comparison section 2: "about right" given DASM lag.
+COAST_CLOSING_MIN_MS = 1.0      # [redneck comparison] Redneck's 0.5 mph (0.22 m/s) sits below vision rel-speed noise; 1.0 m/s is above.
+COAST_LEAD_DECEL_MS2 = 0.75     # [guess] aLeadK is the model's instantaneous output and noisy (feasibility E).
+COAST_PROB_MIN = 0.7            # [guess] stricter than LEAD_PROB_MIN for the lead-decel trigger.
+COAST_PRED_GAP_MS = 1.0         # [guess] leadsV3 speed at t = 2 s below ego by this much counts as "lead will be slowing".
+COAST_DROP_MPH = 2.0            # [redneck] coast buffer 1.0 mph base plus up to 3.0; [fleet] a set-speed drop yields only
+                                # 0.1 to 0.5 m/s2 so magnitude matters less than timing.
+COAST_BELOW_EGO_MIN_MPH = 1.0   # [guess] the coast target must sit below current speed or the DASM has nothing to coast toward.
+COAST_EXIT_HOLD_S = 1.0         # [guess] closing must be gone this long before leaving earlyCoast.
+
+# --- restore -------------------------------------------------------------------------------
+RESTORE_MARGIN_MPH = 5.0        # [fleet] keep set minus ego under ~6 mph while recovering (median 0.15 m/s2 vs 0.40 above).
+
+# --- driver always wins --------------------------------------------------------------------
+PEDAL_RESUME_DELAY_S = 1.0      # [guess] wait after gas release before re-evaluating.
+DRIVER_PRESS_HOLDOFF_S = 5.0    # [guess] longer than ICBM's 0.4 s re-entry so the shadow never fights a run of driver taps.
+
+# --- housekeeping --------------------------------------------------------------------------
+PARAMS_UPDATE_PERIOD_S = 3.0    # [sunnypilot] sunnypilot/__init__.py PARAMS_UPDATE_PERIOD.
+MAX_ERRORS_LOGGED = 5           # [guess] first N exceptions go to cloudlog in full, then only the counter moves.
+LAST_ERROR_MAX_CHARS = 120
+MODEL_VEL_SAMPLE_T = (0.0, 1.0, 2.0, 4.0, 6.0)      # s, sampled from modelV2.velocity.x (33 points over 10 s)
+PLAN_SPEED_SAMPLE_T = (0.0, 0.5, 1.0, 2.0, 2.5)     # s, sampled from longitudinalPlan speeds (17 points over 2.5 s)
+
+PARAM_KEY = "RamShadowEnabled"  # bool, default on in this fork; see shadow.py read_enabled_param()
+RAM_PLATFORMS = ("RAM_1500_5TH_GEN",)

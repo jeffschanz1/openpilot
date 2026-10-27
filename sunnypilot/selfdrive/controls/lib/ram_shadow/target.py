@@ -1,0 +1,375 @@
+"""
+Pure target policy for the Ram passive longitudinal shadow.
+
+Imports nothing from the openpilot runtime (no cereal, Params, messaging, numpy), so this
+file runs in unit tests and offline replay on any machine with the repo on PYTHONPATH.
+Everything is m/s internally; "units" are whole dash steps (1 mph, or 1 km/h when metric).
+
+The policy decides a state and a target set speed. It never issues a button itself; the
+VirtualTapScheduler (virtual_press.py) turns the target into a simulated press stream, and
+shadow.py writes both to the log. Nothing here returns anything the planner consumes.
+"""
+from dataclasses import dataclass
+from enum import IntEnum
+
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import constants as C
+
+
+# Enum values match cereal custom.capnp RamShadowLog.State / Reason ordinals exactly;
+# shadow.py writes them by integer value.
+class State(IntEnum):
+  disabled = 0
+  idle = 1
+  trafficCap = 2
+  earlyCoast = 3
+  restore = 4
+  pausedOverride = 5
+
+
+class Reason(IntEnum):
+  none = 0
+  notRamPlatform = 1
+  paramOff = 2
+  cruiseOff = 3
+  standstill = 4
+  belowMinSpeed = 5
+  noLead = 6
+  leadFar = 7
+  leadLowProb = 8
+  leadNotSlower = 9
+  capping = 10
+  coastClosing = 11
+  coastLeadDecel = 12
+  coastPredicted = 13
+  restoring = 14
+  restoreComplete = 15
+  gasPressed = 16
+  brakePressed = 17
+  driverButton = 18
+  cancel = 19
+  yieldLowerSource = 20
+  error = 21
+
+
+ACTIVE_STATES = (State.trafficCap, State.earlyCoast, State.restore)
+COAST_REASONS = (Reason.coastClosing, Reason.coastLeadDecel, Reason.coastPredicted)
+
+
+@dataclass
+class ShadowInputs:
+  """One planner cycle of inputs. Speeds m/s, distances m, times s (monotonic)."""
+  t: float
+  dt: float = C.DT_PLANNER
+  platform_ok: bool = True
+  param_on: bool = True
+  is_metric: bool = False
+
+  v_ego: float = 0.
+  a_ego: float = 0.
+  standstill: bool = False
+  gas_pressed: bool = False
+  brake_pressed: bool = False
+  cruise_enabled: bool = False
+  v_cluster: float = 0.          # dash set speed
+  v_driver: float = 0.           # carState.vCruise in m/s (driver's target)
+  cruise_button_held: bool = False      # accel/decel/resume/set currently held
+  cruise_button_released: bool = False  # any of those released since last cycle
+  cancel_pressed: bool = False
+
+  lead_present: bool = False
+  lead_d_rel: float = 0.
+  lead_v_rel: float = 0.         # lead minus ego; negative when closing
+  lead_v_lead: float = 0.
+  lead_a: float = 0.             # aLeadK
+  lead_prob: float = 0.          # radarState modelProb
+  model_lead_prob: float = 0.    # modelV2.leadsV3[0].prob
+  model_lead_v2: float = 0.      # leadsV3[0].v at t = 2 s
+
+  lp_source_is_cruise: bool = True
+  lp_v_target: float = C.V_CRUISE_UNSET * C.KPH_TO_MS
+  sla_engaged: bool = False      # SLA preActive/pending/adapting/active
+  scc_active: bool = False
+
+  virtual_offset_units: int = 0  # from the scheduler: virtual dash = cluster + offset
+
+
+@dataclass
+class ShadowDecision:
+  state: State = State.disabled
+  reason: Reason = Reason.none
+  v_driver_target: float = 0.
+  v_shadow_target: float = 0.
+  allow_taps: bool = False       # scheduler may press toward the target
+  reset_offset: bool = False     # scheduler must forget any virtual offset
+  # flags
+  floor_blocked: bool = False
+  hysteresis_suppressed: bool = False
+  rate_limited: bool = False
+  would_conflict_sla: bool = False
+  would_conflict_scc: bool = False
+  yield_to_lower_source: bool = False
+  driver_override_active: bool = False
+  lead_valid: bool = False
+  lead_far: bool = False
+  lead_low_prob: bool = False
+  # derived inputs
+  v_flow: float = 0.
+  v_lead_filt: float = 0.
+  closing: float = 0.
+  time_gap: float = 0.
+  v_lead_pred2: float = 0.
+
+
+def unit_ms(is_metric: bool) -> float:
+  return C.KPH_TO_MS if is_metric else C.MPH_TO_MS
+
+
+def floor_ms(is_metric: bool) -> float:
+  return C.V_FLOOR_KPH * C.KPH_TO_MS if is_metric else C.V_FLOOR_MPH * C.MPH_TO_MS
+
+
+def to_units(v_ms: float, is_metric: bool) -> int:
+  return int(round(v_ms / unit_ms(is_metric)))
+
+
+def _mph(v: float) -> float:
+  return v * C.MPH_TO_MS
+
+
+class _Filter:
+  """First-order low-pass, same form as openpilot's FirstOrderFilter (alpha = dt / (tau + dt))."""
+
+  def __init__(self, tau: float):
+    self.tau = tau
+    self.x = 0.
+    self.initialized = False
+
+  def reset(self, x: float) -> None:
+    self.x = x
+    self.initialized = True
+
+  def update(self, u: float, dt: float) -> float:
+    if not self.initialized:
+      self.reset(u)
+      return self.x
+    alpha = dt / (self.tau + dt)
+    self.x += alpha * (u - self.x)
+    return self.x
+
+
+class ShadowPolicy:
+  """State machine plus target rules from shadow_v0_plan.md section 4."""
+
+  def __init__(self) -> None:
+    self.state = State.disabled
+    self.reason = Reason.none
+    self.v_target = 0.
+    self._target_changed_t = -1e9
+    self._cap_hold_t = -1e9
+    self._closing_last_t = -1e9
+    self._gas_released_t = -1e9
+    self._button_t = -1e9
+    self._v_lead_filt = _Filter(C.LEAD_V_FILTER_TAU_S)
+    self._closing_filt = _Filter(C.LEAD_V_FILTER_TAU_S)
+    self._lead_was_valid = False
+
+  # ----------------------------------------------------------------------------------- helpers
+  def _derive(self, inp: ShadowInputs, d: ShadowDecision) -> None:
+    present = inp.lead_present and inp.lead_d_rel > 0.
+    d.lead_far = present and inp.lead_d_rel > C.LEAD_MAX_DIST_M
+    d.lead_low_prob = present and inp.lead_prob < C.LEAD_PROB_MIN
+    d.lead_valid = present and not d.lead_far and not d.lead_low_prob
+
+    if d.lead_valid:
+      if not self._lead_was_valid:
+        self._v_lead_filt.reset(inp.lead_v_lead)
+        self._closing_filt.reset(-inp.lead_v_rel)
+      d.v_lead_filt = self._v_lead_filt.update(inp.lead_v_lead, inp.dt)
+      d.closing = self._closing_filt.update(-inp.lead_v_rel, inp.dt)
+      d.time_gap = inp.lead_d_rel / max(inp.v_ego, 1.0)
+      if inp.model_lead_prob >= C.LEAD_PROB_MIN and inp.model_lead_v2 > 0.:
+        d.v_lead_pred2 = inp.model_lead_v2
+      else:
+        d.v_lead_pred2 = d.v_lead_filt
+      d.v_flow = min(inp.v_ego, d.v_lead_filt)
+    else:
+      d.v_lead_filt = self._v_lead_filt.x
+      d.closing = 0.
+      d.time_gap = 0.
+      d.v_lead_pred2 = d.v_lead_filt
+      d.v_flow = inp.v_ego
+    self._lead_was_valid = d.lead_valid
+
+    d.would_conflict_sla = inp.sla_engaged
+    d.would_conflict_scc = inp.scc_active
+
+  def _lead_slower_than_driver(self, inp: ShadowInputs, d: ShadowDecision, gap_mph: float) -> bool:
+    return d.lead_valid and (inp.v_driver - d.v_lead_filt) >= _mph(gap_mph)
+
+  def _cap_enter(self, inp: ShadowInputs, d: ShadowDecision) -> bool:
+    return (d.lead_valid and d.time_gap <= C.CAP_TIME_GAP_MAX_S
+            and self._lead_slower_than_driver(inp, d, C.CAP_ENTER_GAP_MPH))
+
+  def _cap_stay(self, inp: ShadowInputs, d: ShadowDecision) -> bool:
+    return (d.lead_valid and d.time_gap <= C.CAP_TIME_GAP_MAX_S
+            and self._lead_slower_than_driver(inp, d, C.CAP_EXIT_GAP_MPH))
+
+  def _coast_trigger(self, inp: ShadowInputs, d: ShadowDecision) -> Reason:
+    if not d.lead_valid or d.time_gap > C.COAST_TIME_GAP_MAX_S:
+      return Reason.none
+    if d.closing >= C.COAST_CLOSING_MIN_MS:
+      return Reason.coastClosing
+    if inp.lead_a <= -C.COAST_LEAD_DECEL_MS2 and inp.lead_prob >= C.COAST_PROB_MIN:
+      return Reason.coastLeadDecel
+    if (inp.v_ego - d.v_lead_pred2) >= C.COAST_PRED_GAP_MS:
+      return Reason.coastPredicted
+    return Reason.none
+
+  def _apply_target(self, inp: ShadowInputs, d: ShadowDecision, v_new: float, allow_up: bool = True) -> None:
+    """Hysteresis-gated, dwell-limited move of self.v_target toward v_new. First set is immediate."""
+    if self.v_target <= 0.:
+      self.v_target = v_new
+      self._target_changed_t = inp.t
+      return
+    delta = v_new - self.v_target
+    if abs(delta) < _mph(C.CAP_HYST_MPH):
+      d.hysteresis_suppressed = True
+      return
+    if delta > 0. and not allow_up:
+      d.rate_limited = True
+      return
+    dwell = C.DWELL_UP_S if delta > 0. else C.DWELL_DOWN_S
+    if (inp.t - self._target_changed_t) < dwell:
+      d.rate_limited = True
+      return
+    self.v_target = v_new
+    self._target_changed_t = inp.t
+
+  def _floor_clamp(self, inp: ShadowInputs, d: ShadowDecision, v: float, upper: float) -> float:
+    lo = floor_ms(inp.is_metric)
+    v = min(v, upper)
+    if v < lo:
+      d.floor_blocked = True
+      v = lo
+    return v
+
+  def _enter(self, state: State, reason: Reason, t: float) -> None:
+    self.state, self.reason = state, reason
+    self.v_target = 0.
+    self._target_changed_t = -1e9
+    if state == State.trafficCap:
+      self._cap_hold_t = t
+
+  # ----------------------------------------------------------------------------------- main
+  def update(self, inp: ShadowInputs) -> ShadowDecision:
+    d = ShadowDecision()
+    d.v_driver_target = inp.v_driver
+    self._derive(inp, d)
+
+    # Gates that produce "disabled": the shadow holds no opinion and forgets its offset.
+    if not inp.platform_ok:
+      return self._set(d, State.disabled, Reason.notRamPlatform, inp.v_driver, reset=True)
+    if not inp.param_on:
+      return self._set(d, State.disabled, Reason.paramOff, inp.v_driver, reset=True)
+    if not inp.cruise_enabled:
+      return self._set(d, State.disabled, Reason.cruiseOff, inp.v_driver, reset=True)
+    if inp.brake_pressed:
+      # The DASM drops ACC on brake; treat as disabled with reset even if cruiseState lags a frame.
+      return self._set(d, State.disabled, Reason.brakePressed, inp.v_driver, reset=True)
+    if inp.cancel_pressed:
+      return self._set(d, State.disabled, Reason.cancel, inp.v_driver, reset=True)
+
+    # Driver always wins: gas and physical cruise buttons pause the shadow but keep the offset,
+    # because neither moves the virtual dash relative to the real one.
+    if inp.cruise_button_held or inp.cruise_button_released:
+      self._button_t = inp.t
+    if inp.gas_pressed:
+      self._gas_released_t = inp.t
+    gas_recent = inp.gas_pressed or (inp.t - self._gas_released_t) < C.PEDAL_RESUME_DELAY_S
+    button_recent = inp.cruise_button_held or (inp.t - self._button_t) < C.DRIVER_PRESS_HOLDOFF_S
+    d.driver_override_active = gas_recent or button_recent
+    if d.driver_override_active:
+      return self._set(d, State.pausedOverride, Reason.gasPressed if gas_recent else Reason.driverButton,
+                       inp.v_driver, allow=False)
+
+    if inp.standstill or inp.v_ego < _mph(C.V_MIN_ACTIVE_MPH):
+      # No set-speed authority down here. Keep any offset so the restore can finish once speed returns.
+      return self._set(d, State.idle, Reason.standstill if inp.standstill else Reason.belowMinSpeed,
+                       inp.v_driver, allow=False, reset=(inp.virtual_offset_units == 0))
+
+    coast_reason = self._coast_trigger(inp, d)
+    if coast_reason != Reason.none:
+      self._closing_last_t = inp.t
+    if self._cap_stay(inp, d):
+      self._cap_hold_t = inp.t
+
+    # ---- transitions
+    if coast_reason != Reason.none and self.state != State.earlyCoast:
+      self._enter(State.earlyCoast, coast_reason, inp.t)
+    elif self.state == State.earlyCoast:
+      if coast_reason != Reason.none:
+        self.reason = coast_reason
+      elif (inp.t - self._closing_last_t) >= C.COAST_EXIT_HOLD_S:
+        if self._cap_enter(inp, d):
+          self._enter(State.trafficCap, Reason.capping, inp.t)
+        else:
+          self._enter(State.restore, Reason.restoring, inp.t)
+    elif self.state == State.trafficCap:
+      cleared = d.lead_valid and not self._lead_slower_than_driver(inp, d, C.CAP_EXIT_GAP_MPH)
+      lost = (inp.t - self._cap_hold_t) >= C.LEAD_LOST_HOLD_S
+      if cleared or lost:
+        self._enter(State.restore, Reason.restoring, inp.t)
+    elif self._cap_enter(inp, d):
+      self._enter(State.trafficCap, Reason.capping, inp.t)
+    elif self.state == State.restore:
+      pass
+    elif inp.virtual_offset_units != 0:
+      # Back from pause/idle with the virtual dash still displaced: finish the restore.
+      self._enter(State.restore, Reason.restoring, inp.t)
+    else:
+      self.state = State.idle
+      if d.lead_far:
+        self.reason = Reason.leadFar
+      elif d.lead_low_prob:
+        self.reason = Reason.leadLowProb
+      elif d.lead_valid:
+        self.reason = Reason.leadNotSlower
+      else:
+        self.reason = Reason.noLead
+
+    # ---- targets
+    if self.state == State.trafficCap:
+      if d.lead_valid:  # during a lead flicker inside LEAD_LOST_HOLD_S, hold the current target
+        v_cap = self._floor_clamp(inp, d, d.v_flow + _mph(C.CAP_MARGIN_MPH), inp.v_driver)
+        self._apply_target(inp, d, v_cap)
+      elif self.v_target <= 0.:
+        self.v_target = self._floor_clamp(inp, d, inp.v_ego + _mph(C.CAP_MARGIN_MPH), inp.v_driver)
+    elif self.state == State.earlyCoast:
+      v_coast = min(d.v_lead_filt, d.v_lead_pred2) - _mph(C.COAST_DROP_MPH)
+      upper = min(inp.v_driver, inp.v_ego - _mph(C.COAST_BELOW_EGO_MIN_MPH))
+      self._apply_target(inp, d, self._floor_clamp(inp, d, v_coast, upper), allow_up=False)
+    elif self.state == State.restore:
+      virtual_units = to_units(inp.v_cluster, inp.is_metric) + inp.virtual_offset_units
+      if inp.virtual_offset_units == 0 or virtual_units == to_units(inp.v_driver, inp.is_metric):
+        return self._set(d, State.idle, Reason.restoreComplete, inp.v_driver, allow=False, reset=True)
+      v_restore = self._floor_clamp(inp, d, inp.v_ego + _mph(C.RESTORE_MARGIN_MPH), inp.v_driver)
+      self._apply_target(inp, d, v_restore)
+    else:
+      return self._set(d, State.idle, self.reason, inp.v_driver, allow=False, reset=(inp.virtual_offset_units == 0))
+
+    # In an actuating build the planner's min() would hand ICBM a lower SLA/SCC target instead of ours.
+    d.yield_to_lower_source = (not inp.lp_source_is_cruise) and inp.lp_v_target < self.v_target
+    reason = Reason.yieldLowerSource if d.yield_to_lower_source else self.reason
+    return self._set(d, self.state, reason, self.v_target, allow=not d.yield_to_lower_source)
+
+  def _set(self, d: ShadowDecision, state: State, reason: Reason, v_target: float,
+           allow: bool = True, reset: bool = False) -> ShadowDecision:
+    if state not in ACTIVE_STATES:
+      self.state, self.reason = state, reason
+      self.v_target = 0.
+    d.state = state
+    d.reason = reason
+    d.v_shadow_target = v_target
+    d.allow_taps = allow and state in ACTIVE_STATES
+    d.reset_offset = reset
+    return d

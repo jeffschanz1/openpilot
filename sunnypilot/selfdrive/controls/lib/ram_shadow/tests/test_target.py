@@ -1,0 +1,279 @@
+"""Scenario tests for the pure shadow policy (target.py) with the virtual tap scheduler in the loop."""
+import pytest
+
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import constants as C
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.target import State, Reason, ShadowPolicy, ShadowInputs
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.tests.sim import Sim, World, MPH
+
+
+def steady_follow(v_set_mph=70, v_lead_mph=50, d_rel=35.):
+  """Ego already settled behind a slower lead."""
+  return Sim(World(v_set=v_set_mph * MPH, v_ego=v_lead_mph * MPH, lead=True, v_lead=v_lead_mph * MPH, d_rel=d_rel))
+
+
+class TestGates:
+  def test_disabled_off_platform(self):
+    sim = Sim(World(platform_ok=False, lead=True, v_lead=40 * MPH, v_ego=40 * MPH))
+    r = sim.run_seconds(2)
+    assert r["state"] == State.disabled and r["reason"] == Reason.notRamPlatform
+    assert sim.trace.count_presses() == 0
+
+  def test_disabled_param_off(self):
+    sim = Sim(World(param_on=False, lead=True, v_lead=40 * MPH, v_ego=40 * MPH))
+    r = sim.run_seconds(2)
+    assert r["state"] == State.disabled and r["reason"] == Reason.paramOff
+
+  def test_disabled_cruise_off_resets_offset(self):
+    sim = steady_follow()
+    sim.run_seconds(6)
+    assert sim.trace.last()["state"] == State.trafficCap
+    assert sim.trace.last()["offset"] < 0
+    r = sim.run_seconds(0.5, cruise=False)
+    assert r["state"] == State.disabled and r["reason"] == Reason.cruiseOff
+    assert r["offset"] == 0 and r["reset"]
+
+  def test_idle_no_lead(self):
+    sim = Sim(World(lead=False))
+    r = sim.run_seconds(2)
+    assert r["state"] == State.idle and r["reason"] == Reason.noLead
+    assert sim.trace.count_presses() == 0
+
+  def test_lead_not_slower_is_idle(self):
+    sim = Sim(World(v_set=70 * MPH, v_ego=68 * MPH, lead=True, v_lead=68 * MPH, d_rel=50.))
+    r = sim.run_seconds(3)
+    assert r["state"] == State.idle and r["reason"] == Reason.leadNotSlower
+
+  def test_far_and_low_prob_leads_ignored(self):
+    sim = Sim(World(v_set=70 * MPH, v_ego=50 * MPH, lead=True, v_lead=45 * MPH, d_rel=90.))
+    r = sim.run_seconds(2)
+    assert r["state"] == State.idle and r["reason"] == Reason.leadFar
+    sim = Sim(World(v_set=70 * MPH, v_ego=50 * MPH, lead=True, v_lead=45 * MPH, d_rel=40., prob=0.3))
+    r = sim.run_seconds(2)
+    assert r["state"] == State.idle and r["reason"] == Reason.leadLowProb
+
+
+class TestTrafficCap:
+  def test_cap_holds_margin_above_flow(self):
+    sim = steady_follow(70, 50, 35.)
+    r = sim.run_seconds(5)
+    assert r["state"] == State.trafficCap and r["reason"] == Reason.capping
+    # flow ~50 mph -> target 53, allow 1 unit of ego drift
+    assert 52 <= r["target_units"] <= 54
+    # virtual dash converged to the target (tap channel at 4/s, 17 taps needed)
+    assert r["virtual"] == r["target_units"]
+    assert r["offset"] == r["target_units"] - 70
+
+  def test_cap_never_above_driver_target(self):
+    sim = steady_follow(55, 48, 35.)
+    r = sim.run_seconds(4)
+    assert r["state"] == State.trafficCap
+    assert r["target_units"] <= 55
+    # driver target only 2 mph above flow + margin: cap sits at the driver target
+    sim = steady_follow(52, 47, 35.)
+    r = sim.run_seconds(4)
+    assert r["target_units"] <= 52
+
+  def test_traffic_wave_cap_follows_then_restores(self):
+    sim = steady_follow(70, 60, 45.)
+    sim.run_seconds(4)
+    assert sim.trace.last()["state"] == State.trafficCap
+    # lead slows 60 -> 45 over 15 s (0.45 m/s2): coast triggers, then cap follows down
+    sim.run_seconds(15, a_lead=-0.45)
+    sim.run_seconds(6, a_lead=0.)
+    r = sim.trace.last()
+    assert r["state"] == State.trafficCap
+    assert 46 <= r["target_units"] <= 50
+    # lead accelerates away to 72 mph: traffic clears, restore ramps toward 70 and completes
+    sim.run_seconds(12, a_lead=0.9)
+    sim.run_seconds(60, a_lead=0.)
+    states = sim.trace.states()
+    assert State.restore in states[-1200:]
+    r = sim.trace.last()
+    assert r["state"] == State.idle and r["reason"] in (Reason.restoreComplete, Reason.leadNotSlower, Reason.noLead, Reason.leadFar)
+    assert r["offset"] == 0
+
+  def test_dash_chatter_is_bounded(self):
+    sim = steady_follow(70, 50, 35.)
+    # lead speed wobbles +-1.5 mph around 50 for a minute
+    import math
+    for i in range(1200):
+      sim.step(1, v_lead=(50 + 1.5 * math.sin(i / 20.)) * MPH)
+    assert sim.trace.target_changes() <= 6, sim.trace.target_changes()
+
+  def test_lead_flicker_holds_cap(self):
+    sim = steady_follow(70, 50, 35.)
+    sim.run_seconds(4)
+    target_before = sim.trace.last()["target_units"]
+    sim.run_seconds(0.6, lead=False)  # lead drops out for 0.6 s (< LEAD_LOST_HOLD_S)
+    r = sim.trace.last()
+    assert r["state"] == State.trafficCap
+    assert r["target_units"] == target_before
+    r = sim.run_seconds(2, lead=True)
+    assert r["state"] == State.trafficCap
+
+  def test_lead_pulls_away_restores_at_bounded_rate(self):
+    sim = steady_follow(70, 45, 30.)
+    sim.run_seconds(6)
+    assert sim.trace.last()["virtual"] <= 49
+    n0 = len(sim.trace.rows)
+    sim.run_seconds(3, lead=False)   # lead gone
+    rows = sim.trace.rows[n0:]
+    assert any(r["state"] == State.restore for r in rows)
+    # restore target leads ego by at most RESTORE_MARGIN (+1 unit rounding), never jumps to 70 at once
+    for r in rows:
+      if r["state"] == State.restore:
+        assert r["target_units"] <= round(r["v_ego"] / MPH) + C.RESTORE_MARGIN_MPH + 1
+
+
+class TestEarlyCoast:
+  def test_lead_braking_triggers_coast_below_ego(self):
+    sim = Sim(World(v_set=70 * MPH, v_ego=65 * MPH, lead=True, v_lead=65 * MPH, d_rel=55.))
+    sim.run_seconds(2)
+    assert sim.trace.last()["state"] == State.idle
+    r = sim.run_seconds(2.0, a_lead=-1.5)
+    assert r["state"] == State.earlyCoast
+    assert r["reason"] in (Reason.coastClosing, Reason.coastLeadDecel, Reason.coastPredicted)
+    assert r["target"] < r["v_ego"]
+    assert r["target_units"] <= round(r["v_ego"] / MPH) - C.COAST_BELOW_EGO_MIN_MPH
+    assert sim.trace.count_presses() > 0
+
+  def test_cut_in_close_and_closing_coasts(self):
+    sim = Sim(World(v_set=70 * MPH, v_ego=65 * MPH, lead=False))
+    sim.run_seconds(1)
+    # a car cuts in at 1.5 s headway, 6 mph slower
+    r = sim.run_seconds(1.0, lead=True, d_rel=1.5 * 65 * MPH, v_lead=59 * MPH)
+    assert r["state"] == State.earlyCoast and r["reason"] == Reason.coastClosing
+    assert r["target"] < 65 * MPH
+
+  def test_cut_in_same_speed_does_not_coast(self):
+    sim = Sim(World(v_set=70 * MPH, v_ego=60 * MPH, lead=False))
+    sim.run_seconds(1)
+    r = sim.run_seconds(1.5, lead=True, d_rel=1.5 * 60 * MPH, v_lead=60 * MPH)
+    assert r["state"] in (State.trafficCap, State.idle)
+
+  def test_coast_exits_to_cap_after_closing_stops(self):
+    sim = Sim(World(v_set=70 * MPH, v_ego=65 * MPH, lead=True, v_lead=65 * MPH, d_rel=55.))
+    sim.run_seconds(2)
+    sim.run_seconds(6, a_lead=-1.2)   # lead 65 -> ~49 mph
+    assert sim.trace.last()["state"] == State.earlyCoast
+    r = sim.run_seconds(12, a_lead=0.)
+    assert r["state"] == State.trafficCap
+
+  def test_coast_target_never_rises_inside_coast(self):
+    sim = Sim(World(v_set=70 * MPH, v_ego=65 * MPH, lead=True, v_lead=65 * MPH, d_rel=55.))
+    sim.run_seconds(2)
+    sim.run_seconds(4, a_lead=-1.0)
+    rows = [r for r in sim.trace.rows if r["state"] == State.earlyCoast]
+    targets = [r["target_units"] for r in rows]
+    assert targets and all(b <= a for a, b in zip(targets, targets[1:]))
+
+
+class TestDriverWins:
+  def test_physical_button_pauses_and_keeps_offset(self):
+    sim = steady_follow(70, 50, 35.)
+    sim.run_seconds(5)
+    off = sim.trace.last()["offset"]
+    assert off < 0
+    # driver taps "+": cluster 70 -> 71, event released this cycle
+    sim.step(1, button_held=True)
+    r = sim.step(1, button_held=False, button_released=True, v_set=71 * MPH)
+    assert r["state"] == State.pausedOverride and r["reason"] == Reason.driverButton
+    assert r["offset"] == off              # virtual = cluster + offset moved with the driver
+    assert r["virtual"] == 71 + off
+    r = sim.run_seconds(C.DRIVER_PRESS_HOLDOFF_S - 0.5)
+    assert r["state"] == State.pausedOverride
+    assert sim.trace.count_presses() == sum(1 for x in sim.trace.rows[:int(5 / C.DT_PLANNER) + 1] if x["press_started"])
+    r = sim.run_seconds(2)
+    assert r["state"] == State.trafficCap  # resumed against the new driver target
+
+  def test_gas_pedal_pauses_then_resumes(self):
+    sim = steady_follow(70, 50, 35.)
+    sim.run_seconds(5)
+    n = sim.trace.count_presses()
+    r = sim.run_seconds(3, gas=True)
+    assert r["state"] == State.pausedOverride and r["reason"] == Reason.gasPressed
+    assert sim.trace.count_presses() == n
+    sim.run_seconds(C.PEDAL_RESUME_DELAY_S - 0.1, gas=False)
+    assert sim.trace.last()["state"] == State.pausedOverride
+    r = sim.run_seconds(3)
+    assert r["state"] in (State.trafficCap, State.earlyCoast, State.restore)
+
+  def test_brake_disables_and_resets(self):
+    sim = steady_follow(70, 50, 35.)
+    sim.run_seconds(5)
+    r = sim.step(1, brake=True)
+    assert r["state"] == State.disabled and r["reason"] == Reason.brakePressed
+    assert r["offset"] == 0
+
+  def test_cancel_disables(self):
+    sim = steady_follow(70, 50, 35.)
+    sim.run_seconds(5)
+    r = sim.step(1, cancel=True)
+    assert r["state"] == State.disabled and r["reason"] == Reason.cancel and r["offset"] == 0
+
+
+class TestCoexistence:
+  def test_sla_lower_than_shadow_yields(self):
+    sim = steady_follow(70, 50, 35.)
+    sim.run_seconds(3)
+    assert sim.trace.last()["allow"]
+    n = sim.trace.count_presses()
+    # SLA says 45 mph, below our ~53 cap: shadow yields, logs the target, presses nothing
+    r = sim.run_seconds(2, lp_source_is_cruise=False, lp_v_target=45 * MPH, sla_engaged=True)
+    assert r["state"] == State.trafficCap and r["reason"] == Reason.yieldLowerSource
+    assert r["yield"] and not r["allow"]
+    assert 52 <= r["target_units"] <= 54
+    assert sim.trace.count_presses() == n
+
+  def test_sla_higher_than_shadow_does_not_yield(self):
+    sim = steady_follow(70, 50, 35.)
+    r = sim.run_seconds(3, lp_source_is_cruise=False, lp_v_target=65 * MPH, sla_engaged=True)
+    assert r["state"] == State.trafficCap and not r["yield"] and r["allow"]
+
+
+class TestFloor:
+  def test_target_clamped_at_floor_and_decel_blocked(self):
+    # lead at 15 mph, ego 26 mph closing: coast wants < 20 mph but the dash cannot go there
+    sim = Sim(World(v_set=45 * MPH, v_ego=28 * MPH, lead=True, v_lead=15 * MPH, d_rel=25.))
+    r = sim.run_seconds(0.5)
+    assert r["state"] in (State.earlyCoast, State.trafficCap)
+    assert r["target_units"] == C.V_FLOOR_MPH
+    assert any(x["floor_blocked"] for x in sim.trace.rows)
+    # keep going: ego falls under V_MIN_ACTIVE and the shadow parks in idle, virtual never below the floor
+    r = sim.run_seconds(3)
+    assert r["state"] == State.idle and r["reason"] == Reason.belowMinSpeed
+    assert min(x["virtual"] for x in sim.trace.rows) >= C.V_FLOOR_MPH
+
+  def test_below_min_active_speed_is_idle(self):
+    sim = Sim(World(v_set=45 * MPH, v_ego=22 * MPH, lead=True, v_lead=15 * MPH, d_rel=20.))
+    r = sim.run_seconds(2)
+    assert r["state"] == State.idle and r["reason"] == Reason.belowMinSpeed
+    assert sim.trace.count_presses() == 0
+
+  def test_standstill_is_idle(self):
+    sim = Sim(World(v_set=45 * MPH, v_ego=0., standstill=True, lead=True, v_lead=0., d_rel=8.))
+    r = sim.run_seconds(1)
+    assert r["state"] == State.idle and r["reason"] == Reason.standstill
+
+
+class TestMetric:
+  def test_metric_units_and_floor(self):
+    sim = Sim(World(is_metric=True, v_set=110 / 3.6, v_ego=80 / 3.6, lead=True, v_lead=80 / 3.6, d_rel=40.))
+    r = sim.run_seconds(5)
+    assert r["state"] == State.trafficCap
+    # 80 km/h flow + 3 mph (4.8 km/h) margin -> about 85 km/h
+    assert 83 <= r["target_units"] <= 87
+    sim = Sim(World(is_metric=True, v_set=60 / 3.6, v_ego=50 / 3.6, lead=True, v_lead=20 / 3.6, d_rel=20.))
+    r = sim.run_seconds(0.5)
+    assert r["target_units"] == C.V_FLOOR_KPH
+    assert min(x["virtual"] for x in sim.trace.rows) >= C.V_FLOOR_KPH
+
+
+def test_policy_is_deterministic_and_pure():
+  """Two policies fed the same inputs produce identical decisions (no hidden global state)."""
+  a, b = ShadowPolicy(), ShadowPolicy()
+  for i in range(200):
+    inp = ShadowInputs(t=i * 0.05, cruise_enabled=True, v_ego=60 * MPH, v_cluster=70 * MPH, v_driver=70 * MPH,
+                       lead_present=True, lead_d_rel=35., lead_v_rel=-2., lead_v_lead=55 * MPH, lead_prob=0.9)
+    da, db = a.update(inp), b.update(inp)
+    assert da == db
