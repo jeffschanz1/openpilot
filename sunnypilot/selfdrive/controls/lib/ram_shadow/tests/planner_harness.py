@@ -1,0 +1,252 @@
+"""
+Harness that drives the real LongitudinalPlanner (upstream + LongitudinalPlannerSP) with a fake
+SubMaster/PubMaster over a synthetic Ram-like drive. Used by test_no_actuation_change.py and
+usable from the replay tool. Installs import stubs only where native modules are missing.
+"""
+import os
+import sys
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), *([".."] * 6)))
+
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.tests import stubs  # noqa: E402
+STUBS_INSTALLED = stubs.install_if_needed(REPO_ROOT)
+
+import numpy as np  # noqa: E402
+from cereal import log, car, custom  # noqa: E402
+from openpilot.selfdrive.modeld.constants import ModelConstants  # noqa: E402
+
+MPH = 0.44704
+DT = 0.05
+SERVICES = ['carControl', 'carState', 'controlsState', 'liveParameters', 'radarState', 'modelV2', 'selfdriveState',
+            'liveMapDataSP', 'carStateSP', 'selfdriveStateSP', 'gpsLocationExternal', 'gpsLocation']
+
+
+class FakeSubMaster:
+  """Enough of cereal.messaging.SubMaster for plannerd's consumers: item access, logMonoTime, frame, all_checks."""
+
+  def __init__(self):
+    self.msgs = {}
+    self.logMonoTime = {s: 0 for s in SERVICES}
+    self.frame = 0
+    self.updated = {s: True for s in SERVICES}
+    self.alive = {s: True for s in SERVICES}
+    self.valid = {s: True for s in SERVICES}
+    self.rcv_frame = {s: 0 for s in SERVICES}
+    for s in SERVICES:
+      e = log.Event.new_message()
+      e.init(s)
+      self.msgs[s] = getattr(e.as_reader(), s)
+
+  def set(self, service, builder_event, mono_ns):
+    self.msgs[service] = getattr(builder_event.as_reader(), service)
+    self.logMonoTime[service] = mono_ns
+    self.rcv_frame[service] = self.frame
+
+  def __getitem__(self, s):
+    return self.msgs[s]
+
+  def all_checks(self, service_list=None):
+    return True
+
+  def all_alive(self, service_list=None):
+    return True
+
+  def all_valid(self, service_list=None):
+    return True
+
+
+class FakePubMaster:
+  def __init__(self):
+    self.sent = []   # (service, bytes)
+
+  def send(self, service, dat):
+    self.sent.append((service, dat.to_bytes()))
+
+
+def make_cp(fingerprint="RAM_1500_5TH_GEN"):
+  cp = car.CarParams.new_message()
+  cp.carFingerprint = fingerprint
+  cp.brand = "chrysler"
+  cp.openpilotLongitudinalControl = False
+  cp.pcmCruise = True
+  cp.radarUnavailable = True
+  cp.steerRatio = 16.3
+  cp.wheelbase = 3.88
+  cp.mass = 2493.
+  cp.longitudinalActuatorDelay = 0.5
+  cp.vEgoStopping = 0.25
+  cp.vEgoStarting = 0.25
+  cp.minEnableSpeed = 14.5
+  return cp.as_reader()
+
+
+def make_cp_sp(pcm_cruise_speed=True):
+  sp = custom.CarParamsSP.new_message()
+  sp.pcmCruiseSpeed = pcm_cruise_speed
+  sp.intelligentCruiseButtonManagementAvailable = True
+  return sp.as_reader()
+
+
+def _event(service, mono_ns):
+  e = log.Event.new_message()
+  e.logMonoTime = mono_ns
+  e.valid = True
+  e.init(service)
+  return e
+
+
+class Scenario:
+  """Deterministic synthetic Ram drive. Call step(i) to get the message set for cycle i."""
+
+  def __init__(self, n_cycles=400):
+    self.n = n_cycles
+    self.v_set = 70 * MPH
+    self.v_ego = 60 * MPH
+    self.toggle = 0
+
+  def lead_profile(self, t):
+    # no lead for 2 s, then a lead at 45 m going 55 mph that slows to 45 mph between 6 and 12 s,
+    # then pulls away from 15 s, gone after 18 s
+    if t < 2.0 or t > 18.0:
+      return False, 0., 0., 0.
+    v_lead = 55 * MPH
+    if 6.0 <= t < 12.0:
+      v_lead = (55 - 10 * (t - 6.0) / 6.0) * MPH
+    elif 12.0 <= t < 15.0:
+      v_lead = 45 * MPH
+    elif t >= 15.0:
+      v_lead = (45 + 8 * (t - 15.0)) * MPH
+    d_rel = max(8., 45. - 0.6 * max(0., t - 2.0) * 3.0 + (3.0 * max(0., t - 15.0)) ** 1.5)
+    a_lead = -0.75 if 6.0 <= t < 12.0 else (1.2 if t >= 15.0 else 0.)
+    return True, d_rel, v_lead, a_lead
+
+  def step(self, i):
+    t = i * DT
+    mono = int(1e9 + t * 1e9)
+    has_lead, d_rel, v_lead, a_lead = self.lead_profile(t)
+    # ego speed follows the lead loosely
+    target = min(self.v_set, v_lead) if has_lead else self.v_set
+    self.v_ego += np.clip(target - self.v_ego, -1.5 * DT, 0.8 * DT)
+    gas = 9.0 <= t < 10.0
+    button_events = []
+    if abs(t - 13.0) < DT / 2:   # driver taps "+" once at t = 13 s
+      button_events.append(("accelCruise", True))
+    if abs(t - 13.1) < DT / 2:
+      button_events.append(("accelCruise", False))
+      self.v_set += 1 * MPH
+      self.toggle ^= 1 << 3
+
+    msgs = {}
+    cs = _event('carState', mono)
+    CS = cs.carState
+    CS.vEgo = float(self.v_ego)
+    CS.aEgo = 0.
+    CS.vCruise = float(self.v_set * 3.6)
+    CS.vCruiseCluster = float(self.v_set * 3.6)
+    CS.cruiseState.enabled = True
+    CS.cruiseState.available = True
+    CS.cruiseState.speed = float(self.v_set)
+    CS.cruiseState.speedCluster = float(self.v_set)
+    CS.gasPressed = gas
+    CS.gearShifter = "drive"
+    CS.steeringAngleDeg = 2.0
+    be = CS.init('buttonEvents', len(button_events))
+    for k, (typ, pressed) in enumerate(button_events):
+      be[k].type = typ
+      be[k].pressed = pressed
+    msgs['carState'] = cs
+
+    cc = _event('carControl', mono)
+    cc.carControl.enabled = True
+    cc.carControl.latActive = True
+    cc.carControl.cruiseControl.override = gas
+    cc.carControl.orientationNED = [0., 0.01, 0.]
+    msgs['carControl'] = cc
+
+    ctrl = _event('controlsState', mono)
+    ctrl.controlsState.longControlState = "off"
+    ctrl.controlsState.curvature = 0.001
+    msgs['controlsState'] = ctrl
+
+    lp = _event('liveParameters', mono)
+    lp.liveParameters.angleOffsetDeg = 0.3
+    msgs['liveParameters'] = lp
+
+    rs = _event('radarState', mono)
+    l1 = rs.radarState.leadOne
+    l1.status = has_lead
+    if has_lead:
+      l1.dRel = float(d_rel)
+      l1.vRel = float(v_lead - self.v_ego)
+      l1.vLead = float(v_lead)
+      l1.vLeadK = float(v_lead)
+      l1.aLeadK = float(a_lead)
+      l1.aLeadTau = 0.3
+      l1.modelProb = 0.9
+      l1.radar = False
+    msgs['radarState'] = rs
+
+    md = _event('modelV2', mono)
+    M = md.modelV2
+    n = ModelConstants.IDX_N
+    T = ModelConstants.T_IDXS
+    M.position.x = [float(self.v_ego * tt) for tt in T]
+    M.position.t = list(map(float, T))
+    M.velocity.x = [float(self.v_ego)] * n
+    M.acceleration.x = [0.0] * n
+    M.orientationRate.z = [0.0005] * n
+    M.meta.disengagePredictions.gasPressProbs = [0.1, 0.05]
+    M.action.desiredAcceleration = 0.
+    M.action.shouldStop = False
+    leads = M.init('leadsV3', 1 if has_lead else 0)
+    if has_lead:
+      L = leads[0]
+      L.prob = 0.92
+      L.t = [0., 2., 4., 6., 8., 10.]
+      L.x = [float(d_rel + 1.52 + k * 2.0 * (v_lead - self.v_ego)) for k in range(6)]
+      L.xStd = [1.0 + 0.5 * k for k in range(6)]
+      L.v = [max(0., float(v_lead + a_lead * 2.0 * k)) for k in range(6)]
+      L.vStd = [0.5 + 0.2 * k for k in range(6)]
+      L.a = [float(a_lead)] * 6
+      L.aStd = [0.3] * 6
+      L.y = [0.] * 6
+      L.yStd = [0.3] * 6
+    msgs['modelV2'] = md
+
+    ss = _event('selfdriveState', mono)
+    ss.selfdriveState.enabled = True
+    ss.selfdriveState.active = True
+    ss.selfdriveState.experimentalMode = False
+    ss.selfdriveState.personality = "standard"
+    msgs['selfdriveState'] = ss
+
+    msgs['liveMapDataSP'] = _event('liveMapDataSP', mono)
+    msgs['carStateSP'] = _event('carStateSP', mono)
+    sssp = _event('selfdriveStateSP', mono)
+    sssp.selfdriveStateSP.buttonsPressed = (1 << 3) if (button_events and button_events[0][1]) else 0
+    sssp.selfdriveStateSP.buttonsReleaseToggle = self.toggle
+    sssp.selfdriveStateSP.intelligentCruiseButtonManagement.state = "inactive"
+    msgs['selfdriveStateSP'] = sssp
+    msgs['gpsLocationExternal'] = _event('gpsLocationExternal', mono)
+    msgs['gpsLocation'] = _event('gpsLocation', mono)
+    return mono, msgs
+
+
+def run_planner(planner_factory, scenario_factory, n_cycles=400):
+  """Run a planner over the scenario; return list of (longitudinalPlan bytes, longitudinalPlanSP bytes)."""
+  from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner  # noqa: F401 (import check)
+  planner = planner_factory()
+  scen = scenario_factory()
+  sm = FakeSubMaster()
+  out = []
+  for i in range(n_cycles):
+    mono, msgs = scen.step(i)
+    sm.frame = i
+    for s, e in msgs.items():
+      sm.set(s, e, mono)
+    pm = FakePubMaster()
+    planner.update(sm)
+    planner.publish(sm, pm)
+    d = dict(pm.sent)
+    out.append((d['longitudinalPlan'], d['longitudinalPlanSP']))
+  return planner, out

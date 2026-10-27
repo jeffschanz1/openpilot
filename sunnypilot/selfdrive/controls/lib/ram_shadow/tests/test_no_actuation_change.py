@@ -1,0 +1,208 @@
+"""
+Hard constraint 1: the shadow must not change anything that can reach the car.
+
+Runs the real LongitudinalPlanner (upstream planner + LongitudinalPlannerSP) over an identical synthetic
+Ram drive in four configurations and asserts that longitudinalPlan, longitudinalPlanSP (minus the ramShadow
+sub-struct) and the ICBM outputs computed from longitudinalPlanSP are byte-identical:
+
+  A. shadow active (Ram platform, param on)
+  B. shadow param off
+  C. shadow code absent (update_and_fill replaced by a no-op), i.e. the tree before this feature
+  D. shadow raising an exception every cycle (fail-safe path)
+
+Native modules missing on the test machine are replaced by stubs (tests/stubs.py); on device the real ones load.
+"""
+import os
+
+import pytest
+
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.tests import planner_harness as H  # installs stubs if needed
+from cereal import log, custom
+from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import constants as C
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import shadow as shadow_mod
+from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.controller import IntelligentCruiseButtonManagement
+
+N_CYCLES = 400
+
+
+def _plan_dict(lp_bytes):
+  with log.Event.from_bytes(lp_bytes) as ev:
+    d = ev.longitudinalPlan.to_dict()
+    valid = ev.valid
+  d.pop('processingDelay', None)      # wall clock
+  d.pop('solverExecutionTime', None)  # wall clock
+  return valid, d
+
+
+def _plan_sp_dict_and_bytes(lpsp_bytes):
+  with log.Event.from_bytes(lpsp_bytes) as ev:
+    d = ev.longitudinalPlanSP.to_dict()
+    valid = ev.valid
+  shadow = d.pop('ramShadow', None)
+  canonical = custom.LongitudinalPlanSP.new_message(**d).to_bytes()
+  return valid, d, canonical, shadow
+
+
+def _icbm_trace(lpsp_bytes_list):
+  """Run the ICBM controller over the longitudinalPlanSP stream with a fixed, matching carState/carControl."""
+  from cereal import car
+  CP = H.make_cp()
+  CP_SP = H.make_cp_sp(pcm_cruise_speed=False)   # ICBM only runs when pcmCruiseSpeed is false
+  icbm = IntelligentCruiseButtonManagement(CP, CP_SP)
+  scen = H.Scenario()
+  trace = []
+  for i, lpsp in enumerate(lpsp_bytes_list):
+    _, msgs = scen.step(i)
+    CS = msgs['carState'].as_reader().carState
+    CC = msgs['carControl'].as_reader().carControl
+    with log.Event.from_bytes(lpsp) as ev:
+      icbm.run(CS, CC, ev.longitudinalPlanSP, is_metric=False)
+    trace.append((int(icbm.state), int(icbm.cruise_button), icbm.v_target, icbm.v_cruise_cluster))
+  return trace
+
+
+def _run(config):
+  CP = H.make_cp()
+  CP_SP = H.make_cp_sp()
+  if config == "param_off":
+    p = shadow_mod.Params()
+    with open(p.get_param_path(C.PARAM_KEY), "wb") as f:
+      f.write(b"0")
+
+  def factory():
+    planner = LongitudinalPlanner(CP, CP_SP)
+    if config == "absent":
+      planner.ram_shadow.update_and_fill = lambda sm, pl, msg: None
+    elif config == "faulting":
+      def boom(sm, pl, msg, _orig=planner.ram_shadow._gather):
+        raise RuntimeError("injected shadow fault")
+      planner.ram_shadow._gather = boom
+    return planner
+
+  try:
+    planner, out = H.run_planner(factory, H.Scenario, N_CYCLES)
+  finally:
+    if config == "param_off":
+      try:
+        os.remove(shadow_mod.Params().get_param_path(C.PARAM_KEY))
+      except FileNotFoundError:
+        pass
+  return planner, out
+
+
+@pytest.fixture(scope="module")
+def runs():
+  return {cfg: _run(cfg) for cfg in ("active", "param_off", "absent", "faulting")}
+
+
+def test_shadow_was_actually_active(runs):
+  _, out = runs["active"]
+  states = set()
+  presses = 0
+  for _, lpsp in out:
+    _, _, _, sh = _plan_sp_dict_and_bytes(lpsp)
+    assert sh is not None and sh['enabled'] is True
+    states.add(sh['state'])
+    presses += sh['intendedPress'] != 'none'
+  assert {'trafficCap', 'earlyCoast'} & states, states
+  assert presses > 0
+  planner, _ = runs["active"]
+  assert planner.ram_shadow.error_count == 0
+
+
+def test_param_off_disables(runs):
+  _, out = runs["param_off"]
+  for _, lpsp in out:
+    _, _, _, sh = _plan_sp_dict_and_bytes(lpsp)
+    assert sh['enabled'] is False and sh['state'] == 'disabled' and sh['reason'] == 'paramOff'
+    assert sh['intendedPress'] == 'none' and sh['plannedTaps'] == 0
+
+
+def test_faulting_shadow_is_contained(runs):
+  planner, out = runs["faulting"]
+  assert planner.ram_shadow.error_count == N_CYCLES
+  _, _, _, sh = _plan_sp_dict_and_bytes(out[-1][1])
+  assert sh['errorCount'] == N_CYCLES
+  assert sh['lastError'].startswith("RuntimeError: injected shadow fault")
+  assert sh['state'] == 'disabled' and sh['reason'] == 'error'
+
+
+@pytest.mark.parametrize("other", ["param_off", "absent", "faulting"])
+def test_longitudinal_plan_identical(runs, other):
+  a = runs["active"][1]
+  b = runs[other][1]
+  assert len(a) == len(b) == N_CYCLES
+  for i, ((lp_a, _), (lp_b, _)) in enumerate(zip(a, b)):
+    assert _plan_dict(lp_a) == _plan_dict(lp_b), f"longitudinalPlan differs at cycle {i} (active vs {other})"
+
+
+@pytest.mark.parametrize("other", ["param_off", "absent", "faulting"])
+def test_longitudinal_plan_sp_identical_outside_shadow(runs, other):
+  a = runs["active"][1]
+  b = runs[other][1]
+  for i, ((_, sp_a), (_, sp_b)) in enumerate(zip(a, b)):
+    va, da, ca, _ = _plan_sp_dict_and_bytes(sp_a)
+    vb, db, cb, _ = _plan_sp_dict_and_bytes(sp_b)
+    assert va == vb
+    assert da == db, f"longitudinalPlanSP differs at cycle {i} (active vs {other})"
+    assert ca == cb, f"canonical longitudinalPlanSP bytes differ at cycle {i} (active vs {other})"
+
+
+def test_vtarget_and_source_match_sp_arbitration(runs):
+  """The published vTarget/source are exactly the planner's own min() result, never the shadow's target."""
+  planner, out = runs["active"]
+  for _, lpsp in out:
+    with log.Event.from_bytes(lpsp) as ev:
+      sp = ev.longitudinalPlanSP
+      sh = sp.ramShadow
+      # with no SLA/SCC in the scenario the source is cruise and vTarget is the driver's set speed
+      assert str(sp.longitudinalPlanSource) == 'cruise'
+      assert abs(sp.vTarget - sh.vDriver) < 1e-3
+      if sh.state in ('trafficCap', 'earlyCoast'):
+        assert sh.vShadowTarget < sp.vTarget - 0.1   # the shadow wanted less, and the planner ignored it
+
+
+@pytest.mark.parametrize("other", ["param_off", "absent", "faulting"])
+def test_icbm_outputs_identical(runs, other):
+  ta = _icbm_trace([sp for _, sp in runs["active"][1]])
+  tb = _icbm_trace([sp for _, sp in runs[other][1]])
+  assert ta == tb
+
+
+def test_shadow_module_has_no_actuation_imports():
+  """
+  Static guard over the shadow package source (AST, not text): no import of anything that can build or send
+  CAN or drive the car controller / ICBM, and no call to a publish/send method. Docstrings may mention them.
+  """
+  import ast
+  pkg_dir = os.path.dirname(shadow_mod.__file__)
+  banned_import_prefixes = ("opendbc.can", "opendbc.car.chrysler", "opendbc.car.interfaces", "opendbc.sunnypilot",
+                            "openpilot.selfdrive.car", "openpilot.selfdrive.pandad", "openpilot.selfdrive.controls.controlsd",
+                            "openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management",
+                            "openpilot.sunnypilot.selfdrive.controls.controlsd_ext")
+  banned_calls = ("send", "pub_sock", "PubMaster", "create_cruise_buttons", "make_can_msg")
+  for fn in os.listdir(pkg_dir):
+    if not fn.endswith(".py"):
+      continue
+    tree = ast.parse(open(os.path.join(pkg_dir, fn)).read(), filename=fn)
+    for node in ast.walk(tree):
+      if isinstance(node, ast.Import):
+        for a in node.names:
+          assert not a.name.startswith(banned_import_prefixes), f"{fn} imports {a.name}"
+      elif isinstance(node, ast.ImportFrom) and node.module:
+        assert not node.module.startswith(banned_import_prefixes), f"{fn} imports from {node.module}"
+        for a in node.names:
+          assert a.name not in banned_calls, f"{fn} imports {a.name}"
+      elif isinstance(node, ast.Call):
+        f = node.func
+        name = f.attr if isinstance(f, ast.Attribute) else (f.id if isinstance(f, ast.Name) else None)
+        assert name not in banned_calls, f"{fn} calls {name}()"
+
+
+def test_update_targets_unmodified_by_shadow():
+  """update_targets never sees the shadow: its source has no reference to ram_shadow."""
+  import inspect
+  from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
+  src = inspect.getsource(LongitudinalPlannerSP.update_targets)
+  assert "ram_shadow" not in src and "shadow" not in src.lower()

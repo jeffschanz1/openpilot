@@ -128,7 +128,6 @@ class RamShadowController:
 
   def _gather(self, sm, planner, msg) -> ShadowInputs:
     CS = sm['carState']
-    CC = sm['carControl']
     rs = sm['radarState']
     md = sm['modelV2']
     ss_sp = sm['selfdriveStateSP']
