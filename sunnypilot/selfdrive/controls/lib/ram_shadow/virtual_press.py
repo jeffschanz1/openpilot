@@ -39,6 +39,7 @@ class TapOutput:
   taps_last_second: int = 0
   floor_blocked: bool = False
   rate_limited: bool = False
+  time_gap_forced_release: bool = False   # a press was ended early because the planner clock jumped
 
 
 class VirtualTapScheduler:
@@ -50,6 +51,7 @@ class VirtualTapScheduler:
     self._inflight: deque[tuple[float, int]] = deque()   # (apply_t, direction)
     self._tap_times: deque[float] = deque()
     self._initialized = False
+    self.forced_release_count = 0
 
   def reset(self) -> None:
     self.offset_units = 0
@@ -81,11 +83,25 @@ class VirtualTapScheduler:
       _, direction = self._inflight.popleft()
       self.offset_units += direction
 
-    # 2. finish an active press after TAP_PRESS_S (never longer than TAP_PRESS_MAX_S)
+    # 1b. a clock that jumped backwards by more than a second invalidates the cadence timers (not the offset)
+    if t < self._release_t - 1.0:
+      self._tap_times.clear()
+      self._release_t = t - C.TAP_GAP_S
+      if self._press_dir != 0:
+        self._press_dir = 0
+        self.forced_release_count += 1
+        out.time_gap_forced_release = True
+
+    # 2. finish an active press after TAP_PRESS_S. A real sender would have released on time; if the planner
+    #    clock jumped (stall, late modelV2) past TAP_PRESS_MAX_S we record a forced release instead of failing.
     if self._press_dir != 0:
       held = t - self._press_start_t
-      assert held <= C.TAP_PRESS_MAX_S + 1e-6, "virtual press exceeded TAP_PRESS_MAX_S"
-      if held >= C.TAP_PRESS_S - 1e-6:
+      if held > C.TAP_PRESS_MAX_S or held < 0.:
+        self._press_dir = 0
+        self._release_t = t
+        self.forced_release_count += 1
+        out.time_gap_forced_release = True
+      elif held >= C.TAP_PRESS_S - 1e-6:
         self._press_dir = 0
         self._release_t = t
     # a reset/disallow mid-press releases immediately
@@ -122,7 +138,7 @@ class VirtualTapScheduler:
     out.press_active = self._press_dir != 0
     out.offset_units = self.offset_units
     out.taps_in_flight = len(self._inflight)
-    out.time_since_last_press = min(t - self._press_start_t, 1e4) if self._press_start_t > -1e8 else 1e4
-    out.time_since_last_release = min(t - self._release_t, 1e4)
+    out.time_since_last_press = max(0., min(t - self._press_start_t, 1e4)) if self._press_start_t > -1e8 else 1e4
+    out.time_since_last_release = max(0., min(t - self._release_t, 1e4))
     out.taps_last_second = len(self._tap_times)
     return out

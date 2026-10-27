@@ -49,6 +49,15 @@ def extract(paths, out_csv, with_can=False):
   for path in paths:
     for ev in iter_events(path):
       which = ev.which()
+      if which == "initData":
+        # Schema caveat: ramShadow is field @8 of this fork's LongitudinalPlanSP. A log from another branch
+        # that later defines its own @8 would decode here as garbage, so record what produced the log.
+        try:
+          health["branch:" + str(ev.initData.gitBranch)] += 1
+          health["commit:" + str(ev.initData.gitCommit)[:12]] += 1
+        except Exception:
+          pass
+        continue
       if with_can and which == "can":
         for c in ev.can:
           if c.address == DAS_4_ADDR and c.src == 2:
@@ -99,6 +108,10 @@ def main():
     sys.exit(1)
   for k in sorted(health):
     print(f"{k}: {health[k]}")
+  branches = [k[len("branch:"):] for k in health if k.startswith("branch:")]
+  if branches and not any("ram-shadow" in b for b in branches):
+    msg = f"WARNING: log was written by branch {branches}; ramShadow (LongitudinalPlanSP @8) is only meaningful"
+    print(msg + " for ram-shadow branches and may be mis-decoded here")
   frac = health["enabled"] / max(1, health["rows"])
   print(f"enabled fraction: {frac:.3f}")
   print(f"wrote {args.out}")

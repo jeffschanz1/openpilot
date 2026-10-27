@@ -42,7 +42,7 @@ SCALARS = [
   "virtualOffsetMph", "deltaTapsNow", "plannedTaps", "intendedPress", "pressActive", "tapsInFlight",
   "timeSinceLastPress", "timeSinceLastRelease", "tapsLastSecond",
   "floorBlocked", "hysteresisSuppressed", "rateLimited", "wouldConflictSla", "wouldConflictScc",
-  "yieldToLowerSource", "driverOverrideActive", "leadFar", "leadLowProb",
+  "yieldToLowerSource", "driverOverrideActive", "leadFar", "leadLowProb", "timeGapForcedRelease", "inputsClamped",
 ]
 LEAD_FIELDS = ["present", "dRel", "vRel", "vLead", "aLeadK", "aLeadTau", "modelProb"]
 MODEL_VEL_T = ("0", "1", "2", "4", "6")

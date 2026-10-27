@@ -6,7 +6,11 @@ SubMaster, the planner object (read-only) and the longitudinalPlanSP.ramShadow b
 reads inputs, runs the pure policy and the virtual tap scheduler, and writes the result into
 the log sub-struct. It has no return value, touches no planner attribute, and holds no handle
 to anything that can reach CAN. Every exception is caught, counted and reported in the log.
+
+Inputs are sanitized before use: non-finite or implausible values are replaced and counted in
+inputsClamped, and every integer written to the message is range-clamped to its capnp type.
 """
+import math
 import os
 import time
 
@@ -46,35 +50,102 @@ def _nearest_idx(ts, t):
 MODEL_VEL_IDX = [_nearest_idx(MODEL_T, t) for t in C.MODEL_VEL_SAMPLE_T]
 PLAN_SPEED_IDX = [_nearest_idx(PLAN_T, t) for t in C.PLAN_SPEED_SAMPLE_T]
 
+# ------------------------------------------------------------------------------------------ range helpers
+I16 = (-32768, 32767)
+U8 = (0, 255)
+U16 = (0, 65535)
+U32 = (0, 4294967295)
+F32_MAX = 3.4e38
 
-def read_enabled_param(params: Params) -> bool:
+
+def clamp_int(v, lo_hi) -> int:
+  """Any number (incl. NaN/inf/huge) to an int inside [lo, hi]."""
+  lo, hi = lo_hi
+  try:
+    if isinstance(v, float):
+      if math.isnan(v):
+        return 0
+      if math.isinf(v):
+        return hi if v > 0 else lo
+      v = int(v)
+    else:
+      v = int(v)
+  except (TypeError, ValueError, OverflowError):
+    return 0
+  return lo if v < lo else hi if v > hi else v
+
+
+def f32(v, lo: float = -F32_MAX, hi: float = F32_MAX) -> float:
+  """Any value to a finite float inside [lo, hi]; NaN and non-numbers become 0."""
+  try:
+    v = float(v)
+  except (TypeError, ValueError, OverflowError):
+    return 0.
+  if math.isnan(v):
+    return 0.
+  return lo if v < lo else hi if v > hi else v
+
+
+# plausible physical ranges used both for the policy inputs and for the logged copies
+SPEED = (-10., 150.)      # m/s
+ACCEL = (-50., 50.)       # m/s2
+DIST = (-10., 1000.)      # m
+PROB = (0., 1.)
+LATACC = (-50., 50.)
+
+
+class _Sanitizer:
+  """Counts how many inputs had to be replaced or clamped this cycle."""
+
+  def __init__(self):
+    self.count = 0
+
+  def __call__(self, v, lo_hi=(-F32_MAX, F32_MAX)) -> float:
+    try:
+      x = float(v)
+    except (TypeError, ValueError, OverflowError):
+      self.count += 1
+      return 0.
+    if math.isnan(x) or math.isinf(x) or x < lo_hi[0] or x > lo_hi[1]:
+      self.count += 1
+      return f32(x, *lo_hi)
+    return x
+
+
+def read_enabled(params: Params | None, kill_file: str) -> bool:
   """
-  Default on. Reads RamShadowEnabled through the Params API when the key is compiled in
-  (a buildable branch), else the same file Params would use (prebuilt release has no new keys).
+  Default on. Off while the kill file exists. The kill file lives outside /data/params/d because
+  manager's clearAll() deletes every file there whose key is not compiled in (params.cc), which on the
+  prebuilt release would silently re-enable the shadow at every boot and onroad/offroad transition.
+  When a future buildable branch compiles the RamShadowEnabled key in, that param can also turn it off.
   """
   try:
-    return params.get_bool(C.PARAM_KEY)
-  except UnknownKeyName:
+    if os.path.exists(kill_file):
+      return False
+  except Exception:
     pass
+  if params is None:
+    return True
   try:
-    path = params.get_param_path(C.PARAM_KEY)
-    if not os.path.exists(path):
-      return True
-    with open(path, "rb") as f:
-      raw = f.read(16).strip().lower()
-    return raw not in (b"0", b"false", b"off")
+    return bool(params.get_bool(C.PARAM_KEY))
+  except UnknownKeyName:
+    return True
   except Exception:
     return True
 
 
 class RamShadowController:
   def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParamsSP, params: Params | None = None,
-               force_platform: bool = False):
+               force_platform: bool = False, kill_file: str | None = None):
     self.CP = CP
     self.CP_SP = CP_SP
-    self.params = params if params is not None else Params()
-    self.platform_ok = force_platform or (CP.carFingerprint in C.RAM_PLATFORMS)
-    self.param_on = read_enabled_param(self.params) if self.platform_ok else False
+    self.kill_file = kill_file if kill_file is not None else C.KILL_FILE
+    try:
+      self.params = params if params is not None else Params()
+    except Exception:
+      self.params = None
+    self.platform_ok = force_platform or (getattr(CP, "carFingerprint", "") in C.RAM_PLATFORMS)
+    self.param_on = False
     self.is_metric = False
     self.frame = 0
     self.error_count = 0
@@ -87,6 +158,7 @@ class RamShadowController:
     self._last_released_hold_ms = 0
     self._cluster_units_prev = None
     self._t_prev = None
+    self._was_enabled = False
     self.decision = ShadowDecision()
     self.tap = TapOutput()
     self._read_params(force=True)
@@ -100,86 +172,98 @@ class RamShadowController:
   def _read_params(self, force: bool = False) -> None:
     if force or self.frame % int(C.PARAMS_UPDATE_PERIOD_S / C.DT_PLANNER) == 0:
       try:
-        self.is_metric = self.params.get_bool("IsMetric")
+        self.is_metric = bool(self.params.get_bool("IsMetric")) if self.params is not None else False
       except Exception:
         self.is_metric = False
-      self.param_on = read_enabled_param(self.params) if self.platform_ok else False
+      self.param_on = read_enabled(self.params, self.kill_file) if self.platform_ok else False
+
+  def _reset_runtime_state(self) -> None:
+    """Called when the shadow is switched off so a later switch-on starts clean."""
+    self.policy = ShadowPolicy()
+    self.scheduler.reset()
+    self._release_toggle_prev = None
+    for k in self._held_cycles:
+      self._held_cycles[k] = 0
+    self._cluster_units_prev = None
+    self._t_prev = None
 
   def _buttons(self, sm, inp: ShadowInputs, msg) -> None:
     ss_sp = sm['selfdriveStateSP']
-    pressed = int(ss_sp.buttonsPressed)
-    toggle = int(ss_sp.buttonsReleaseToggle)
+    pressed = clamp_int(ss_sp.buttonsPressed, U16)
+    toggle = clamp_int(ss_sp.buttonsReleaseToggle, U16)
     released = 0 if self._release_toggle_prev is None else (toggle ^ self._release_toggle_prev)
     self._release_toggle_prev = toggle
     for bit in self._held_cycles:
       if pressed & (1 << bit):
-        self._held_cycles[bit] += 1
+        self._held_cycles[bit] = min(self._held_cycles[bit] + 1, 1300)
       else:
         if self._held_cycles[bit] > 0 or released & (1 << bit):
           self._last_released_hold_ms = max(1, self._held_cycles[bit]) * 50
         self._held_cycles[bit] = 0
     event_mask = 0
     for b in sm['carState'].buttonEvents:
-      event_mask |= 1 << int(b.type.raw)
+      event_mask |= 1 << (clamp_int(b.type.raw, (0, 15)))
     inp.cruise_button_held = bool(pressed & CRUISE_BUTTON_BITS)
     inp.cruise_button_released = bool((released | event_mask) & CRUISE_BUTTON_BITS)
     inp.cancel_pressed = bool((pressed | released | event_mask) & CANCEL_BIT)
     msg.buttonsPressedMask = pressed & 0xFFFF
     msg.buttonsReleasedMask = released & 0xFFFF
     msg.buttonsEventMask = event_mask & 0xFFFF
-    msg.accelHeldMs = min(self._held_cycles[BTN_ACCEL] * 50, 65535)
-    msg.decelHeldMs = min(self._held_cycles[BTN_DECEL] * 50, 65535)
-    msg.lastReleasedHoldMs = min(self._last_released_hold_ms, 65535)
+    msg.accelHeldMs = clamp_int(self._held_cycles[BTN_ACCEL] * 50, U16)
+    msg.decelHeldMs = clamp_int(self._held_cycles[BTN_DECEL] * 50, U16)
+    msg.lastReleasedHoldMs = clamp_int(self._last_released_hold_ms, U16)
 
   def _gather(self, sm, planner, msg) -> ShadowInputs:
     CS = sm['carState']
     rs = sm['radarState']
     md = sm['modelV2']
     ss_sp = sm['selfdriveStateSP']
+    san = _Sanitizer()
 
-    t = sm.logMonoTime['modelV2'] / 1e9 if sm.logMonoTime.get('modelV2', 0) else time.monotonic()
+    mono = sm.logMonoTime.get('modelV2', 0) if hasattr(sm.logMonoTime, 'get') else 0
+    t = mono / 1e9 if mono else time.monotonic()
     dt = C.DT_PLANNER if self._t_prev is None else min(max(t - self._t_prev, 0.01), 0.5)
     self._t_prev = t
 
     inp = ShadowInputs(t=t, dt=dt, platform_ok=self.platform_ok, param_on=self.param_on, is_metric=self.is_metric)
-    inp.v_ego = float(CS.vEgo)
-    inp.a_ego = float(CS.aEgo)
+    inp.v_ego = san(CS.vEgo, SPEED)
+    inp.a_ego = san(CS.aEgo, ACCEL)
     inp.standstill = bool(CS.standstill)
     inp.gas_pressed = bool(CS.gasPressed)
     inp.brake_pressed = bool(CS.brakePressed)
     inp.cruise_enabled = bool(CS.cruiseState.enabled)
-    inp.v_cluster = float(CS.cruiseState.speedCluster) or float(CS.cruiseState.speed)  # older logs lack speedCluster
-    v_cruise_kph = float(CS.vCruise)
+    inp.v_cluster = san(CS.cruiseState.speedCluster, SPEED) or san(CS.cruiseState.speed, SPEED)  # older logs lack speedCluster
+    v_cruise_kph = san(CS.vCruise, (0., 1000.))
     inp.v_driver = v_cruise_kph * C.KPH_TO_MS if 0. < v_cruise_kph < C.V_CRUISE_UNSET else inp.v_cluster
     self._buttons(sm, inp, msg)
 
     l1 = rs.leadOne
     inp.lead_present = bool(l1.status)
-    inp.lead_d_rel = float(l1.dRel)
-    inp.lead_v_rel = float(l1.vRel)
-    inp.lead_v_lead = float(l1.vLead)
-    inp.lead_a = float(l1.aLeadK)
-    inp.lead_prob = float(l1.modelProb)
+    inp.lead_d_rel = san(l1.dRel, DIST)
+    inp.lead_v_rel = san(l1.vRel, SPEED)
+    inp.lead_v_lead = san(l1.vLead, SPEED)
+    inp.lead_a = san(l1.aLeadK, ACCEL)
+    inp.lead_prob = san(l1.modelProb, PROB)
     leads = md.leadsV3
     if len(leads) > 0:
       l0 = leads[0]
-      inp.model_lead_prob = float(l0.prob)
+      inp.model_lead_prob = san(l0.prob, PROB)
       if len(l0.v) > 1:
-        inp.model_lead_v0 = float(l0.v[0])
-        inp.model_lead_v2 = float(l0.v[1])
+        inp.model_lead_v0 = san(l0.v[0], SPEED)
+        inp.model_lead_v2 = san(l0.v[1], SPEED)
 
     inp.lp_source_is_cruise = planner.source == LongitudinalPlanSource.cruise
-    inp.lp_v_target = float(planner.output_v_target)
+    inp.lp_v_target = san(planner.output_v_target, SPEED)
     inp.sla_engaged = planner.sla.state in SLA_ENGAGED_STATES
     inp.scc_active = (planner.scc.vision.state in SCC_V_ACTIVE_STATES) or (planner.scc.map.state in SCC_M_ACTIVE_STATES)
     inp.virtual_offset_units = self.scheduler.offset_units
 
-    # ---- raw input snapshot into the log
+    # ---- raw input snapshot into the log (sanitized values)
     msg.isMetric = self.is_metric
     msg.vEgo = inp.v_ego
     msg.aEgo = inp.a_ego
     msg.standstill = inp.standstill
-    msg.gear = int(CS.gearShifter.raw) & 0xFF
+    msg.gear = clamp_int(CS.gearShifter.raw, U8)
     msg.gasPressed = inp.gas_pressed
     msg.brakePressed = inp.brake_pressed
     msg.cruiseEnabled = inp.cruise_enabled
@@ -189,90 +273,90 @@ class RamShadowController:
     cluster_units = to_units(inp.v_cluster, self.is_metric)
     if self._cluster_units_prev is not None and cluster_units != self._cluster_units_prev:
       msg.clusterChanged = True
-      msg.clusterDeltaMph = max(-32768, min(32767, cluster_units - self._cluster_units_prev))
+      msg.clusterDeltaMph = clamp_int(cluster_units - self._cluster_units_prev, I16)
     self._cluster_units_prev = cluster_units
 
     for dst, src in ((msg.leadOne, rs.leadOne), (msg.leadTwo, rs.leadTwo)):
       dst.present = bool(src.status)
-      dst.dRel = float(src.dRel)
-      dst.vRel = float(src.vRel)
-      dst.vLead = float(src.vLead)
-      dst.aLeadK = float(src.aLeadK)
-      dst.aLeadTau = float(src.aLeadTau)
-      dst.modelProb = float(src.modelProb)
+      dst.dRel = san(src.dRel, DIST)
+      dst.vRel = san(src.vRel, SPEED)
+      dst.vLead = san(src.vLead, SPEED)
+      dst.aLeadK = san(src.aLeadK, ACCEL)
+      dst.aLeadTau = san(src.aLeadTau, (0., 100.))
+      dst.modelProb = san(src.modelProb, PROB)
     if len(leads) > 0:
       l0 = leads[0]
-      msg.modelLeadProb = float(l0.prob)
+      msg.modelLeadProb = inp.model_lead_prob
       if len(l0.x) > 2 and len(l0.v) > 2 and len(l0.a) > 0:
-        msg.modelLeadX0 = float(l0.x[0])
-        msg.modelLeadV0 = float(l0.v[0])
-        msg.modelLeadA0 = float(l0.a[0])
-        msg.modelLeadX2 = float(l0.x[1])
-        msg.modelLeadV2 = float(l0.v[1])
-        msg.modelLeadV4 = float(l0.v[2])
+        msg.modelLeadX0 = san(l0.x[0], DIST)
+        msg.modelLeadV0 = san(l0.v[0], SPEED)
+        msg.modelLeadA0 = san(l0.a[0], ACCEL)
+        msg.modelLeadX2 = san(l0.x[1], DIST)
+        msg.modelLeadV2 = san(l0.v[1], SPEED)
+        msg.modelLeadV4 = san(l0.v[2], SPEED)
       if len(l0.xStd) > 0 and len(l0.vStd) > 0:
-        msg.modelLeadXStd0 = float(l0.xStd[0])
-        msg.modelLeadVStd0 = float(l0.vStd[0])
+        msg.modelLeadXStd0 = san(l0.xStd[0], (0., 1000.))
+        msg.modelLeadVStd0 = san(l0.vStd[0], (0., 1000.))
 
     vel = md.velocity.x
     if len(vel) == ModelConstants.IDX_N:
-      msg.modelVel = [float(vel[i]) for i in MODEL_VEL_IDX]
+      msg.modelVel = [san(vel[i], SPEED) for i in MODEL_VEL_IDX]
     traj = getattr(planner, 'v_desired_trajectory', None)
     if traj is not None and len(traj) == CONTROL_N:
-      msg.planSpeeds = [float(traj[i]) for i in PLAN_SPEED_IDX]
+      msg.planSpeeds = [san(traj[i], SPEED) for i in PLAN_SPEED_IDX]
     mpc = getattr(planner, 'mpc', None)
     if mpc is not None:
-      msg.planSource = int(getattr(mpc, 'source', 0)) & 0xFF
-    msg.planATarget = float(getattr(planner, 'output_a_target', 0.))
+      msg.planSource = clamp_int(getattr(mpc, 'source', 0), U8)
+    msg.planATarget = san(getattr(planner, 'output_a_target', 0.), ACCEL)
     msg.planHasLead = inp.lead_present
 
     msg.slaState = planner.sla.state
     msg.slaEnabled = bool(planner.sla.is_enabled)
-    msg.slaVTarget = float(planner.sla.output_v_target)
+    msg.slaVTarget = san(planner.sla.output_v_target, SPEED)
     msg.sccVisionState = planner.scc.vision.state
-    msg.sccVisionVTarget = float(planner.scc.vision.output_v_target)
-    msg.sccVisionCurLatAcc = float(planner.scc.vision.current_lat_acc)
-    msg.sccVisionMaxPredLatAcc = float(planner.scc.vision.max_pred_lat_acc)
+    msg.sccVisionVTarget = san(planner.scc.vision.output_v_target, SPEED)
+    msg.sccVisionCurLatAcc = san(planner.scc.vision.current_lat_acc, LATACC)
+    msg.sccVisionMaxPredLatAcc = san(planner.scc.vision.max_pred_lat_acc, LATACC)
     msg.sccMapState = planner.scc.map.state
-    msg.sccMapVTarget = float(planner.scc.map.output_v_target)
+    msg.sccMapVTarget = san(planner.scc.map.output_v_target, SPEED)
     msg.lpSource = planner.source
     msg.lpVTarget = inp.lp_v_target
     icbm = ss_sp.intelligentCruiseButtonManagement
     msg.icbmState = icbm.state
     msg.icbmSendButton = icbm.sendButton
-    msg.icbmVTarget = float(icbm.vTarget)
+    msg.icbmVTarget = san(icbm.vTarget, SPEED)
     msg.icbmAvailable = not bool(self.CP_SP.pcmCruiseSpeed)
+    msg.inputsClamped = clamp_int(san.count, U8)
     return inp
 
   def _fill_outputs(self, inp: ShadowInputs, d: ShadowDecision, tap: TapOutput, msg) -> None:
-    unit_round = lambda v: to_units(v, inp.is_metric)  # noqa: E731
-    cluster_units = unit_round(inp.v_cluster)
+    cluster_units = to_units(inp.v_cluster, inp.is_metric)
     virtual_units = cluster_units + tap.offset_units
     unit = C.KPH_TO_MS if inp.is_metric else C.MPH_TO_MS
 
     msg.leadValid = d.lead_valid
-    msg.vFlow = d.v_flow
-    msg.vLeadFilt = d.v_lead_filt
-    msg.closing = d.closing
-    msg.timeGap = d.time_gap
-    msg.vLeadPred2 = d.v_lead_pred2
+    msg.vFlow = f32(d.v_flow)
+    msg.vLeadFilt = f32(d.v_lead_filt)
+    msg.closing = f32(d.closing)
+    msg.timeGap = f32(d.time_gap)
+    msg.vLeadPred2 = f32(d.v_lead_pred2)
 
     msg.state = int(d.state)
     msg.reason = int(d.reason)
-    msg.vDriverTarget = d.v_driver_target
-    msg.vShadowTarget = d.v_shadow_target
-    msg.shadowTargetMph = unit_round(d.v_shadow_target)
-    msg.vVirtual = virtual_units * unit
-    msg.virtualMph = virtual_units
-    msg.virtualOffsetMph = tap.offset_units
-    msg.deltaTapsNow = (unit_round(d.v_shadow_target) - cluster_units) if d.state in ACTIVE_STATES else 0
-    msg.plannedTaps = tap.planned_taps if d.allow_taps else 0
+    msg.vDriverTarget = f32(d.v_driver_target)
+    msg.vShadowTarget = f32(d.v_shadow_target)
+    msg.shadowTargetMph = clamp_int(to_units(d.v_shadow_target, inp.is_metric), I16)
+    msg.vVirtual = f32(virtual_units * unit)
+    msg.virtualMph = clamp_int(virtual_units, I16)
+    msg.virtualOffsetMph = clamp_int(tap.offset_units, I16)
+    msg.deltaTapsNow = clamp_int(to_units(d.v_shadow_target, inp.is_metric) - cluster_units, I16) if d.state in ACTIVE_STATES else 0
+    msg.plannedTaps = clamp_int(tap.planned_taps, I16) if d.allow_taps else 0
     msg.intendedPress = int(tap.press)
     msg.pressActive = tap.press_active
-    msg.tapsInFlight = min(tap.taps_in_flight, 255)
-    msg.timeSinceLastPress = tap.time_since_last_press
-    msg.timeSinceLastRelease = tap.time_since_last_release
-    msg.tapsLastSecond = min(tap.taps_last_second, 255)
+    msg.tapsInFlight = clamp_int(tap.taps_in_flight, U8)
+    msg.timeSinceLastPress = f32(tap.time_since_last_press, 0., 1e6)
+    msg.timeSinceLastRelease = f32(tap.time_since_last_release, 0., 1e6)
+    msg.tapsLastSecond = clamp_int(tap.taps_last_second, U8)
 
     msg.floorBlocked = d.floor_blocked or tap.floor_blocked
     msg.hysteresisSuppressed = d.hysteresis_suppressed
@@ -283,6 +367,7 @@ class RamShadowController:
     msg.driverOverrideActive = d.driver_override_active
     msg.leadFar = d.lead_far
     msg.leadLowProb = d.lead_low_prob
+    msg.timeGapForcedRelease = tap.time_gap_forced_release
 
   # ------------------------------------------------------------------------------------------
   def update_and_fill(self, sm, planner, msg) -> None:
@@ -290,7 +375,7 @@ class RamShadowController:
     t0 = time.perf_counter()
     self.frame += 1
     try:
-      msg.frame = self.frame
+      msg.frame = clamp_int(self.frame, U32)
       msg.monoTime = time.monotonic_ns()
       if not self.platform_ok:
         # Not a Ram 1500: no input gathering, no policy. The sub-struct carries only the gate result.
@@ -300,6 +385,15 @@ class RamShadowController:
         return
       self._read_params()
       msg.enabled = self.param_on
+      if not self.param_on:
+        # Switched off (kill file present): no gathering, no policy, no scheduler. Only the gate result is logged.
+        if self._was_enabled:
+          self._reset_runtime_state()
+        self._was_enabled = False
+        msg.state = int(State.disabled)
+        msg.reason = int(Reason.paramOff)
+        return
+      self._was_enabled = True
       inp = self._gather(sm, planner, msg)
       d = self.policy.update(inp)
       tap = self.scheduler.update(
@@ -314,9 +408,15 @@ class RamShadowController:
       self._fill_outputs(inp, d, tap, msg)
     except Exception as e:  # fail-safe: the planner must never see a shadow exception
       self.error_count += 1
-      self.last_error = f"{type(e).__name__}: {e}"[:C.LAST_ERROR_MAX_CHARS]
+      try:
+        self.last_error = f"{type(e).__name__}: {e}"[:C.LAST_ERROR_MAX_CHARS]
+      except Exception:
+        self.last_error = type(e).__name__[:C.LAST_ERROR_MAX_CHARS]
       if self.error_count <= C.MAX_ERRORS_LOGGED:
-        cloudlog.exception("ram_shadow: exception in shadow update (count=%d)", self.error_count)
+        try:
+          cloudlog.exception("ram_shadow: exception in shadow update (count=%d)", self.error_count)
+        except Exception:
+          pass
       try:
         msg.state = int(State.disabled)
         msg.reason = int(Reason.error)
@@ -324,8 +424,8 @@ class RamShadowController:
         pass
     finally:
       try:
-        msg.errorCount = self.error_count
+        msg.errorCount = clamp_int(self.error_count, U32)
         msg.lastError = self.last_error
-        msg.computeTimeUs = min(int((time.perf_counter() - t0) * 1e6), 65535)
+        msg.computeTimeUs = clamp_int((time.perf_counter() - t0) * 1e6, U16)
       except Exception:
         pass

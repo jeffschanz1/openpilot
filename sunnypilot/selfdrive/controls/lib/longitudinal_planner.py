@@ -14,7 +14,14 @@ from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAle
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver
-from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.shadow import RamShadowController
+from openpilot.common.swaglog import cloudlog
+
+# Ram 1500 passive longitudinal shadow (log only). Imported defensively: if the package or its schema is
+# unavailable the planner runs exactly as stock and never raises because of it.
+try:
+  from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.shadow import RamShadowController
+except Exception:
+  RamShadowController = None
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.sunnypilot.models.helpers import get_active_bundle
 
@@ -39,7 +46,14 @@ class LongitudinalPlannerSP:
 
     # Ram 1500 passive longitudinal shadow (log only). Its only output is longitudinalPlanSP.ramShadow;
     # it is never consulted by update_targets and has no path to carControl, ICBM or CAN.
-    self.ram_shadow = RamShadowController(CP, CP_SP)
+    # A failed import or constructor leaves self.ram_shadow None and the planner behaves as stock.
+    self.ram_shadow = None
+    self.ram_shadow_publish_errors = 0
+    if RamShadowController is not None:
+      try:
+        self.ram_shadow = RamShadowController(CP, CP_SP)
+      except Exception:
+        cloudlog.exception("ram_shadow: controller construction failed, shadow disabled")
 
   def is_e2e(self, sm: messaging.SubMaster) -> bool:
     experimental_mode = sm['selfdriveState'].experimentalMode
@@ -144,6 +158,14 @@ class LongitudinalPlannerSP:
     e2eAlerts.leadDepartAlert = self.e2e_alerts_helper.lead_depart_alert
 
     # Ram shadow: fills only the ramShadow sub-struct, after every actuation-relevant field above is final.
-    self.ram_shadow.update_and_fill(sm, self, longitudinalPlanSP.ramShadow)
+    # The field access itself is inside the try: running this Python against a schema without ramShadow
+    # (for example a partially updated checkout) must not take plannerd down.
+    if self.ram_shadow is not None:
+      try:
+        self.ram_shadow.update_and_fill(sm, self, longitudinalPlanSP.ramShadow)
+      except Exception:
+        self.ram_shadow_publish_errors += 1
+        if self.ram_shadow_publish_errors <= 5:
+          cloudlog.exception("ram_shadow: publish hook failed (count=%d)", self.ram_shadow_publish_errors)
 
     pm.send('longitudinalPlanSP', plan_sp_send)

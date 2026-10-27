@@ -7,35 +7,61 @@ every planner cycle (20 Hz in rlog, 2 Hz in qlog). It sends nothing to the truck
 Code: `sunnypilot/selfdrive/controls/lib/ram_shadow/` (constants, target policy, virtual tap scheduler,
 controller). Design and provenance of every constant: `constants.py`.
 
-## Turning it off and on
+## Turning it off and on: the kill file
 
-The gate is `RamShadowEnabled`, default on. On this prebuilt branch the key is not compiled into Params,
-so write the file Params would use:
+The switch is the presence of `/data/ram_shadow_disabled`. It is checked every 3 s by the planner; while it
+exists the shadow reads no inputs and computes nothing, and every log row carries
+`enabled=0, state=disabled, reason=paramOff`.
 
-    ssh comma@<device> 'echo -n 0 > /data/params/d/RamShadowEnabled'   # off, picked up within 3 s
-    ssh comma@<device> 'rm /data/params/d/RamShadowEnabled'            # back to default (on)
+    ssh comma@<device> 'touch /data/ram_shadow_disabled'   # off, picked up within 3 s, survives reboots
+    ssh comma@<device> 'rm /data/ram_shadow_disabled'      # back on
 
-The shadow is also inert on any car other than RAM_1500_5TH_GEN.
+Why a file under `/data` and not a Param: on this prebuilt branch no new Params key is compiled in, and
+manager's `Params.clearAll()` deletes every file in `/data/params/d` whose key is unknown, at boot and on
+each onroad/offroad transition. A `RamShadowEnabled` file there would vanish on the next start and the
+shadow would come back on. `/data` persists across reboots and sunnypilot updates. When a buildable
+branch compiles the `RamShadowEnabled` key in, that Param is honoured too.
+
+The shadow is also inert on any car other than RAM_1500_5TH_GEN, and the planner keeps running as stock if
+the shadow package fails to import, its constructor raises, or the running schema has no `ramShadow` field
+(the hook is wrapped and counted in `cloudlog`).
+
+## Pre-drive check (parked, over ssh)
+
+    cd /data/openpilot && PYTHONPATH=/data/openpilot python3 tools/ram_shadow/predrive_check.py
+
+Imports the real planner stack on the device, confirms the schema carries `ramShadow`, reports the kill-file
+state, runs the planner through 400 synthetic cycles and prints the shadow's `errorCount` (must be 0),
+`computeTimeUs` and state histogram. Exit code 0 means go. Then, with the truck running but parked, `tmux a`
+should show plannerd with no traceback.
 
 ## Reading the log
 
     python3 tools/ram_shadow/extract_shadow_log.py -o day1.csv ROUTE--0/qlog.zst ROUTE--1/qlog.zst
     python3 tools/ram_shadow/extract_shadow_log.py -o route.csv --with-can ROUTE--*/rlog.zst
 
-Prints rows, enabled fraction, state histogram, errorCount, compute time, and writes one CSV row per
-planner cycle. `--with-can` joins the camera's DAS_4 set speed and follow-distance setting from the
-raw CAN stream. Column reference: `tools/ram_shadow/shadow_csv.py` (`COLUMNS`).
+Prints rows, enabled fraction, state histogram, errorCount, compute time, the branch and commit that wrote
+the log, and writes one CSV row per planner cycle. `--with-can` joins the camera's DAS_4 set speed,
+ACC state and follow-distance setting from the raw CAN stream. Column reference:
+`tools/ram_shadow/shadow_csv.py` (`COLUMNS`).
 
-Day-1 health check: `enabled fraction` close to 1 while ACC is on, `errorCount_max` 0, `state`
-cycling through idle / trafficCap / earlyCoast / restore in traffic, `vClusterMph` equal to the dash.
+Day-1 health check: `enabled fraction` close to 1 while ACC is on, `errorCount_max` 0, `inputsClamped`
+almost always 0, `timeGapForcedRelease` rare, `state` cycling through idle / trafficCap / earlyCoast /
+restore in traffic, `vClusterMph` equal to the dash.
+
+Schema caveat: `ramShadow` is field `@8` of this fork's `LongitudinalPlanSP`. If upstream sunnypilot later
+adds its own `@8`, logs from that branch would decode here as nonsense and this fork's logs would decode
+wrongly there. The extractor prints the writing branch and warns when it is not a `ram-shadow` branch;
+check it before trusting a CSV.
 
 ## Replaying and tuning offline
 
     python3 tools/ram_shadow/replay_shadow.py -o replay.csv ROUTE--*/rlog.zst
 
-Re-runs the shadow over the logged inputs with the current code and constants. Given the same inputs
-it reproduces the on-device decisions cycle for cycle (tested), so edit `constants.py`, replay, and
-compare CSVs to tune without driving. `--force-platform` runs on logs from other cars.
+Re-runs the shadow over the logged inputs with the current code and constants, ignoring the device kill
+file. Given the same inputs it reproduces the on-device decisions cycle for cycle (tested), so edit
+`constants.py`, replay, and compare CSVs to tune without driving. `--force-platform` runs on logs from
+other cars.
 
 ## Tests
 

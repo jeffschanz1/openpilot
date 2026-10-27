@@ -81,5 +81,9 @@ LAST_ERROR_MAX_CHARS = 120
 MODEL_VEL_SAMPLE_T = (0.0, 1.0, 2.0, 4.0, 6.0)      # s, sampled from modelV2.velocity.x (33 points over 10 s)
 PLAN_SPEED_SAMPLE_T = (0.0, 0.5, 1.0, 2.0, 2.5)     # s, sampled from longitudinalPlan speeds (17 points over 2.5 s)
 
-PARAM_KEY = "RamShadowEnabled"  # bool, default on in this fork; see shadow.py read_enabled_param()
+PARAM_KEY = "RamShadowEnabled"  # bool; only honoured once a buildable branch compiles it into params_keys.h
+KILL_FILE = "/data/ram_shadow_disabled"  # presence turns the shadow off. Lives outside /data/params/d on purpose:
+                                         # manager's Params.clearAll() deletes every file there whose key is not
+                                         # compiled in (params.cc), at boot and on each onroad/offroad transition.
+                                         # /data persists across reboots and sunnypilot updates. See shadow.read_enabled().
 RAM_PLATFORMS = ("RAM_1500_5TH_GEN",)

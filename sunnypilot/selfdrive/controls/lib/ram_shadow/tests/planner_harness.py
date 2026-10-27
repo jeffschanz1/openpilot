@@ -5,7 +5,17 @@ usable from the replay tool. Installs import stubs only where native modules are
 """
 import os
 
-REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), *([".."] * 6)))
+def _find_repo_root() -> str:
+  """Walk up from this file (which may be reached through the openpilot/ symlink) to the tree root."""
+  d = os.path.abspath(os.path.dirname(__file__))
+  for _ in range(12):
+    if os.path.exists(os.path.join(d, "openpilot", "__init__.py")) and os.path.exists(os.path.join(d, "cereal", "__init__.py")):
+      return d
+    d = os.path.dirname(d)
+  return os.path.abspath(os.path.join(os.path.dirname(__file__), *([".."] * 7)))
+
+
+REPO_ROOT = _find_repo_root()
 
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.tests import stubs
 STUBS_INSTALLED = stubs.install_if_needed(REPO_ROOT)

@@ -93,7 +93,8 @@ def replay(paths, force_platform: bool, out_csv: str, fingerprint_override: str 
   cp.carFingerprint = fingerprint_override or "UNKNOWN"
   cp_sp = custom.CarParamsSP.new_message()
   cp_sp.pcmCruiseSpeed = True
-  ctrl = RamShadowController(cp.as_reader(), cp_sp.as_reader(), force_platform=force_platform)
+  # kill_file='' ignores the device kill switch: replay is offline and should always compute
+  ctrl = RamShadowController(cp.as_reader(), cp_sp.as_reader(), force_platform=force_platform, kill_file="")
   sm = ReplaySubMaster()
   view = PlannerView()
   stats = collections.Counter()

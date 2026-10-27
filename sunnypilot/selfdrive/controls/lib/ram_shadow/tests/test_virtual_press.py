@@ -1,5 +1,4 @@
 """Tests for the virtual tap scheduler (virtual_press.py)."""
-import pytest
 
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import constants as C
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.virtual_press import VirtualTapScheduler, Press
@@ -118,9 +117,34 @@ def test_no_taps_when_target_equals_virtual():
   assert all(o.planned_taps == 0 for o in outs)
 
 
-def test_press_max_assert_guard():
-  """If time jumps while a press is active, the scheduler refuses to pretend it held the button."""
+def test_time_gap_forces_release_and_recovers():
+  """
+  Regression (review finding 3): a 350 ms gap between planner cycles while a virtual press is active must
+  end the press with a logged flag, not raise. Every later cycle keeps working and tapping resumes.
+  """
   s = VirtualTapScheduler()
-  s.update(0., 60, 70, FLOOR, True, False)
-  with pytest.raises(AssertionError):
-    s.update(1.0, 60, 70, FLOOR, True, False)
+  o0 = s.update(0., 60, 70, FLOOR, True, False)
+  assert o0.press_started
+  o1 = s.update(0.35, 60, 70, FLOOR, True, False)   # planner stalled 350 ms mid-press
+  assert o1.time_gap_forced_release and not o1.press_active
+  assert s.forced_release_count == 1
+  outs = []
+  t = 0.35
+  for k in range(357):
+    t += DT
+    outs.append(s.update(t, 60, 70, FLOOR, allow=(k % 2 == 0), reset=False))
+  assert all(not o.time_gap_forced_release for o in outs)
+  assert sum(o.press_started for o in outs) > 0           # tapping resumed after the gap
+  assert outs[-1].offset_units < 0
+  assert all(o.time_since_last_press >= 0 and o.time_since_last_release >= 0 for o in outs)
+
+
+def test_clock_jump_backwards_is_tolerated():
+  s = VirtualTapScheduler()
+  run(s, 6, target=60)
+  off = s.offset_units + sum(d for _, d in s._inflight)
+  out = s.update(-100., 60, 70, FLOOR, True, False)     # clock reset
+  assert out.offset_units in (off, s.offset_units)       # offset is never invented or lost by a clock jump
+  outs = run(s, 20, target=60, t0=-100. + DT)
+  assert sum(o.press_started for o in outs) > 0
+  assert all(o.time_since_last_press >= 0 for o in outs)

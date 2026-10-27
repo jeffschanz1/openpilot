@@ -130,7 +130,15 @@ def floor_ms(is_metric: bool) -> float:
 
 
 def to_units(v_ms: float, is_metric: bool) -> int:
-  return int(round(v_ms / unit_ms(is_metric)))
+  """Whole dash units. Non-finite input gives 0 (and the caller's policy treats 0 as 'no speed')."""
+  try:
+    x = v_ms / unit_ms(is_metric)
+  except (TypeError, ValueError, OverflowError):
+    return 0
+  if x != x or x in (float("inf"), float("-inf")):
+    return 0
+  x = max(-1e6, min(1e6, x))
+  return int(round(x))
 
 
 def _mph(v: float) -> float:
@@ -173,6 +181,17 @@ class ShadowPolicy:
     self._v_lead_filt = _Filter(C.LEAD_V_FILTER_TAU_S)
     self._closing_filt = _Filter(C.LEAD_V_FILTER_TAU_S)
     self._lead_was_valid = False
+    self._last_t = None
+
+  def _check_time(self, t: float) -> None:
+    """Timers are absolute; if the clock jumps backwards (replay of joined routes, clock reset) forget them."""
+    if self._last_t is not None and t < self._last_t - 1.0:
+      self._target_changed_t = -1e9
+      self._cap_hold_t = -1e9
+      self._closing_last_t = -1e9
+      self._gas_released_t = -1e9
+      self._button_t = -1e9
+    self._last_t = t
 
   # ----------------------------------------------------------------------------------- helpers
   def _derive(self, inp: ShadowInputs, d: ShadowDecision) -> None:
@@ -267,6 +286,7 @@ class ShadowPolicy:
   def update(self, inp: ShadowInputs) -> ShadowDecision:
     d = ShadowDecision()
     d.v_driver_target = inp.v_driver
+    self._check_time(inp.t)
     self._derive(inp, d)
 
     # Gates that produce "disabled": the shadow holds no opinion and forgets its offset.

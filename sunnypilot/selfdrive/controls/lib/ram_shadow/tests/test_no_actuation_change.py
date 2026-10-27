@@ -13,6 +13,7 @@ sub-struct) and the ICBM outputs computed from longitudinalPlanSP are byte-ident
 Native modules missing on the test machine are replaced by stubs (tests/stubs.py); on device the real ones load.
 """
 import os
+import tempfile
 
 import pytest
 
@@ -61,13 +62,16 @@ def _icbm_trace(lpsp_bytes_list):
   return trace
 
 
+KILL_FILE = os.path.join(tempfile.mkdtemp(prefix="ram_shadow_kill_"), "ram_shadow_disabled")
+
+
 def _run(config):
   CP = H.make_cp()
   CP_SP = H.make_cp_sp()
+  C.KILL_FILE = KILL_FILE   # read at controller construction; keeps the test off /data
   if config == "param_off":
-    p = shadow_mod.Params()
-    with open(p.get_param_path(C.PARAM_KEY), "wb") as f:
-      f.write(b"0")
+    with open(KILL_FILE, "wb") as f:
+      f.write(b"")
 
   def factory():
     planner = LongitudinalPlanner(CP, CP_SP)
@@ -84,7 +88,7 @@ def _run(config):
   finally:
     if config == "param_off":
       try:
-        os.remove(shadow_mod.Params().get_param_path(C.PARAM_KEY))
+        os.remove(KILL_FILE)
       except FileNotFoundError:
         pass
   return planner, out
@@ -111,11 +115,13 @@ def test_shadow_was_actually_active(runs):
 
 
 def test_param_off_disables(runs):
+  """With the kill file present nothing is gathered or computed; only the gate result is logged."""
   _, out = runs["param_off"]
   for _, lpsp in out:
     _, _, _, sh = _plan_sp_dict_and_bytes(lpsp)
     assert sh['enabled'] is False and sh['state'] == 'disabled' and sh['reason'] == 'paramOff'
     assert sh['intendedPress'] == 'none' and sh['plannedTaps'] == 0
+    assert sh['vEgo'] == 0.0 and sh.get('leadOne', {}).get('present', False) is False   # inputs were never read
 
 
 def test_faulting_shadow_is_contained(runs):

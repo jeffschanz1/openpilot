@@ -567,6 +567,8 @@ struct RamShadowLog {
   driverOverrideActive @84 :Bool;
   leadFar @85 :Bool;
   leadLowProb @86 :Bool;
+  timeGapForcedRelease @87 :Bool;   # a virtual press was cut short because planner cycles were far apart
+  inputsClamped @88 :UInt8;         # inputs replaced or range-clamped this cycle (NaN, inf, implausible)
 
   struct LeadSnapshot {
     present @0 :Bool;
