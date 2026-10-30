@@ -249,9 +249,51 @@ def _install_long_mpc():
   sys.modules["openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc"] = m
 
 
+# ------------------------------------------------------------------------------- POSIX-only stdlib
+def _install_posix_stdlib(installed: list[str]):
+  """fcntl and termios exist on every Linux Python (device, CI) but not on Windows. The hardware layer imports
+  them at module level, and the planner imports the hardware layer, so a Windows checkout needs placeholders
+  to import the planner at all. Constants exist; any call raises, so nothing can silently pretend to work."""
+  def _raise(*a, **k):
+    raise OSError("POSIX-only module stubbed for a non-POSIX dev box; this call is not available here")
+
+  if not _try("fcntl"):
+    m = types.ModuleType("fcntl")
+    for k, v in dict(LOCK_SH=1, LOCK_EX=2, LOCK_NB=4, LOCK_UN=8, F_GETFL=3, F_SETFL=4, F_GETFD=1, F_SETFD=2).items():
+      setattr(m, k, v)
+    for fn in ("fcntl", "ioctl", "flock", "lockf"):
+      setattr(m, fn, _raise)
+    sys.modules["fcntl"] = m
+    installed.append("fcntl")
+  if not _try("termios"):
+    m = types.ModuleType("termios")
+    for k, v in dict(TCSANOW=0, TCSADRAIN=1, TCSAFLUSH=2, TCIFLUSH=0, TCOFLUSH=1, TCIOFLUSH=2).items():
+      setattr(m, k, v)
+    for fn in ("tcgetattr", "tcsetattr", "tcflush", "tcdrain", "tcsendbreak"):
+      setattr(m, fn, _raise)
+    m.error = OSError
+    sys.modules["termios"] = m
+    installed.append("termios")
+
+
+def _detach_swaglog_ipc_handler(installed: list[str]):
+  """cloudlog ships records to logmessaged over a zmq ipc:// socket. On Windows the bundled libzmq has no ipc
+  transport, so the first cloudlog call raises ZMQError out of the planner's own error path and the open socket
+  can hang the interpreter at exit. On a non-POSIX box drop that handler; the stderr handler stays."""
+  if os.name != "nt":
+    return
+  from openpilot.common import swaglog
+  for h in list(swaglog.cloudlog.handlers):
+    if isinstance(h, swaglog.UnixDomainSocketHandler):
+      swaglog.cloudlog.removeHandler(h)
+      installed.append("swaglog.UnixDomainSocketHandler(removed)")
+
+
 def install_if_needed(repo_root: str) -> list[str]:
   """Install stubs for whatever fails to import. Returns the names installed (empty on device)."""
-  installed = []
+  installed: list[str] = []
+  _install_posix_stdlib(installed)
+  _detach_swaglog_ipc_handler(installed)
   if not _try("msgq"):
     _install_msgq()
     installed.append("msgq")

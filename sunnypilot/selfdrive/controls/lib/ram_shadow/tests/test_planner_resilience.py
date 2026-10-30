@@ -116,7 +116,10 @@ def test_release_schema_without_ramshadow_subprocess(tmp_path):
                   ignore=shutil.ignore_patterns("gen", "__pycache__"))
   (cereal_copy / "custom.capnp").write_text(old_schema.stdout)
   env = dict(os.environ)
-  env["PYTHONPATH"] = f"{tmp_path}{os.pathsep}{repo}"
+  # tmp_path first so `cereal` resolves to the copy; keep the parent's entries after it (a Windows checkout without
+  # the openpilot/ symlink shim needs the repo's parent directory on the path for `openpilot` to resolve)
+  inherited = [d for d in os.environ.get("PYTHONPATH", "").split(os.pathsep) if d]
+  env["PYTHONPATH"] = os.pathsep.join([str(tmp_path), repo] + inherited)
   # cwd=tmp_path so that sys.path[0] ('' for -c) also resolves `cereal` to the copy, not to the repo root
   r = subprocess.run([sys.executable, "-c", SUBPROCESS_SCRIPT], capture_output=True, text=True, env=env, timeout=300,
                      cwd=str(tmp_path))
