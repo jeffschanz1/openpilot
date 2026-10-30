@@ -65,7 +65,9 @@ other cars.
 
 The last segment of every drive is cut mid-message when the car shuts off. Both tools read every complete
 event before the cut, end that file's iteration, print one line to stderr and report `truncated_files: 1`
-in the summary. A damaged file (garbage, not a clean cut) still raises, with the path and event count.
+and `truncated_bytes` (the dropped tail, a few hundred bytes on Jeff's drives) in the summary. The reader
+re-parses the capnp framing before accepting a cut: a damaged size word mid-file raises with the byte offset
+and the claimed size instead of silently dropping the rest of the file.
 
 ## Tests
 
