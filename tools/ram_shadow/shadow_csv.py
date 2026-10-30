@@ -3,26 +3,71 @@ Shared helpers for the Ram shadow tools: open an rlog/qlog, iterate events, flat
 reader into one CSV row. Pure Python plus pycapnp; no msgq, no Params.
 """
 import bz2
+import io
+import os
+import sys
 
+import capnp
 from cereal import log  # schema loaded from this tree's cereal/*.capnp (pycapnp, no native build needed)
 
 MPH = 0.44704
 
+# capnp's wording when a message is cut off: body shorter than the segment table says, or a segment table of
+# fewer than 8 bytes. Anything else from capnp (e.g. an absurd segment count from garbage) is corruption and is
+# re-raised, so a truncated tail is tolerated but a damaged file is not silently half-read.
+_TRUNCATION_MARKERS = ("ends prematurely", "did not contain a root pointer")
 
-def read_log_bytes(path: str) -> bytes:
+
+def _note(stats, key: str, msg: str):
+  if stats is not None:
+    stats[key] += 1
+  print(msg, file=sys.stderr)
+
+
+def read_log_bytes(path: str, stats=None) -> bytes:
+  """Whole decompressed log. A .zst whose last frame was cut mid-write (the car shut off while the logger was
+  writing) yields everything that decodes and is counted in stats["truncated_zstd_files"]."""
   with open(path, "rb") as f:
     raw = f.read()
   if path.endswith(".bz2"):
     return bz2.decompress(raw)
   if path.endswith(".zst"):
     import zstandard
-    return zstandard.ZstdDecompressor().stream_reader(raw).read()
+    out = io.BytesIO()
+    with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(raw)) as reader:
+      while True:
+        try:
+          chunk = reader.read(1 << 20)
+        except zstandard.ZstdError as e:
+          _note(stats, "truncated_zstd_files", f"{path}: zstd frame cut short ({e}); using the {out.tell()} bytes that decoded")
+          break
+        if not chunk:
+          break
+        out.write(chunk)
+    return out.getvalue()
   return raw
 
 
-def iter_events(path: str):
-  raw = read_log_bytes(path)
-  yield from log.Event.read_multiple_bytes(raw, traversal_limit_in_words=2**63 - 1)
+def iter_events(path: str, stats=None):
+  """Yield every complete cereal Event in the file. The last segment of every drive is cut mid-message when the
+  car shuts off; that ends this file's iteration (counted in stats["truncated_files"]) instead of raising."""
+  raw = read_log_bytes(path, stats)
+  gen = log.Event.read_multiple_bytes(raw, traversal_limit_in_words=2**63 - 1)
+  n = 0
+  while True:
+    try:
+      ev = next(gen)
+    except StopIteration:
+      return
+    except capnp.KjException as e:
+      msg = str(e)
+      if any(m in msg for m in _TRUNCATION_MARKERS):
+        _note(stats, "truncated_files", f"{os.path.basename(os.path.dirname(path)) or path}/{os.path.basename(path)}: "
+              f"truncated after {n} events (normal for the last segment of a drive)")
+        return
+      raise capnp.KjException(f"{path}: corrupt capnp data after {n} events: {msg}") from e
+    n += 1
+    yield ev
 
 
 # Column order for the CSV. Sub-structs and lists are flattened with a suffix.

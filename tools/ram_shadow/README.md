@@ -63,6 +63,10 @@ file. Given the same inputs it reproduces the on-device decisions cycle for cycl
 `constants.py`, replay, and compare CSVs to tune without driving. `--force-platform` runs on logs from
 other cars.
 
+The last segment of every drive is cut mid-message when the car shuts off. Both tools read every complete
+event before the cut, end that file's iteration, print one line to stderr and report `truncated_files: 1`
+in the summary. A damaged file (garbage, not a clean cut) still raises, with the path and event count.
+
 ## Tests
 
     python3 -m pytest sunnypilot/selfdrive/controls/lib/ram_shadow/tests

@@ -47,7 +47,7 @@ def extract(paths, out_csv, with_can=False):
   health = collections.Counter()
   compute = []
   for path in paths:
-    for ev in iter_events(path):
+    for ev in iter_events(path, health):
       which = ev.which()
       if which == "initData":
         # Schema caveat: ramShadow is field @8 of this fork's LongitudinalPlanSP. A log from another branch

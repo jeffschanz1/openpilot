@@ -104,7 +104,7 @@ def replay(paths, force_platform: bool, out_csv: str, fingerprint_override: str 
     w = csv.DictWriter(f, fieldnames=COLUMNS)
     w.writeheader()
     for path in paths:
-      for ev in iter_events(path):
+      for ev in iter_events(path, stats):
         which = ev.which()
         if which == "carParams":
           fp = ev.carParams.carFingerprint

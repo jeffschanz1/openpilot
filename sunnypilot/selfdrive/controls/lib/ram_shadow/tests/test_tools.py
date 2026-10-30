@@ -3,9 +3,13 @@ End-to-end check of the two offline tools on a synthetic rlog written from the p
 tools/ram_shadow/extract_shadow_log.py (reads ramShadow rows) and tools/ram_shadow/replay_shadow.py
 (re-runs the shadow over the logged inputs). Also proves the log is readable with the stock reader path.
 """
+import collections
 import csv
 import os
+import struct
 
+import capnp
+import pytest
 import zstandard
 
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.tests import planner_harness as H
@@ -13,6 +17,7 @@ from cereal import log
 from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
 from openpilot.tools.ram_shadow.extract_shadow_log import extract
 from openpilot.tools.ram_shadow.replay_shadow import replay
+from openpilot.tools.ram_shadow.shadow_csv import iter_events, read_log_bytes
 
 
 def _write_synthetic_rlog(path, n_cycles=200):
@@ -40,12 +45,12 @@ def _write_synthetic_rlog(path, n_cycles=200):
   raw = b"".join(chunks)
   with open(path, "wb") as f:
     f.write(zstandard.ZstdCompressor().compress(raw))
-  return planner
+  return planner, raw
 
 
 def test_extract_and_replay_roundtrip(tmp_path):
   rlog = str(tmp_path / "rlog.zst")
-  planner = _write_synthetic_rlog(rlog, 200)
+  planner, _ = _write_synthetic_rlog(rlog, 200)
   assert planner.ram_shadow.error_count == 0
 
   out = str(tmp_path / "extract.csv")
@@ -81,3 +86,89 @@ def test_extract_ignores_logs_without_shadow(tmp_path):
   health = extract([p], str(tmp_path / "o.csv"))
   assert health["rows"] == 0
   assert os.path.exists(str(tmp_path / "o.csv"))
+
+
+def _message_boundaries(raw: bytes) -> list[int]:
+  """Byte offset of the end of every complete capnp message in a stream (segment table: u32 count-1, u32 sizes,
+  padded to 8 bytes, then the segments). Independent oracle for how many events a cut prefix still holds."""
+  ends, off = [], 0
+  while off + 4 <= len(raw):
+    nseg = struct.unpack_from("<I", raw, off)[0] + 1
+    hdr = 4 + 4 * nseg
+    hdr += hdr % 8
+    if off + hdr > len(raw):
+      break
+    body = 8 * sum(struct.unpack_from(f"<{nseg}I", raw, off + 4))
+    off += hdr + body
+    if off > len(raw):
+      break
+    ends.append(off)
+  return ends
+
+
+def _write_zst(path, data):
+  with open(path, "wb") as f:
+    f.write(zstandard.ZstdCompressor().compress(data))
+
+
+def test_truncated_final_segment_ends_iteration_cleanly(tmp_path):
+  """The last segment of every drive is cut mid-message. Every complete event before the cut must still be read,
+  the file's iteration must end instead of raising, and both tools must finish and report the truncation."""
+  full = str(tmp_path / "full.zst")
+  _, raw = _write_synthetic_rlog(full, 60)
+  ends = _message_boundaries(raw)
+  assert ends[-1] == len(raw) and len(ends) == sum(1 for _ in iter_events(full))
+
+  k = len(ends) - 7                       # cut inside the message that follows ends[k]; k+1 complete messages remain
+  cuts = {
+    "mid_body": ends[k] + (ends[k + 1] - ends[k]) // 2,
+    "one_byte_short": ends[k + 1] - 1,
+    "partial_header_3_bytes": ends[k] + 3,
+    "header_only_8_bytes": ends[k] + 8,
+  }
+  for name, cut in cuts.items():
+    p = str(tmp_path / f"{name}.zst")
+    _write_zst(p, raw[:cut])
+    stats = collections.Counter()
+    got = [ev.logMonoTime for ev in iter_events(p, stats)]
+    assert len(got) == k + 1, (name, len(got), k + 1)
+    assert stats["truncated_files"] == 1, name
+
+  # both tools run to completion on a truncated file and say so
+  p = str(tmp_path / "mid_body.zst")
+  n_plan_sp = sum(1 for ev in iter_events(p) if ev.which() == "longitudinalPlanSP")
+  health = extract([p], str(tmp_path / "e.csv"))
+  assert health["truncated_files"] == 1 and health["rows"] == n_plan_sp > 0
+  stats = replay([p], force_platform=False, out_csv=str(tmp_path / "r.csv"))
+  assert stats["truncated_files"] == 1 and stats["rows"] > 0 and stats["last_error"] == ""
+
+  # a truncated file in the middle of a list does not stop the following files
+  health = extract([p, full], str(tmp_path / "e2.csv"))
+  assert health["truncated_files"] == 1 and health["rows"] == n_plan_sp + 60
+
+
+def test_corrupt_tail_is_not_mistaken_for_truncation(tmp_path):
+  full = str(tmp_path / "full.zst")
+  _, raw = _write_synthetic_rlog(full, 20)
+  p = str(tmp_path / "junk.zst")
+  _write_zst(p, raw + b"\xff" * 16)
+  with pytest.raises(capnp.KjException, match="corrupt capnp data after"):
+    list(iter_events(p))
+
+
+def test_truncated_zstd_frame_is_tolerated(tmp_path):
+  """Cut the compressed file itself (not just the payload): everything that decodes is used."""
+  full = str(tmp_path / "full.zst")
+  _, raw = _write_synthetic_rlog(full, 60)
+  comp = open(full, "rb").read()
+  p = str(tmp_path / "cut.zst")
+  with open(p, "wb") as f:
+    f.write(comp[: len(comp) * 2 // 3])
+  stats = collections.Counter()
+  data = read_log_bytes(p, stats)
+  assert 0 < len(data) < len(raw) and raw.startswith(data)
+  n = sum(1 for _ in iter_events(p, stats))
+  assert 0 < n < 60 * 10
+  # zstandard hands back the partial frame without raising, so the cut surfaces as a capnp truncation; the
+  # ZstdError branch in read_log_bytes is a fallback for versions that do raise. Either way it is reported once.
+  assert stats["truncated_files"] + stats["truncated_zstd_files"] == 1
