@@ -9,7 +9,8 @@ coherent over time even though nothing is transmitted:
 where offset is advanced one unit per simulated accepted tap. A tap is a press of TAP_PRESS_S
 followed by a release gap of at least TAP_GAP_S; the dash change lands TAP_LATENCY_S after the
 press starts. A press never lasts TAP_PRESS_MAX_S (the Ram snaps 5 mph on a ~0.78 s hold).
-Decel taps are refused at or below the 20 mph floor. Cadence is capped at TAPS_PER_SECOND_MAX.
+Decel taps are refused at or below the 20 mph floor. Cadence is capped at TAPS_PER_SECOND_MAX for
+decel and TAPS_PER_SECOND_MAX_ACCEL for accel (raising the set speed is never urgent).
 
 Pure Python, no openpilot runtime imports. Output goes to the log only.
 """
@@ -64,10 +65,11 @@ class VirtualTapScheduler:
     return Press.accel if direction > 0 else Press.decel if direction < 0 else Press.none
 
   def update(self, t: float, target_units: int, cluster_units: int, floor_units: int,
-             allow: bool, reset: bool) -> TapOutput:
+             allow: bool, reset: bool, allow_up: bool = True) -> TapOutput:
     """
     t: monotonic seconds. target_units / cluster_units / floor_units: whole dash units.
     allow: policy permits pressing toward the target. reset: forget the offset (disengage, cancel, restore done).
+    allow_up: accel taps permitted (false inside a coast: the dash may need to catch up, but never upward).
     """
     out = TapOutput()
     if not self._initialized:
@@ -121,11 +123,13 @@ class VirtualTapScheduler:
     # 4. start a new tap if allowed and the cadence rules permit
     if self._press_dir == 0 and allow and planned != 0 and not reset:
       direction = 1 if planned > 0 else -1
-      if direction < 0 and (virtual_units + inflight_delta) <= floor_units:
+      if direction > 0 and not allow_up:
+        out.rate_limited = True
+      elif direction < 0 and (virtual_units + inflight_delta) <= floor_units:
         out.floor_blocked = True
       elif (t - self._release_t) < C.TAP_GAP_S - 1e-6:
         out.rate_limited = True
-      elif len(self._tap_times) >= C.TAPS_PER_SECOND_MAX:
+      elif len(self._tap_times) >= (C.TAPS_PER_SECOND_MAX if direction < 0 else C.TAPS_PER_SECOND_MAX_ACCEL):
         out.rate_limited = True
       else:
         self._press_dir = direction

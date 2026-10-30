@@ -35,6 +35,8 @@ TAP_PRESS_MAX_S = 0.30          # [fleet] a held button snaps to the next multip
                                 # exceed ~0.7 s. 0.3 s leaves a wide margin and is asserted, not just clipped.
 TAP_LATENCY_S = 0.08            # [fleet] wheel press to DAS_4 set-speed change: median 80 ms, p95 101 ms, max 440 ms.
 TAPS_PER_SECOND_MAX = 4         # [fleet] derived: 0.10 on + 0.15 off = 0.25 s per tap; feasibility C ceiling "4 to 5".
+TAPS_PER_SECOND_MAX_ACCEL = 2   # [drive 2] raising the set speed is never urgent; half cadence halves the dash flicker of a
+                                # restore and slows the surge it would cause. Decel taps keep TAPS_PER_SECOND_MAX.
 TAP_STEP_UNITS = 1              # [fleet] 533/584 accel taps and 227/243 decel taps moved the set speed by exactly 1 mph.
 
 # --- lead gating ---------------------------------------------------------------------------
@@ -50,9 +52,16 @@ CAP_MARGIN_MPH = 3.0            # [fleet] set-raise events: truck within ~6 mph 
 CAP_ENTER_GAP_MPH = 5.0         # [guess] only cap when the lead is at least this much slower than the driver's target.
 CAP_EXIT_GAP_MPH = 2.0          # [guess] hysteresis against CAP_ENTER_GAP: traffic is "clear" once the lead is within 2 mph.
 CAP_TIME_GAP_MAX_S = 3.5        # [guess] between Redneck's 1.8 s departure headway and its 4.0 s coast headway.
-CAP_HYST_MPH = 2.0              # [feasibility F.4] "hysteresis (several mph)" so the dash does not chatter.
+CAP_HYST_MPH = 3.0              # [feasibility F.4] "hysteresis (several mph)" so the dash does not chatter. [drive 2] at 2 mph the
+                                # cap followed a wobbling flow in 2 mph steps every 3 to 7 s (349 to 391 s); 3 mph is one tap more
+                                # per move and roughly half the moves.
 DWELL_DOWN_S = 1.0              # [feasibility F.4] "minimum dwell between changes (seconds, not frames)"; drop faster than raise.
 DWELL_UP_S = 3.0                # [feasibility C] a slower restore than drop is the mechanism that reduces the surge.
+REVERSAL_DWELL_UP_S = 6.0       # [drive 2] an upward target move must wait this long after the last downward move, across
+                                # states. Replay showed coast drops of 7 to 9 mph undone by a full restore 1 to 2 s later,
+                                # then another coast (236 to 291 s, 400 to 406 s): three reversals in 50 s.
+REVERSAL_DWELL_DOWN_S = 3.0     # [drive 2] a downward trafficCap move after an upward one waits this long. Entering earlyCoast
+                                # is never delayed by this (its first target is immediate), so coast timing is unchanged.
 
 # --- early coast ---------------------------------------------------------------------------
 COAST_TIME_GAP_MAX_S = 4.0      # [redneck] proactive-coast headway; redneck_comparison section 2: "about right" given DASM lag.
@@ -85,7 +94,10 @@ RESTORE_MARGIN_MPH = 5.0        # [fleet] keep set minus ego under ~6 mph while 
 
 # --- driver always wins --------------------------------------------------------------------
 PEDAL_RESUME_DELAY_S = 1.0      # [guess] wait after gas release before re-evaluating.
-DRIVER_PRESS_HOLDOFF_S = 5.0    # [guess] longer than ICBM's 0.4 s re-entry so the shadow never fights a run of driver taps.
+DRIVER_PRESS_HOLDOFF_S = 1.5    # [drive 1] Jeff's own decel runs come at 4 to 5 taps/s, so 1.5 s of silence means he is done.
+                                # Was 5.0 [guess]: in 6 of 12 city stock-brake events he was tapping decel in the seconds before
+                                # and a 5 s holdoff kept the shadow paused through exactly the situations it is for. Still far
+                                # above ICBM's 0.4 s re-entry; the resumed target uses the new cluster speed as the driver target.
 
 # --- housekeeping --------------------------------------------------------------------------
 PARAMS_UPDATE_PERIOD_S = 3.0    # [sunnypilot] sunnypilot/__init__.py PARAMS_UPDATE_PERIOD.

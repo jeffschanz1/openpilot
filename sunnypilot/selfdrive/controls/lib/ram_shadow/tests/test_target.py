@@ -225,23 +225,105 @@ class TestEarlyCoast:
     assert targets and all(b <= a for a, b in zip(targets, targets[1:], strict=False))
 
 
+class TestChatter:
+  def test_coast_is_not_undone_by_an_instant_restore(self):
+    """Drive 2, 236 s: a 9 mph coast drop was pulled all the way back 1 s after closing stopped, then coasted again."""
+    sim = Sim(World(v_set=72 * MPH, v_ego=71 * MPH, lead=True, v_lead=71 * MPH, d_rel=55.))
+    sim.run_seconds(2)
+    sim.run_seconds(2, v_lead=60 * MPH)            # ~5 m/s closing at 70 mph: coast
+    assert sim.trace.last()["state"] == State.earlyCoast
+    low = sim.trace.last()["target_units"]
+    coast_rows = [x for x in sim.trace.rows if x["state"] == State.earlyCoast]
+    t_last_down = max([coast_rows[0]["t"]] + [b["t"] for a, b in zip(coast_rows, coast_rows[1:], strict=False)
+                                                if b["target_units"] != a["target_units"]])
+    sim.run_seconds(1.5, lead=False)               # lead gone (changed lanes); exit hold passes
+    r = sim.trace.last()
+    assert r["state"] == State.restore
+    # the upward move waits REVERSAL_DWELL_UP_S after the coast's last downward move
+    while sim.w.t < t_last_down + C.REVERSAL_DWELL_UP_S - 0.2:
+      r = sim.step(1)
+      assert r["target_units"] <= low, (sim.w.t - t_last_down, r)
+    r = sim.run_seconds(4)
+    assert r["target_units"] > low                   # then it does restore
+
+  def test_coast_after_restore_is_immediate(self):
+    sim = steady_follow(70, 60, 45.)
+    sim.run_seconds(4)
+    sim.run_seconds(4, lead=False)                   # lead gone: restore starts raising the target
+    assert sim.trace.last()["state"] == State.restore
+    n = len(sim.trace.rows)
+    # a car cuts in 8 mph slower: the coast must not wait for any reversal dwell
+    r = sim.run_seconds(1.0, lead=True, d_rel=1.2 * sim.w.v_ego, v_lead=sim.w.v_ego - 8 * MPH)
+    rows = sim.trace.rows[n:]
+    first = next(i for i, x in enumerate(rows) if x["state"] == State.earlyCoast)
+    assert first * C.DT_PLANNER <= C.COAST_PERSIST_S + 0.3
+    assert r["target"] < r["v_ego"]
+
+  def test_cap_wobble_moves_are_sparse(self):
+    """Flow oscillating +-2.5 mph with a 6 s period: at most a couple of target moves per minute."""
+    import math
+    sim = steady_follow(70, 55, 40.)
+    sim.run_seconds(4)
+    n0 = len(sim.trace.rows)
+    for i in range(1200):
+      sim.step(1, v_lead=(55 + 2.5 * math.sin(2 * math.pi * i * C.DT_PLANNER / 6.0)) * MPH)
+    rows = sim.trace.rows[n0:]
+    moves = sum(1 for a, b in zip(rows, rows[1:], strict=False) if a["allow"] and b["allow"] and a["target_units"] != b["target_units"])
+    assert moves <= 4, moves
+
+
 class TestDriverWins:
-  def test_physical_button_pauses_and_keeps_offset(self):
+  def test_physical_button_pauses_and_redefines_target(self):
     sim = steady_follow(70, 50, 35.)
     sim.run_seconds(5)
     off = sim.trace.last()["offset"]
     assert off < 0
-    # driver taps "+": cluster 70 -> 71, event released this cycle
+    # driver taps "+": cluster 70 -> 71, event released this cycle. The dash now reads what the driver wants:
+    # the virtual offset is dropped and nothing will be restored afterwards.
     sim.step(1, button_held=True)
     r = sim.step(1, button_held=False, button_released=True, v_set=71 * MPH)
     assert r["state"] == State.pausedOverride and r["reason"] == Reason.driverButton
-    assert r["offset"] == off              # virtual = cluster + offset moved with the driver
-    assert r["virtual"] == 71 + off
-    r = sim.run_seconds(C.DRIVER_PRESS_HOLDOFF_S - 0.5)
+    assert r["offset"] == 0 and r["reset"]
+    assert r["virtual"] == 71
+    r = sim.run_seconds(C.DRIVER_PRESS_HOLDOFF_S - 0.3)
     assert r["state"] == State.pausedOverride
     assert sim.trace.count_presses() == sum(1 for x in sim.trace.rows[:int(5 / C.DT_PLANNER) + 1] if x["press_started"])
     r = sim.run_seconds(2)
     assert r["state"] == State.trafficCap  # resumed against the new driver target
+
+  def test_driver_decel_run_resumes_shadow_shortly_after_last_tap(self):
+    """Drive 1: Jeff taps decel at 4 to 5 per second for 2 to 3 s; the shadow pauses during the run and must be back
+    within DRIVER_PRESS_HOLDOFF_S of his last tap, with his new cluster speed as the driver target."""
+    sim = steady_follow(70, 50, 35.)
+    sim.run_seconds(4)
+    v_set = 70
+    for _ in range(10):                             # 10 taps at 5/s: 70 -> 60
+      sim.step(2, button_held=True)
+      v_set -= 1
+      sim.step(2, button_held=False, button_released=True, v_set=v_set * MPH)
+    t_last = sim.w.t
+    assert sim.trace.last()["state"] == State.pausedOverride
+    sim.run_seconds(C.DRIVER_PRESS_HOLDOFF_S - 0.2)
+    assert sim.trace.last()["state"] == State.pausedOverride
+    r = sim.run_seconds(0.5)
+    assert r["state"] in (State.trafficCap, State.earlyCoast, State.restore), r["state"]
+    assert sim.w.t - t_last < C.DRIVER_PRESS_HOLDOFF_S + 0.5
+    assert r["target_units"] <= 60                  # never above the driver's new set speed
+    # and no accel tap follows the driver's decel run (drive 1: the old offset was being "restored" upward)
+    assert not any(x["press_started"] and x["press"] == 1 for x in sim.trace.rows[-int(3 / C.DT_PLANNER):])
+
+  def test_no_accel_taps_inside_coast(self):
+    """Drive 1, 865 and 1012 s: the driver tapped the cluster below the coast target and the scheduler pressed
+    accel to catch the virtual dash up to it. A coast never raises the dash."""
+    sim = Sim(World(v_set=40 * MPH, v_ego=36 * MPH, lead=True, v_lead=36 * MPH, d_rel=30.))
+    sim.run_seconds(2)
+    sim.run_seconds(2, v_lead=30 * MPH)
+    assert sim.trace.last()["state"] == State.earlyCoast
+    n = len(sim.trace.rows)
+    # cluster forced below the coast target (as if the driver had tapped it down earlier), coast continues
+    sim.run_seconds(2, v_set=24 * MPH)
+    rows = [x for x in sim.trace.rows[n:] if x["state"] == State.earlyCoast]
+    assert rows and not any(x["press_started"] and x["press"] == 1 for x in rows)
 
   def test_gas_pedal_pauses_then_resumes(self):
     sim = steady_follow(70, 50, 35.)

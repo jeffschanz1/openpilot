@@ -118,7 +118,8 @@ class Sim:
       d = self.policy.update(inp)
       tap = self.sched.update(
         t=w.t, target_units=to_units(d.v_shadow_target, w.is_metric), cluster_units=to_units(w.v_set, w.is_metric),
-        floor_units=to_units(floor_ms(w.is_metric), w.is_metric), allow=d.allow_taps, reset=d.reset_offset)
+        floor_units=to_units(floor_ms(w.is_metric), w.is_metric), allow=d.allow_taps, reset=d.reset_offset,
+        allow_up=d.allow_accel_taps)
       self.trace.rows.append({
         "t": w.t, "v_ego": w.v_ego, "v_lead": w.v_lead if w.lead else None, "d_rel": w.d_rel if w.lead else None,
         "state": d.state, "reason": d.reason, "target": d.v_shadow_target, "target_units": to_units(d.v_shadow_target, w.is_metric),

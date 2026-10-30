@@ -65,8 +65,21 @@ def test_floor_blocks_decel_but_not_accel():
   assert outs[-1].offset_units == -1          # 21 -> 20, then blocked
   assert any(o.floor_blocked for o in outs)
   assert outs[-1].planned_taps == -5            # still wants 5 more but cannot
-  outs = run(s, 20, target=25, cluster=21, t0=20 * DT)
+  outs = run(s, 40, target=25, cluster=21, t0=20 * DT)   # accel runs at TAPS_PER_SECOND_MAX_ACCEL, so give it 2 s
   assert outs[-1].offset_units >= 2 and not outs[-1].floor_blocked
+
+
+def test_accel_cadence_is_slower_than_decel():
+  s = VirtualTapScheduler()
+  outs = run(s, 60, target=60)                            # 3 s of decel taps toward 60 from the default cluster
+  decel_starts = sum(1 for o in outs if o.press_started and o.press == Press.decel)
+  s = VirtualTapScheduler()
+  outs = run(s, 60, target=80)                            # 3 s of accel taps
+  accel_starts = sum(1 for o in outs if o.press_started and o.press == Press.accel)
+  assert decel_starts >= 3 * C.TAPS_PER_SECOND_MAX - 3        # cadence 4/s less start-up and trailing-window effects
+  assert accel_starts <= 3 * C.TAPS_PER_SECOND_MAX_ACCEL
+  assert accel_starts < decel_starts
+  assert all(o.taps_last_second <= C.TAPS_PER_SECOND_MAX_ACCEL for o in outs)
 
 
 def test_direction_reversal_waits_for_gap():

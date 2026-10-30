@@ -101,6 +101,7 @@ class ShadowDecision:
   v_driver_target: float = 0.
   v_shadow_target: float = 0.
   allow_taps: bool = False       # scheduler may press toward the target
+  allow_accel_taps: bool = True  # false inside earlyCoast: a coast never raises the dash, even to catch up to its target
   reset_offset: bool = False     # scheduler must forget any virtual offset
   # flags
   floor_blocked: bool = False
@@ -182,6 +183,11 @@ class ShadowPolicy:
     self._trigger_last_t = -1e9
     self._gas_released_t = -1e9
     self._button_t = -1e9
+    # last target move across states, for the reversal dwell: direction (+1 up, -1 down, 0 none), time, and the
+    # target that was in force before the current state was entered
+    self._move_dir = 0
+    self._move_t = -1e9
+    self._v_target_prev = 0.
     self._v_lead_filt = _Filter(C.LEAD_V_FILTER_TAU_S)
     self._closing_filt = _Filter(C.LEAD_V_FILTER_TAU_S)
     self._lead_was_valid = False
@@ -197,6 +203,7 @@ class ShadowPolicy:
       self._trigger_last_t = -1e9
       self._gas_released_t = -1e9
       self._button_t = -1e9
+      self._move_t = -1e9
     self._last_t = t
 
   # ----------------------------------------------------------------------------------- helpers
@@ -256,10 +263,33 @@ class ShadowPolicy:
       return Reason.coastPredicted
     return Reason.none
 
+  def _reversal_blocked(self, inp: ShadowInputs, direction: int) -> bool:
+    """A move opposite to the last one must wait REVERSAL_DWELL_UP_S (up after down) or REVERSAL_DWELL_DOWN_S
+    (down after up) since that move, whatever state made it. Same-direction moves are not affected."""
+    if self._move_dir == 0 or direction == self._move_dir:
+      return False
+    dwell = C.REVERSAL_DWELL_UP_S if direction > 0 else C.REVERSAL_DWELL_DOWN_S
+    return (inp.t - self._move_t) < dwell
+
+  def _record_move(self, inp: ShadowInputs, v_from: float, v_to: float) -> None:
+    if v_from > 0. and abs(v_to - v_from) >= 0.5 * unit_ms(inp.is_metric):
+      self._move_dir = 1 if v_to > v_from else -1
+      self._move_t = inp.t
+
   def _apply_target(self, inp: ShadowInputs, d: ShadowDecision, v_new: float, allow_up: bool = True) -> None:
-    """Hysteresis-gated, dwell-limited move of self.v_target toward v_new. First set is immediate."""
+    """Hysteresis-gated, dwell-limited move of self.v_target toward v_new. The first set in a new state is immediate
+    unless it would reverse the previous state's last move inside the reversal dwell, in which case the previous
+    target is held (so a coast is never undone by an instant restore, but a coast after a restore is instant)."""
     if self.v_target <= 0.:
-      self.v_target = v_new
+      prev = self._v_target_prev
+      if prev > 0. and v_new > prev and self._reversal_blocked(inp, +1):
+        self.v_target = prev
+        d.rate_limited = True
+      else:
+        # with no previous target (entered from idle) the driver's set speed is the reference, so a first coast or
+        # cap target below it counts as a downward move for the reversal dwell
+        self._record_move(inp, prev if prev > 0. else inp.v_driver, v_new)
+        self.v_target = v_new
       self._target_changed_t = inp.t
       return
     delta = v_new - self.v_target
@@ -269,10 +299,12 @@ class ShadowPolicy:
     if delta > 0. and not allow_up:
       d.rate_limited = True
       return
+    direction = 1 if delta > 0. else -1
     dwell = C.DWELL_UP_S if delta > 0. else C.DWELL_DOWN_S
-    if (inp.t - self._target_changed_t) < dwell:
+    if (inp.t - self._target_changed_t) < dwell or self._reversal_blocked(inp, direction):
       d.rate_limited = True
       return
+    self._record_move(inp, self.v_target, v_new)
     self.v_target = v_new
     self._target_changed_t = inp.t
 
@@ -286,6 +318,8 @@ class ShadowPolicy:
 
   def _enter(self, state: State, reason: Reason, t: float) -> None:
     self.state, self.reason = state, reason
+    if self.v_target > 0.:
+      self._v_target_prev = self.v_target
     self.v_target = 0.
     self._target_changed_t = -1e9
     if state == State.trafficCap:
@@ -311,8 +345,10 @@ class ShadowPolicy:
     if inp.cancel_pressed:
       return self._set(d, State.disabled, Reason.cancel, inp.v_driver, reset=True)
 
-    # Driver always wins: gas and physical cruise buttons pause the shadow but keep the offset,
-    # because neither moves the virtual dash relative to the real one.
+    # Driver always wins. Gas pauses the shadow but keeps the offset (the pedal does not move the dash). A physical
+    # cruise button redefines the target: whatever the dash reads after the driver's presses is what they want, so
+    # the virtual offset is dropped (virtual = cluster) and nothing is restored afterwards. Drive 1 showed the
+    # alternative: after Jeff tapped the set speed down 10 mph the shadow spent its first seconds back tapping it up.
     if inp.cruise_button_held or inp.cruise_button_released:
       self._button_t = inp.t
     if inp.gas_pressed:
@@ -320,9 +356,10 @@ class ShadowPolicy:
     gas_recent = inp.gas_pressed or (inp.t - self._gas_released_t) < C.PEDAL_RESUME_DELAY_S
     button_recent = inp.cruise_button_held or (inp.t - self._button_t) < C.DRIVER_PRESS_HOLDOFF_S
     d.driver_override_active = gas_recent or button_recent
-    if d.driver_override_active:
-      return self._set(d, State.pausedOverride, Reason.gasPressed if gas_recent else Reason.driverButton,
-                       inp.v_driver, allow=False)
+    if button_recent:
+      return self._set(d, State.pausedOverride, Reason.driverButton, inp.v_driver, allow=False, reset=True)
+    if gas_recent:
+      return self._set(d, State.pausedOverride, Reason.gasPressed, inp.v_driver, allow=False)
 
     if inp.standstill or inp.v_ego < _mph(C.V_MIN_ACTIVE_MPH):
       # No set-speed authority down here. Keep any offset so the restore can finish once speed returns.
@@ -409,10 +446,17 @@ class ShadowPolicy:
            allow: bool = True, reset: bool = False) -> ShadowDecision:
     if state not in ACTIVE_STATES:
       self.state, self.reason = state, reason
+      if reset and state == State.disabled:
+        # disengaged or cancelled: no previous target to protect either
+        self._v_target_prev = 0.
+        self._move_dir = 0
+      elif self.v_target > 0.:
+        self._v_target_prev = self.v_target
       self.v_target = 0.
     d.state = state
     d.reason = reason
     d.v_shadow_target = v_target
     d.allow_taps = allow and state in ACTIVE_STATES
+    d.allow_accel_taps = state != State.earlyCoast
     d.reset_offset = reset
     return d

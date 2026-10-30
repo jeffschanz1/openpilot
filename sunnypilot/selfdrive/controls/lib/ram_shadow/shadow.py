@@ -403,6 +403,7 @@ class RamShadowController:
         floor_units=to_units(floor_ms(inp.is_metric), inp.is_metric),
         allow=d.allow_taps,
         reset=d.reset_offset,
+        allow_up=d.allow_accel_taps,
       )
       self.decision, self.tap = d, tap
       self._fill_outputs(inp, d, tap, msg)
