@@ -57,6 +57,19 @@ DWELL_UP_S = 3.0                # [feasibility C] a slower restore than drop is 
 # --- early coast ---------------------------------------------------------------------------
 COAST_TIME_GAP_MAX_S = 4.0      # [redneck] proactive-coast headway; redneck_comparison section 2: "about right" given DASM lag.
 COAST_CLOSING_MIN_MS = 1.0      # [redneck comparison] Redneck's 0.5 mph (0.22 m/s) sits below vision rel-speed noise; 1.0 m/s is above.
+COAST_CLOSING_REL = 0.06        # [drive 2] closing threshold also scales with ego speed: max(MIN_MS, REL * v_ego). At 70 mph
+                                # 15 highway coast calls fired at closing 1.00 to 1.11 m/s and stock never braked; the five
+                                # city calls that stock did brake after were at 5.6 to 22% of ego speed, the highway ones at 3%.
+                                # 0.06 * 31 m/s = 1.9 m/s at 70 mph, 1.1 m/s at 40 mph; below 37 mph the 1.0 m/s floor applies.
+                                # Replay sweep (results/v0.1/sweep*.csv): 0.06 kept all five city true positives; 0.07 started
+                                # to delay them.
+COAST_PERSIST_S = 0.35          # [drive 1+2] a coast trigger must be present for this much accumulated time before earlyCoast
+                                # is entered (once in earlyCoast it acts at once). The brief asked for ~1 s; the replay showed
+                                # 1 s turns the 0.75 s lead on the 1043 s brake event into a late call and loses one of five
+                                # city true positives, while 0.35 s still removes the sub-0.2 s highway blips (7 of 15 calls).
+COAST_TRIGGER_DROPOUT_S = 0.4   # [drive 1] a trigger gap shorter than this does not reset the accumulated time. The lead
+                                # flickers invalid during real approaches when it sits near LEAD_MAX_DIST_M (drive 1 at 213 s,
+                                # the hard -4 m/s2 stop: valid runs of 2 to 7 frames, gaps up to 6 frames = 0.3 s).
 COAST_LEAD_DECEL_MS2 = 0.75     # [guess] aLeadK is the model's instantaneous output and noisy (feasibility E).
 COAST_PROB_MIN = 0.7            # [guess] stricter than LEAD_PROB_MIN for the lead-decel trigger.
 COAST_PRED_DROP_MS = 1.0        # [guess] model predicts the lead to lose this much speed over the next 2 s (leadsV3 v[2 s] - v[0]).

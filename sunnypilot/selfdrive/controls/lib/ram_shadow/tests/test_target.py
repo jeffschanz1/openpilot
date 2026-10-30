@@ -139,10 +139,68 @@ class TestEarlyCoast:
   def test_cut_in_close_and_closing_coasts(self):
     sim = Sim(World(v_set=70 * MPH, v_ego=65 * MPH, lead=False))
     sim.run_seconds(1)
-    # a car cuts in at 1.5 s headway, 6 mph slower
-    r = sim.run_seconds(1.0, lead=True, d_rel=1.5 * 65 * MPH, v_lead=59 * MPH)
+    # a car cuts in at 1.5 s headway, 6 mph slower (2.7 m/s closing, above the 1.45 m/s threshold at 65 mph)
+    r = sim.run_seconds(C.COAST_PERSIST_S - 0.1, lead=True, d_rel=1.5 * 65 * MPH, v_lead=59 * MPH)
+    assert r["state"] != State.earlyCoast          # trigger present but not yet held for COAST_PERSIST_S
+    r = sim.run_seconds(0.4)
     assert r["state"] == State.earlyCoast and r["reason"] == Reason.coastClosing
     assert r["target"] < 65 * MPH
+
+  def test_closing_blip_shorter_than_persistence_does_not_coast(self):
+    sim = Sim(World(v_set=70 * MPH, v_ego=65 * MPH, lead=True, v_lead=65 * MPH, d_rel=50.))
+    sim.run_seconds(2)
+    # closing well above threshold, but only for 0.6 s, then matched speed again: no coast
+    sim.run_seconds(0.6, v_lead=60 * MPH)
+    r = sim.run_seconds(3, v_lead=65 * MPH)
+    assert State.earlyCoast not in sim.trace.states()
+    assert r["state"] in (State.idle, State.trafficCap)
+
+  def test_closing_threshold_scales_with_speed(self):
+    # 1.2 m/s closing: trips the 1.0 m/s floor at 35 mph, not the 0.05 * v_ego = 1.56 m/s threshold at 70 mph
+    for v_mph, expect_coast in ((35, True), (70, False)):
+      v = v_mph * MPH
+      sim = Sim(World(v_set=(v_mph + 5) * MPH, v_ego=v, lead=True, v_lead=v, d_rel=1.5 * v))
+      sim.run_seconds(2)
+      for _ in range(int(4 / C.DT_PLANNER)):
+        # pin ego and the gap, hold the lead exactly 1.2 m/s slower (the sim's follower law would otherwise close the
+        # speed difference within the persistence window)
+        sim.step(1, v_ego=v, v_lead=v - 1.2, d_rel=1.5 * v)
+      coasted = State.earlyCoast in sim.trace.states()
+      assert coasted == expect_coast, (v_mph, coasted)
+
+  def test_lead_flicker_during_approach_does_not_reset_persistence(self):
+    """Drive 1, 213 s: the camera dropped the lead for a few frames while closing at 4 m/s; the coast must still fire."""
+    sim = Sim(World(v_set=70 * MPH, v_ego=65 * MPH, lead=True, v_lead=65 * MPH, d_rel=55.))
+    sim.run_seconds(2)
+    v_slow = 56 * MPH                    # 4 m/s closing, well above threshold
+    sim.run_seconds(0.5, v_lead=v_slow)  # trigger present 0.5 s
+    sim.run_seconds(0.2, lead=False)     # lead flickers out for 4 frames (< COAST_TRIGGER_DROPOUT_S)
+    # the closing filter (tau 0.5 s) needs ~0.25 s to cross the threshold; the trigger then accumulates ~0.25 s before
+    # the flicker and completes COAST_PERSIST_S shortly after re-acquisition
+    r = sim.run_seconds(0.8, lead=True, v_lead=v_slow, d_rel=45.)
+    assert r["state"] == State.earlyCoast, sim.trace.states()[-16:]
+    # the same approach with a long dropout starts the accumulated time over: on re-acquisition the closing filter
+    # resets to the raw value, so the trigger is present at once, but it still has to accumulate COAST_PERSIST_S again
+    sim = Sim(World(v_set=70 * MPH, v_ego=65 * MPH, lead=True, v_lead=65 * MPH, d_rel=55.))
+    sim.run_seconds(2)
+    sim.run_seconds(0.5, v_lead=v_slow)
+    sim.run_seconds(C.COAST_TRIGGER_DROPOUT_S + 0.1, lead=False)
+    sim.run_seconds(C.COAST_PERSIST_S - 0.1, lead=True, v_lead=v_slow, d_rel=45.)
+    assert State.earlyCoast not in sim.trace.states()
+    r = sim.run_seconds(0.5)
+    assert r["state"] == State.earlyCoast
+
+  def test_coast_trigger_acts_at_once_while_already_coasting(self):
+    sim = Sim(World(v_set=70 * MPH, v_ego=65 * MPH, lead=True, v_lead=65 * MPH, d_rel=55.))
+    sim.run_seconds(2)
+    sim.run_seconds(4, a_lead=-1.2)
+    assert sim.trace.last()["state"] == State.earlyCoast
+    # closing stops, then resumes 0.5 s later (shorter than COAST_PERSIST_S): still earlyCoast throughout,
+    # because the exit hold is 1 s and re-triggering inside earlyCoast needs no persistence
+    v_now = sim.w.v_lead
+    sim.run_seconds(0.5, a_lead=0., v_lead=sim.w.v_ego, d_rel=sim.w.d_rel)
+    r = sim.run_seconds(1.0, a_lead=-1.2, v_lead=v_now)
+    assert all(s == State.earlyCoast for s in sim.trace.states()[-30:])
 
   def test_cut_in_same_speed_does_not_coast(self):
     sim = Sim(World(v_set=70 * MPH, v_ego=60 * MPH, lead=False))

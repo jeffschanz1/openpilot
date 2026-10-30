@@ -119,6 +119,8 @@ class ShadowDecision:
   closing: float = 0.
   time_gap: float = 0.
   v_lead_pred2: float = 0.
+  closing_threshold: float = 0.  # m/s, speed-scaled closing threshold in force this cycle
+  trigger_held_s: float = 0.     # accumulated presence of a raw coast trigger (gaps under COAST_TRIGGER_DROPOUT_S bridged)
 
 
 def unit_ms(is_metric: bool) -> float:
@@ -176,6 +178,8 @@ class ShadowPolicy:
     self._target_changed_t = -1e9
     self._cap_hold_t = -1e9
     self._closing_last_t = -1e9
+    self._trigger_held_s = 0.
+    self._trigger_last_t = -1e9
     self._gas_released_t = -1e9
     self._button_t = -1e9
     self._v_lead_filt = _Filter(C.LEAD_V_FILTER_TAU_S)
@@ -189,6 +193,8 @@ class ShadowPolicy:
       self._target_changed_t = -1e9
       self._cap_hold_t = -1e9
       self._closing_last_t = -1e9
+      self._trigger_held_s = 0.
+      self._trigger_last_t = -1e9
       self._gas_released_t = -1e9
       self._button_t = -1e9
     self._last_t = t
@@ -237,9 +243,12 @@ class ShadowPolicy:
             and self._lead_slower_than_driver(inp, d, C.CAP_EXIT_GAP_MPH))
 
   def _coast_trigger(self, inp: ShadowInputs, d: ShadowDecision) -> Reason:
+    """Raw trigger this cycle, before persistence. The closing threshold grows with ego speed because the same
+    1 m/s of camera-measured closing is routine gap regulation at 70 mph and an approaching slowdown at 35 mph."""
+    d.closing_threshold = max(C.COAST_CLOSING_MIN_MS, C.COAST_CLOSING_REL * max(inp.v_ego, 0.))
     if not d.lead_valid or d.time_gap > C.COAST_TIME_GAP_MAX_S:
       return Reason.none
-    if d.closing >= C.COAST_CLOSING_MIN_MS:
+    if d.closing >= d.closing_threshold:
       return Reason.coastClosing
     if inp.lead_a <= -C.COAST_LEAD_DECEL_MS2 and inp.lead_prob >= C.COAST_PROB_MIN:
       return Reason.coastLeadDecel
@@ -320,7 +329,18 @@ class ShadowPolicy:
       return self._set(d, State.idle, Reason.standstill if inp.standstill else Reason.belowMinSpeed,
                        inp.v_driver, allow=False, reset=(inp.virtual_offset_units == 0))
 
-    coast_reason = self._coast_trigger(inp, d)
+    raw_trigger = self._coast_trigger(inp, d)
+    if raw_trigger != Reason.none:
+      self._trigger_held_s += inp.dt
+      self._trigger_last_t = inp.t
+    elif (inp.t - self._trigger_last_t) >= C.COAST_TRIGGER_DROPOUT_S:
+      self._trigger_held_s = 0.   # a gap longer than a lead flicker: start over
+    d.trigger_held_s = self._trigger_held_s
+    # Persistence gate: entering earlyCoast needs COAST_PERSIST_S of accumulated trigger presence; staying in it does not.
+    if self.state == State.earlyCoast or self._trigger_held_s >= C.COAST_PERSIST_S:
+      coast_reason = raw_trigger
+    else:
+      coast_reason = Reason.none
     if coast_reason != Reason.none:
       self._closing_last_t = inp.t
     if self._cap_stay(inp, d):
