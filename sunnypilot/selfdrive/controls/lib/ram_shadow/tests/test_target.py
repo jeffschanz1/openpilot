@@ -156,7 +156,7 @@ class TestEarlyCoast:
     assert r["state"] in (State.idle, State.trafficCap)
 
   def test_closing_threshold_scales_with_speed(self):
-    # 1.2 m/s closing: trips the 1.0 m/s floor at 35 mph, not the 0.05 * v_ego = 1.56 m/s threshold at 70 mph
+    # 1.2 m/s closing: trips the 1.0 m/s floor at 35 mph, not the COAST_CLOSING_REL * v_ego = 1.9 m/s threshold at 70 mph
     for v_mph, expect_coast in ((35, True), (70, False)):
       v = v_mph * MPH
       sim = Sim(World(v_set=(v_mph + 5) * MPH, v_ego=v, lead=True, v_lead=v, d_rel=1.5 * v))
@@ -311,6 +311,64 @@ class TestDriverWins:
     assert r["target_units"] <= 60                  # never above the driver's new set speed
     # and no accel tap follows the driver's decel run (drive 1: the old offset was being "restored" upward)
     assert not any(x["press_started"] and x["press"] == 1 for x in sim.trace.rows[-int(3 / C.DT_PLANNER):])
+
+  def test_resume_after_driver_button_uses_the_new_target_not_the_old_coast(self):
+    """Review finding: the pre-override coast target survived a driver press as reversal-dwell memory, so the shadow
+    resumed by holding (and tapping down to) the old coast target instead of the cap around the driver's new speed."""
+    sim = Sim(World(v_set=70 * MPH, v_ego=68 * MPH, lead=True, v_lead=68 * MPH, d_rel=50.))
+    sim.run_seconds(2)
+    sim.run_seconds(2.5, v_lead=58 * MPH)              # coast: target well below ego
+    assert sim.trace.last()["state"] == State.earlyCoast
+    old_target = sim.trace.last()["target_units"]
+    assert old_target < 60
+    # driver taps "+" (70 -> 71) while the lead has settled at 64 mph a comfortable gap ahead
+    sim.step(1, button_held=True, v_lead=64 * MPH, d_rel=50.)
+    sim.step(1, button_held=False, button_released=True, v_set=71 * MPH)
+    sim.run_seconds(C.DRIVER_PRESS_HOLDOFF_S + 0.2, v_lead=64 * MPH, d_rel=50.)
+    r = sim.trace.last()
+    assert r["state"] == State.trafficCap
+    assert r["target_units"] >= 64, r                   # cap around the lead's speed, not the stale coast target
+    # the cap legitimately taps down from the driver's 71 to flow + 3 (a few units), never toward the old coast target
+    assert 71 - r["target_units"] <= 8 and r["planned"] >= -8, r
+
+  def test_stale_previous_target_does_not_flip_first_move_direction(self):
+    """Review finding: a target from minutes earlier made a later coast's first target count as an upward move,
+    which delayed that coast's next down-step by REVERSAL_DWELL_DOWN_S instead of DWELL_DOWN_S."""
+    sim = Sim(World(v_set=45 * MPH, v_ego=36 * MPH, lead=True, v_lead=36 * MPH, d_rel=30.))
+    sim.run_seconds(2)
+    sim.run_seconds(2, v_lead=30 * MPH)                 # city coast, target about 28
+    assert sim.trace.last()["state"] == State.earlyCoast
+    sim.run_seconds(2, gas=True)                        # gas pause keeps the old target as "previous"
+    sim.run_seconds(60, gas=False, lead=False, v_ego=0., standstill=True)   # a minute at a light
+    # highway: driver 70, lead 62 mph closing from 56 m
+    sim.run_seconds(1, standstill=False, v_ego=70 * MPH, v_set=70 * MPH, lead=True, v_lead=70 * MPH, d_rel=56.)
+    sim.run_seconds(2, v_lead=62 * MPH)
+    assert sim.trace.last()["state"] == State.earlyCoast
+    assert sim.policy._move_dir == -1                   # the first coast target counted as a DOWN move
+    t0 = sim.w.t
+    first = sim.trace.last()["target_units"]
+    while sim.w.t < t0 + 1.5:
+      r = sim.step(1, a_lead=-1.5)
+      if r["target_units"] < first:
+        break
+    assert r["target_units"] < first, "coast did not lower its target within DWELL_DOWN_S plus margin"
+
+  def test_trigger_accumulation_does_not_survive_a_pause(self):
+    """Review finding: trigger time earned before a gas pause was still counted on resume, so earlyCoast could be
+    entered on the first cycles back without re-earning COAST_PERSIST_S."""
+    sim = Sim(World(v_set=70 * MPH, v_ego=65 * MPH, lead=True, v_lead=65 * MPH, d_rel=55.))
+    sim.run_seconds(2)
+    # closing well above threshold for less than COAST_PERSIST_S, then gas for 3 s
+    sim.run_seconds(0.5, v_lead=58 * MPH)
+    assert State.earlyCoast not in sim.trace.states()
+    sim.run_seconds(3, gas=True, v_lead=sim.w.v_ego, d_rel=sim.w.d_rel)
+    sim.run_seconds(C.PEDAL_RESUME_DELAY_S + 0.05, gas=False, v_lead=sim.w.v_ego, d_rel=sim.w.d_rel)
+    assert sim.trace.last()["state"] != State.pausedOverride
+    n = len(sim.trace.rows)
+    sim.run_seconds(C.COAST_PERSIST_S - 0.1, v_lead=58 * MPH)
+    assert State.earlyCoast not in [x["state"] for x in sim.trace.rows[n:]]
+    r = sim.run_seconds(0.6, v_lead=58 * MPH)
+    assert r["state"] == State.earlyCoast
 
   def test_no_accel_taps_inside_coast(self):
     """Drive 1, 865 and 1012 s: the driver tapped the cluster below the coast target and the scheduler pressed

@@ -204,6 +204,8 @@ class ShadowPolicy:
       self._gas_released_t = -1e9
       self._button_t = -1e9
       self._move_t = -1e9
+      self._move_dir = 0
+      self._v_target_prev = 0.
     self._last_t = t
 
   # ----------------------------------------------------------------------------------- helpers
@@ -276,18 +278,25 @@ class ShadowPolicy:
       self._move_dir = 1 if v_to > v_from else -1
       self._move_t = inp.t
 
+  def _prev_target_is_live(self, inp: ShadowInputs) -> bool:
+    """The previous state's target is a valid reference only while its last move is still inside a dwell window;
+    after that (long idle, another road) the driver's set speed is the reference again."""
+    return self._v_target_prev > 0. and (inp.t - self._move_t) < max(C.REVERSAL_DWELL_UP_S, C.REVERSAL_DWELL_DOWN_S)
+
   def _apply_target(self, inp: ShadowInputs, d: ShadowDecision, v_new: float, allow_up: bool = True) -> None:
-    """Hysteresis-gated, dwell-limited move of self.v_target toward v_new. The first set in a new state is immediate
-    unless it would reverse the previous state's last move inside the reversal dwell, in which case the previous
-    target is held (so a coast is never undone by an instant restore, but a coast after a restore is instant)."""
+    """Hysteresis-gated, dwell-limited move of self.v_target toward v_new. The first set in a new state is immediate,
+    with one exception: an UPWARD first set that would undo the previous state's recent downward move is held at the
+    previous target until REVERSAL_DWELL_UP_S has passed (a coast is never undone by an instant restore). A downward
+    first set is never held: a coast after a restore is instant."""
     if self.v_target <= 0.:
-      prev = self._v_target_prev
+      live = self._prev_target_is_live(inp)
+      prev = self._v_target_prev if live else 0.
       if prev > 0. and v_new > prev and self._reversal_blocked(inp, +1):
         self.v_target = prev
         d.rate_limited = True
       else:
-        # with no previous target (entered from idle) the driver's set speed is the reference, so a first coast or
-        # cap target below it counts as a downward move for the reversal dwell
+        # reference for the direction of this first move: the previous target while it is live, else the driver's
+        # set speed, so a first coast or cap target below it counts as a downward move for the reversal dwell
         self._record_move(inp, prev if prev > 0. else inp.v_driver, v_new)
         self.v_target = v_new
       self._target_changed_t = inp.t
@@ -367,11 +376,13 @@ class ShadowPolicy:
                        inp.v_driver, allow=False, reset=(inp.virtual_offset_units == 0))
 
     raw_trigger = self._coast_trigger(inp, d)
+    # Age first, whether or not the trigger is present now: a gap longer than a lead flicker (including any pause,
+    # idle or cruise-off stretch, during which this block is not reached) starts the accumulation over.
+    if (inp.t - self._trigger_last_t) >= C.COAST_TRIGGER_DROPOUT_S:
+      self._trigger_held_s = 0.
     if raw_trigger != Reason.none:
-      self._trigger_held_s += inp.dt
+      self._trigger_held_s = min(self._trigger_held_s + inp.dt, 10.)
       self._trigger_last_t = inp.t
-    elif (inp.t - self._trigger_last_t) >= C.COAST_TRIGGER_DROPOUT_S:
-      self._trigger_held_s = 0.   # a gap longer than a lead flicker: start over
     d.trigger_held_s = self._trigger_held_s
     # Persistence gate: entering earlyCoast needs COAST_PERSIST_S of accumulated trigger presence; staying in it does not.
     if self.state == State.earlyCoast or self._trigger_held_s >= C.COAST_PERSIST_S:
@@ -446,8 +457,9 @@ class ShadowPolicy:
            allow: bool = True, reset: bool = False) -> ShadowDecision:
     if state not in ACTIVE_STATES:
       self.state, self.reason = state, reason
-      if reset and state == State.disabled:
-        # disengaged or cancelled: no previous target to protect either
+      if reset:
+        # offset forgotten (disengage, cancel, driver button, restore complete): the shadow's own move history goes
+        # with it, so the next active state starts from the driver's set speed, not from a stale coast target
         self._v_target_prev = 0.
         self._move_dir = 0
       elif self.v_target > 0.:

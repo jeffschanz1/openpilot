@@ -156,6 +156,36 @@ def test_corrupt_tail_is_not_mistaken_for_truncation(tmp_path):
     list(iter_events(p))
 
 
+def test_mid_file_framing_corruption_raises_instead_of_truncating(tmp_path):
+  """Review finding: a damaged segment-size or segment-count word mid-file produces the same capnp wording as a tail
+  cut. The reader must re-parse the framing and refuse to call it truncation when most of the file is still there."""
+  full = str(tmp_path / "full.zst")
+  _, raw = _write_synthetic_rlog(full, 50)
+  ends = _message_boundaries(raw)
+  off = ends[9]                                   # start of message 10
+  # (a damaged segment-COUNT word that happens to yield a plausible claimed size larger than the bytes left is
+  # indistinguishable from a cut by framing alone and is not tested here)
+  for name, word_off, value in (
+    ("size_huge", off + 4, 0x7FFFFFF0),
+    ("size_plus3", off + 4, struct.unpack_from("<I", raw, off + 4)[0] + 3),
+    ("size_zero", off + 4, 0),
+  ):
+    bad = bytearray(raw)
+    struct.pack_into("<I", bad, word_off, value)
+    p = str(tmp_path / f"{name}.zst")
+    _write_zst(p, bytes(bad))
+    stats = collections.Counter()
+    with pytest.raises(capnp.KjException, match="corrupt capnp"):
+      list(iter_events(p, stats))
+    assert stats["truncated_files"] == 0, name
+  # a message whose claimed size runs just past the end of the file is indistinguishable from a cut and is accepted
+  stats = collections.Counter()
+  p = str(tmp_path / "tail.zst")
+  _write_zst(p, raw[: ends[-1] - 40])
+  n = sum(1 for _ in iter_events(p, stats))
+  assert n == len(ends) - 1 and stats["truncated_files"] == 1 and stats["truncated_bytes"] > 0
+
+
 def test_truncated_zstd_frame_is_tolerated(tmp_path):
   """Cut the compressed file itself (not just the payload): everything that decodes is used."""
   full = str(tmp_path / "full.zst")

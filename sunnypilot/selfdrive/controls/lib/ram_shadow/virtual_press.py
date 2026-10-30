@@ -106,8 +106,9 @@ class VirtualTapScheduler:
       elif held >= C.TAP_PRESS_S - 1e-6:
         self._press_dir = 0
         self._release_t = t
-    # a reset/disallow mid-press releases immediately
-    if (reset or not allow) and self._press_dir != 0:
+    # a reset/disallow mid-press releases immediately; so does an accel press once accel is no longer allowed (a tap
+    # already past its latency still lands, so a coast entered mid-press can see the dash one unit higher)
+    if (reset or not allow or (self._press_dir > 0 and not allow_up)) and self._press_dir != 0:
       self._press_dir = 0
       self._release_t = t
 

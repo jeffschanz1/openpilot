@@ -60,8 +60,9 @@ DWELL_UP_S = 3.0                # [feasibility C] a slower restore than drop is 
 REVERSAL_DWELL_UP_S = 6.0       # [drive 2] an upward target move must wait this long after the last downward move, across
                                 # states. Replay showed coast drops of 7 to 9 mph undone by a full restore 1 to 2 s later,
                                 # then another coast (236 to 291 s, 400 to 406 s): three reversals in 50 s.
-REVERSAL_DWELL_DOWN_S = 3.0     # [drive 2] a downward trafficCap move after an upward one waits this long. Entering earlyCoast
-                                # is never delayed by this (its first target is immediate), so coast timing is unchanged.
+REVERSAL_DWELL_DOWN_S = 3.0     # [drive 2] a downward move inside trafficCap or restore after an upward one waits this long.
+                                # The first target of a newly entered state is never held downward, so entering earlyCoast
+                                # (or a cap below a just-restored target) is immediate and coast timing is unchanged.
 
 # --- early coast ---------------------------------------------------------------------------
 COAST_TIME_GAP_MAX_S = 4.0      # [redneck] proactive-coast headway; redneck_comparison section 2: "about right" given DASM lag.

@@ -13,9 +13,31 @@ from cereal import log  # schema loaded from this tree's cereal/*.capnp (pycapnp
 MPH = 0.44704
 
 # capnp's wording when a message is cut off: body shorter than the segment table says, or a segment table of
-# fewer than 8 bytes. Anything else from capnp (e.g. an absurd segment count from garbage) is corruption and is
-# re-raised, so a truncated tail is tolerated but a damaged file is not silently half-read.
+# fewer than 8 bytes. The same wording appears for a corrupted segment-size word mid-file, so the text alone is
+# not trusted: _walk_frames() re-parses the segment tables and only a cut that lands in the final, incomplete
+# message with a plausible claimed size is accepted as truncation. Anything else is re-raised as corruption.
 _TRUNCATION_MARKERS = ("ends prematurely", "did not contain a root pointer")
+MAX_PLAUSIBLE_MESSAGE_BYTES = 32 << 20   # a cereal Event is kilobytes; a claimed size beyond this is a damaged size word
+
+
+def _walk_frames(raw: bytes, max_messages: int):
+  """Walk capnp framing (u32 segment count-1, u32 sizes, pad to 8, segments). Returns (offset of the first message
+  that does not fit, claimed size of that message in bytes or None if even its segment table is incomplete,
+  number of complete messages before it). Stops after max_messages complete messages."""
+  import struct
+  off, n = 0, 0
+  while n < max_messages and off + 4 <= len(raw):
+    nseg = struct.unpack_from("<I", raw, off)[0] + 1
+    hdr = 4 + 4 * nseg
+    hdr += hdr % 8
+    if nseg > 512 or off + hdr > len(raw):
+      return off, None, n
+    body = 8 * sum(struct.unpack_from(f"<{nseg}I", raw, off + 4))
+    if off + hdr + body > len(raw):
+      return off, hdr + body, n
+    off += hdr + body
+    n += 1
+  return off, None, n
 
 
 def _note(stats, key: str, msg: str):
@@ -61,10 +83,19 @@ def iter_events(path: str, stats=None):
       return
     except capnp.KjException as e:
       msg = str(e)
+      name = f"{os.path.basename(os.path.dirname(path)) or path}/{os.path.basename(path)}"
       if any(m in msg for m in _TRUNCATION_MARKERS):
-        _note(stats, "truncated_files", f"{os.path.basename(os.path.dirname(path)) or path}/{os.path.basename(path)}: "
-              f"truncated after {n} events (normal for the last segment of a drive)")
-        return
+        off, claimed, n_frames = _walk_frames(raw, n + 1)
+        remaining = len(raw) - off
+        plausible = (claimed is None) or (remaining < claimed <= MAX_PLAUSIBLE_MESSAGE_BYTES)
+        if n_frames == n and plausible:
+          if stats is not None:
+            stats["truncated_bytes"] += remaining
+          _note(stats, "truncated_files", f"{name}: cut mid-message after {n} events; {remaining} trailing bytes dropped"
+                + (f" (message claimed {claimed} bytes)" if claimed else ""))
+          return
+        raise capnp.KjException(f"{path}: corrupt capnp framing after {n} events at byte {off}: message claims "
+                                f"{claimed} bytes with {remaining} bytes left in the file: {msg}") from e
       raise capnp.KjException(f"{path}: corrupt capnp data after {n} events: {msg}") from e
     n += 1
     yield ev
