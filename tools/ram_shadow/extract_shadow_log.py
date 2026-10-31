@@ -2,6 +2,7 @@
 """
 Extract the Ram shadow log (longitudinalPlanSP.ramShadow) from rlogs or qlogs into one CSV.
 
+  # on the device: /usr/local/venv/bin/python3 (the system python3 has no pycapnp)
   python3 tools/ram_shadow/extract_shadow_log.py -o day1.csv /data/media/0/realdata/ROUTE--0/qlog.zst ROUTE--1/qlog.zst
   python3 tools/ram_shadow/extract_shadow_log.py -o route.csv --with-can ROUTE--*/rlog.zst
 

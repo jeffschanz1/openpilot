@@ -29,7 +29,10 @@ the shadow package fails to import, its constructor raises, or the running schem
 
 ## Pre-drive check (parked, over ssh)
 
-    cd /data/openpilot && PYTHONPATH=/data/openpilot python3 tools/ram_shadow/predrive_check.py
+On the device the interpreter with pycapnp is `/usr/local/venv/bin/python3` (what manager runs); the bare
+`python3` on the ssh path lacks it. The `python3` in the commands below means that venv on the device.
+
+    cd /data/openpilot && PYTHONPATH=/data/openpilot /usr/local/venv/bin/python3 tools/ram_shadow/predrive_check.py
 
 Imports the real planner stack on the device, confirms the schema carries `ramShadow`, reports the kill-file
 state, runs the planner through 400 synthetic cycles and prints the shadow's `errorCount` (must be 0),

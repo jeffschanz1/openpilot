@@ -2,7 +2,7 @@
 """
 Parked, on-device pre-drive check for the Ram shadow. Run over ssh before the first drive:
 
-    cd /data/openpilot && PYTHONPATH=/data/openpilot python3 tools/ram_shadow/predrive_check.py
+    cd /data/openpilot && PYTHONPATH=/data/openpilot /usr/local/venv/bin/python3 tools/ram_shadow/predrive_check.py
 
 It imports the real planner stack (on the device: real msgq, Params, acados), confirms the running cereal
 schema carries ramShadow, reports the kill-file state, drives LongitudinalPlanner through a 20 s synthetic
