@@ -119,6 +119,7 @@ SCALARS = [
   "timeSinceLastPress", "timeSinceLastRelease", "tapsLastSecond",
   "floorBlocked", "hysteresisSuppressed", "rateLimited", "wouldConflictSla", "wouldConflictScc",
   "yieldToLowerSource", "driverOverrideActive", "leadFar", "leadLowProb", "timeGapForcedRelease", "inputsClamped",
+  "triggerHeldS", "closingThreshold", "rawTrigger",   # v0.2
 ]
 LEAD_FIELDS = ["present", "dRel", "vRel", "vLead", "aLeadK", "aLeadTau", "modelProb"]
 MODEL_VEL_T = ("0", "1", "2", "4", "6")

@@ -368,6 +368,9 @@ class RamShadowController:
     msg.leadFar = d.lead_far
     msg.leadLowProb = d.lead_low_prob
     msg.timeGapForcedRelease = tap.time_gap_forced_release
+    msg.triggerHeldS = f32(d.trigger_held_s, 0., 1e4)
+    msg.closingThreshold = f32(d.closing_threshold, 0., 1e3)
+    msg.rawTrigger = int(d.raw_trigger)
 
   # ------------------------------------------------------------------------------------------
   def update_and_fill(self, sm, planner, msg) -> None:

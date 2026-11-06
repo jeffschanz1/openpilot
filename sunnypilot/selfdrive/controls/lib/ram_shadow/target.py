@@ -122,7 +122,8 @@ class ShadowDecision:
   time_gap: float = 0.
   v_lead_pred2: float = 0.
   closing_threshold: float = 0.  # m/s, speed-scaled closing threshold in force this cycle
-  trigger_held_s: float = 0.     # accumulated presence of a raw coast trigger (gaps under COAST_TRIGGER_DROPOUT_S bridged)
+  trigger_held_s: float = 0.     # longest accumulated presence of a raw coast condition (gaps under COAST_TRIGGER_DROPOUT_S bridged)
+  raw_trigger: Reason = Reason.none   # first raw coast condition present this cycle, logged even while paused or idle (v0.2)
 
 
 def unit_ms(is_metric: bool) -> float:
@@ -416,6 +417,13 @@ class ShadowPolicy:
     if inp.cancel_pressed:
       return self._set(d, State.disabled, Reason.cancel, inp.v_driver, reset=True)
 
+    # The coast conditions are watched on every engaged cycle, including a driver pause or a stretch under the
+    # minimum speed, so that their persistence is warm the moment the policy may act again (v0.2; the v0.1 review
+    # fix that let accumulated time lapse across a pause still holds through the dropout: a condition absent
+    # during the pause is forgotten, one present throughout counts). No tap is ever planned in those states.
+    raw_trigger, gated_trigger = self._coast_trigger(inp, d)
+    d.raw_trigger = raw_trigger
+
     # Driver always wins. Gas pauses the shadow but keeps the offset (the pedal does not move the dash). A physical
     # cruise button redefines the target: whatever the dash reads after the driver's presses is what they want, so
     # the virtual offset is dropped (virtual = cluster) and nothing is restored afterwards. Drive 1 showed the
@@ -437,7 +445,6 @@ class ShadowPolicy:
       return self._set(d, State.idle, Reason.standstill if inp.standstill else Reason.belowMinSpeed,
                        inp.v_driver, allow=False, reset=(inp.virtual_offset_units == 0))
 
-    raw_trigger, gated_trigger = self._coast_trigger(inp, d)
     # Persistence gate: entering earlyCoast needs the trigger's own persistence; staying in it does not.
     coast_reason = raw_trigger if self.state == State.earlyCoast else gated_trigger
     if coast_reason != Reason.none:

@@ -128,6 +128,7 @@ class Sim:
         "planned": tap.planned_taps, "floor_blocked": d.floor_blocked or tap.floor_blocked,
         "hyst": d.hysteresis_suppressed, "rate": d.rate_limited or tap.rate_limited,
         "yield": d.yield_to_lower_source, "override": d.driver_override_active, "lead_valid": d.lead_valid,
+        "raw_trigger": d.raw_trigger, "trigger_held_s": d.trigger_held_s,
       })
       w.button_released = False  # one-cycle event
       w.t += DT

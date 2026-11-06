@@ -558,6 +558,21 @@ class TestDriverWins:
     r = sim.run_seconds(0.3, a_lead=-1.5)
     assert r["state"] == State.earlyCoast
 
+  def test_trigger_present_through_a_pause_is_warm_on_resume(self):
+    """v0.2: the coast conditions are watched during a pause (no taps), so a lead that keeps braking through the
+    driver's gas dab is acted on the moment the pause ends instead of COAST_PERSIST_S later."""
+    sim = Sim(World(v_set=70 * MPH, v_ego=65 * MPH, lead=True, v_lead=65 * MPH, d_rel=55.))
+    sim.run_seconds(2)
+    sim.run_seconds(0.1, v_lead=64 * MPH, a_lead=-1.5)
+    n = len(sim.trace.rows)
+    sim.run_seconds(1.0, gas=True, a_lead=-1.5)
+    paused = sim.trace.rows[n:]
+    assert all(r["state"] == State.pausedOverride for r in paused)
+    assert not any(r["press_started"] for r in paused)
+    assert all(r["raw_trigger"] == Reason.coastLeadDecel for r in paused[-10:])
+    r = sim.run_seconds(C.PEDAL_RESUME_DELAY_S + 0.15, gas=False, a_lead=-1.5)
+    assert r["state"] == State.earlyCoast and r["reason"] == Reason.coastLeadDecel
+
   def test_no_accel_taps_inside_coast(self):
     """Drive 1, 865 and 1012 s: the driver tapped the cluster below the coast target and the scheduler pressed
     accel to catch the virtual dash up to it. A coast never raises the dash."""

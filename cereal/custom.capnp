@@ -569,6 +569,9 @@ struct RamShadowLog {
   leadLowProb @86 :Bool;
   timeGapForcedRelease @87 :Bool;   # a virtual press was cut short because planner cycles were far apart
   inputsClamped @88 :UInt8;         # inputs replaced or range-clamped this cycle (NaN, inf, implausible)
+  triggerHeldS @89 :Float32;        # v0.2: longest accumulated presence of a raw coast condition this cycle
+  closingThreshold @90 :Float32;    # v0.2: m/s, the closing threshold in force this cycle
+  rawTrigger @91 :Reason;           # v0.2: first raw coast condition present this cycle (before persistence and pauses)
 
   struct LeadSnapshot {
     present @0 :Bool;
