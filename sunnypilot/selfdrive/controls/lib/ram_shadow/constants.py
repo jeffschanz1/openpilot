@@ -96,6 +96,9 @@ COAST_LEAD_DECEL_MS2 = 0.2      # [batch 2] primary trigger since v0.2 (checked 
                                 # the closing trigger and read -0.3 to -1.2 a second or more before the stock brake onsets.
                                 # Sweep over 79 ACC minutes (results/v0.2/coast_trigger_sweep.md): 0.2 catches 16 of 40 stock
                                 # onsets (v0.1: 15) with 19 false coasts (76); 0.3 reaches precision 0.55 but drops to 12 caught.
+COAST_LEAD_FASTER_MARGIN_MS = 0.5  # [v0.2 review] the lead-decel trigger needs the filtered lead speed at or under ego plus this:
+                                # a faster lead that eases off is not a slowdown, and the ego-minus-1 clamp would otherwise put
+                                # the coast target well under the lead's speed (0 of 45 coast entries on the batch were affected).
 COAST_PROB_MIN = 0.7            # [guess] stricter than LEAD_PROB_MIN for the lead-decel trigger.
 COAST_PRED_DROP_MS = 1.0        # [guess] model predicts the lead to lose this much speed over the next 2 s (leadsV3 v[2 s] - v[0]).
                                 # Uses the model's own delta, not its absolute speed: in the 2021 Toyota replay logs the model's lead
@@ -108,10 +111,15 @@ COAST_DEEPEN_MPH_PER_S = 2.0    # [batch 2] the coast target walks down at this 
                                 # 3 mph hysteresis that is one 3 mph move every 1.5 s of sustained trigger. Nothing moves
                                 # once the trigger is gone, so a blip costs COAST_DROP_MPH of taps and no more.
 COAST_BELOW_EGO_MIN_MPH = 1.0   # [guess] the coast target must sit below current speed or the DASM has nothing to coast toward.
+                                # By design: inside earlyCoast the target follows a slowing truck down in 1 mph steps with no
+                                # hysteresis or dwell, and each step counts as a downward move for REVERSAL_DWELL_UP_S
+                                # (v0.2 review finding 4).
 COAST_EXIT_HOLD_S = 1.0         # [guess] closing must be gone this long before leaving earlyCoast.
 
 # --- restore -------------------------------------------------------------------------------
 RESTORE_MARGIN_MPH = 5.0        # [fleet] keep set minus ego under ~6 mph while recovering (median 0.15 m/s2 vs 0.40 above).
+                                # By design: if the truck slowed more than this under the virtual dash before the coast ended,
+                                # the restore's first target is under the dash and begins with decel taps (v0.2 review finding 10).
 
 # --- driver always wins --------------------------------------------------------------------
 PEDAL_RESUME_DELAY_S = 1.0      # [guess] wait after gas release before re-evaluating.

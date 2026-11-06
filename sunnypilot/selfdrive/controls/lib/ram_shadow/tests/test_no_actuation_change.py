@@ -108,7 +108,9 @@ def test_shadow_was_actually_active(runs):
     assert sh is not None and sh['enabled'] is True
     states.add(sh['state'])
     presses += sh['intendedPress'] != 'none'
-  assert {'trafficCap', 'earlyCoast'} & states, states
+  # all three active states must be reached, or the coast ramp, the hold-at-virtual rule and the pause watching
+  # silently drop out of the byte-identity proof when a constant changes (v0.2 review finding 5)
+  assert {'trafficCap', 'earlyCoast', 'restore'} <= states, states
   assert presses > 0
   planner, _ = runs["active"]
   assert planner.ram_shadow.error_count == 0

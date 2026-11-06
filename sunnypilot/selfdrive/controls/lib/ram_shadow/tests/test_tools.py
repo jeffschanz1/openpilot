@@ -64,6 +64,13 @@ def test_extract_and_replay_roundtrip(tmp_path):
   assert {"trafficCap", "earlyCoast"} & states
   assert float(rows[-1]["vEgoMph"]) > 30
   assert rows[0]["t_s"] == "0.000"
+  # v0.2 columns are carried and the enum renders as its name (review finding 6)
+  from openpilot.tools.ram_shadow.shadow_csv import COLUMNS
+  for col in ("triggerHeldS", "closingThreshold", "rawTrigger"):
+    assert col in COLUMNS and col in rows[0], col
+  assert {r["rawTrigger"] for r in rows} <= {"none", "coastClosing", "coastLeadDecel", "coastPredicted"}, {r["rawTrigger"] for r in rows}
+  assert "coastLeadDecel" in {r["rawTrigger"] for r in rows} or "coastClosing" in {r["rawTrigger"] for r in rows}
+  assert all(float(r["closingThreshold"]) >= 0. and float(r["triggerHeldS"]) >= 0. for r in rows)
 
   out2 = str(tmp_path / "replay.csv")
   stats = replay([rlog], force_platform=False, out_csv=out2)   # gate taken from the logged carParams

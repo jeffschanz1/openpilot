@@ -411,6 +411,87 @@ class TestCoastDepth:
       assert d.reason == Reason.restoreComplete
 
 
+class TestReviewV02:
+  """v0.2 independent review findings 1 to 3."""
+
+  def test_cap_filter_survives_a_short_lead_dropout(self):
+    """Finding 1: a 2-frame lead dropout must not reset the 2 s cap filter to the raw sample. Set 75, lead 70 plus or
+    minus 4 mph with a 6 s period, dropout every 8 s landing on the wobble: before the fix 9 state changes and 40
+    presses in 60 s against 1 and 29 without the dropout."""
+    import math
+    results = {}
+    for flicker in (None, 8.0):
+      v = 70 * MPH
+      sim = Sim(World(v_set=75 * MPH, v_ego=72 * MPH, lead=True, v_lead=v, d_rel=30.))
+      sim.run_seconds(3)
+      n = len(sim.trace.rows)
+      for i in range(int(60 / C.DT_PLANNER)):
+        wobble = 4.0 * MPH * math.sin(2 * math.pi * i * C.DT_PLANNER / 6.0)
+        drop = flicker is not None and (i % int(flicker / C.DT_PLANNER)) in (0, 1)
+        sim.step(1, v_ego=72 * MPH, v_lead=v + wobble, a_lead=0., d_rel=30., lead=not drop)
+      rows = sim.trace.rows[n:]
+      st = [r["state"] for r in rows]
+      results[flicker] = (sum(1 for a, b in zip(st, st[1:], strict=False) if a != b), sum(1 for r in rows if r["press_started"]))
+    assert results[8.0][0] <= results[None][0] + 1, results
+    assert results[8.0][1] <= results[None][1] + 2, results
+
+  def test_lead_gone_for_the_hold_restarts_the_filters(self):
+    """The other side of finding 1: after LEAD_LOST_HOLD_S without a lead the filters start from the new lead's raw
+    speed, so a different car is not blended with the old one."""
+    sim = steady_follow(70, 50, 35.)
+    sim.run_seconds(5)
+    sim.run_seconds(C.LEAD_LOST_HOLD_S + 0.5, lead=False)
+    sim.step(1, lead=True, v_lead=64 * MPH, d_rel=50.)
+    assert abs(sim.policy._v_lead_cap.x - 64 * MPH) < 0.5, sim.policy._v_lead_cap.x
+
+  def _policy_steps(self):
+    v = 65 * MPH
+    policy = ShadowPolicy()
+    t = [0.]
+
+    def step(seconds, **kw):
+      d = None
+      for _ in range(int(round(seconds / C.DT_PLANNER))):
+        args = dict(t=t[0], v_ego=v, cruise_enabled=True, v_cluster=70 * MPH, v_driver=70 * MPH,
+                    lead_present=True, lead_d_rel=1.5 * v, lead_prob=0.95, model_lead_prob=0.95, virtual_offset_units=0)
+        args.update(kw)
+        d = policy.update(ShadowInputs(**args))
+        t[0] += C.DT_PLANNER
+      return d
+    return v, policy, step
+
+  def test_coast_after_a_gas_dab_starts_the_ramp_over(self):
+    """Finding 2: a coast resumed after a gas pause starts at ego minus COAST_DROP_MPH, not at the previous coast's
+    depth (E5: coast deepened to 54 at ego 65, gas dab, new gentle lead decel: first target was 54)."""
+    v, policy, step = self._policy_steps()
+    step(2, lead_v_lead=v, lead_v_rel=0., lead_a=0., model_lead_v0=v, model_lead_v2=v)
+    d = step(5, lead_v_lead=v - 10 * MPH, lead_v_rel=-10 * MPH, lead_a=-2., model_lead_v0=v - 10 * MPH, model_lead_v2=v - 12 * MPH)
+    assert d.state == State.earlyCoast
+    assert d.v_shadow_target <= v - 8 * MPH
+    step(1.0, gas_pressed=True, lead_v_lead=v, lead_v_rel=0., lead_a=0., model_lead_v0=v, model_lead_v2=v)
+    d = step(C.PEDAL_RESUME_DELAY_S + 0.1, lead_v_lead=v, lead_v_rel=0., lead_a=0., model_lead_v0=v, model_lead_v2=v)
+    assert d.state != State.pausedOverride
+    d = step(C.COAST_PERSIST_S + 0.1, lead_v_lead=v - 3 * MPH, lead_v_rel=-3 * MPH, lead_a=-0.5,
+             model_lead_v0=v - 3 * MPH, model_lead_v2=v - 4 * MPH)
+    assert d.state == State.earlyCoast, d
+    assert d.v_shadow_target >= v - C.COAST_DROP_MPH * MPH - 1e-6, d.v_shadow_target / MPH
+
+  def test_faster_lead_easing_off_does_not_coast(self):
+    """Finding 3: a lead 7 mph faster than the truck that eases off at 0.25 m/s2 inside the time gap is not a
+    slowdown; before the fix it started a coast with the target 1 mph under ego, 10 taps in 3 s."""
+    v, policy, step = self._policy_steps()
+    vl = v + 7 * MPH
+    d = None
+    for _ in range(int(3 / C.DT_PLANNER)):
+      d = step(C.DT_PLANNER, lead_v_lead=vl, lead_v_rel=vl - v, lead_a=-0.25, model_lead_v0=vl, model_lead_v2=vl - 0.5)
+      assert d.state != State.earlyCoast and d.raw_trigger == Reason.none, d
+    # control: the same easing-off by a lead already slower than the truck does trigger (the 0.5 s lead-speed
+    # filter needs about half a second to come down from the faster lead's speed first)
+    vl = v - 3 * MPH
+    d = step(C.COAST_PERSIST_S + 1.0, lead_v_lead=vl, lead_v_rel=vl - v, lead_a=-0.25, model_lead_v0=vl, model_lead_v2=vl - 0.5)
+    assert d.state == State.earlyCoast and d.reason == Reason.coastLeadDecel, d
+
+
 class TestChatter:
   def test_coast_is_not_undone_by_an_instant_restore(self):
     """Drive 2, 236 s: a 9 mph coast drop was pulled all the way back 1 s after closing stopped, then coasted again."""

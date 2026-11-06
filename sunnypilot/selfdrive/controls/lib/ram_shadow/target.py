@@ -214,10 +214,12 @@ class ShadowPolicy:
     self._move_dir = 0
     self._move_t = -1e9
     self._v_target_prev = 0.
+    self._v_target_prev_state = State.disabled   # the state that produced _v_target_prev (v0.2 review finding 2)
     self._v_lead_filt = _Filter(C.LEAD_V_FILTER_TAU_S)
     self._v_lead_cap = _Filter(C.CAP_LEAD_FILTER_TAU_S)
     self._closing_filt = _Filter(C.LEAD_V_FILTER_TAU_S)
     self._lead_was_valid = False
+    self._lead_invalid_t = -1e9     # when the lead last went invalid; a short gap keeps the filters (review finding 1)
     self._last_t = None
 
   def _check_time(self, t: float) -> None:
@@ -234,6 +236,10 @@ class ShadowPolicy:
       self._move_t = -1e9
       self._move_dir = 0
       self._v_target_prev = 0.
+      self._v_target_prev_state = State.disabled
+      self._coast_v = None
+      self._lead_invalid_t = -1e9
+      self._lead_was_valid = False
     self._last_t = t
 
   # ----------------------------------------------------------------------------------- helpers
@@ -244,7 +250,11 @@ class ShadowPolicy:
     d.lead_valid = present and not d.lead_far and not d.lead_low_prob
 
     if d.lead_valid:
-      if not self._lead_was_valid:
+      # The filters restart from the raw sample only when the lead has been gone for LEAD_LOST_HOLD_S or more, the
+      # same hold after which the cap calls traffic clear. A one or two frame flicker (133 of them while engaged on
+      # the second drive batch) keeps the filter state, or the 2 s cap filter would be undone by every flicker and the
+      # cap's enter and clear tests would see one raw sample (v0.2 review finding 1).
+      if not self._lead_was_valid and (inp.t - self._lead_invalid_t) >= C.LEAD_LOST_HOLD_S:
         self._v_lead_filt.reset(inp.lead_v_lead)
         self._v_lead_cap.reset(inp.lead_v_lead)
         self._closing_filt.reset(-inp.lead_v_rel)
@@ -266,6 +276,8 @@ class ShadowPolicy:
       d.time_gap = 0.
       d.v_lead_pred2 = d.v_lead_filt
       d.v_flow = inp.v_ego
+      if self._lead_was_valid:
+        self._lead_invalid_t = inp.t
     self._lead_was_valid = d.lead_valid
 
     d.would_conflict_sla = inp.sla_engaged
@@ -292,7 +304,10 @@ class ShadowPolicy:
     d.closing_threshold = max(C.COAST_CLOSING_MIN_MS, C.COAST_CLOSING_REL * max(inp.v_ego, 0.))
     if not d.lead_valid or d.time_gap > C.COAST_TIME_GAP_MAX_S:
       return False, False, False
-    decel = inp.lead_a <= -C.COAST_LEAD_DECEL_MS2 and inp.lead_prob >= C.COAST_PROB_MIN
+    # A lead that is still faster than the truck and merely easing off is not a reason to coast: the ego-minus-1
+    # clamp would put the target well under the lead's speed (v0.2 review finding 3).
+    not_faster = d.v_lead_filt <= inp.v_ego + C.COAST_LEAD_FASTER_MARGIN_MS
+    decel = inp.lead_a <= -C.COAST_LEAD_DECEL_MS2 and inp.lead_prob >= C.COAST_PROB_MIN and not_faster
     closing = d.closing >= d.closing_threshold
     predicted = (d.v_lead_filt - d.v_lead_pred2) >= C.COAST_PRED_DROP_MS
     return decel, closing, predicted
@@ -308,7 +323,7 @@ class ShadowPolicy:
     held = (self._decel_held.update(decel, inp.t, inp.dt),
             self._closing_held.update(closing, inp.t, inp.dt),
             self._pred_held.update(predicted, inp.t, inp.dt))
-    d.trigger_held_s = max(held)
+    d.trigger_held_s = 0.
     raw = gated = Reason.none
     for present, reason, held_s, need in ((decel, Reason.coastLeadDecel, held[0], C.COAST_PERSIST_S),
                                           (closing, Reason.coastClosing, held[1], C.COAST_CLOSING_PERSIST_S),
@@ -316,6 +331,7 @@ class ShadowPolicy:
       if present:
         if raw == Reason.none:
           raw = reason
+          d.trigger_held_s = held_s   # the held time of the condition named in rawTrigger (review finding 7)
         if held_s >= need:
           gated = reason
           break
@@ -388,9 +404,10 @@ class ShadowPolicy:
     return v
 
   def _enter(self, state: State, reason: Reason, t: float) -> None:
-    self.state, self.reason = state, reason
     if self.v_target > 0.:
       self._v_target_prev = self.v_target
+      self._v_target_prev_state = self.state
+    self.state, self.reason = state, reason
     self.v_target = 0.
     self._coast_v = None
     self._target_changed_t = -1e9
@@ -501,8 +518,11 @@ class ShadowPolicy:
       v_under_ego = inp.v_ego - _mph(C.COAST_DROP_MPH)
       if self._coast_v is None:
         self._coast_v = v_under_ego
-        if self._prev_target_is_live(inp):
-          # entered from a cap (or a restore still inside its dwell): a coast never starts above that target
+        if self._prev_target_is_live(inp) and self._v_target_prev_state in (State.trafficCap, State.restore):
+          # entered from a cap (or a restore still inside its dwell): a coast never starts above that target. A coast
+          # resumed after a gas dab or a stretch under the minimum speed starts the ramp over at ego minus
+          # COAST_DROP_MPH; the previous coast's depth is not inherited (v0.2 review finding 2). Taps that already
+          # landed stay where they are: _apply_target holds an upward first set at the virtual dash.
           self._coast_v = min(self._coast_v, self._v_target_prev)
       elif coast_reason != Reason.none:
         self._coast_v -= _mph(C.COAST_DEEPEN_MPH_PER_S) * inp.dt
@@ -513,6 +533,11 @@ class ShadowPolicy:
       self._apply_target(inp, d, self._floor_clamp(inp, d, v_coast, upper), allow_up=False)
       # The hysteresis step must not leave the target above the slowing truck: a coast target at or above the
       # current speed gives the DASM nothing to coast toward, so it follows ego down without a dwell.
+      # By design (v0.2 review finding 4): this clamp bypasses the hysteresis and both dwells, so under a hard lead
+      # brake the target follows ego down in 1 mph steps (still rate-capped by the scheduler, and the same taps per
+      # mph as a deeper target), and each step refreshes the move time, so the restore afterwards waits
+      # REVERSAL_DWELL_UP_S from the moment the truck stops slowing. That is the intended surge guard: the set speed
+      # must never sit above a truck that stock is still braking.
       v_cap = self._floor_clamp(inp, d, upper, upper)
       if self.v_target > v_cap:
         self.v_target = v_cap
@@ -522,6 +547,11 @@ class ShadowPolicy:
       virtual_units = to_units(inp.v_cluster, inp.is_metric) + inp.virtual_offset_units
       if inp.virtual_offset_units == 0 or virtual_units == to_units(inp.v_driver, inp.is_metric):
         return self._set(d, State.idle, Reason.restoreComplete, inp.v_driver, allow=False, reset=True)
+      # Restore raises the set speed in RESTORE_MARGIN_MPH steps above the truck's current speed. By design (v0.2
+      # review finding 10): when the truck has slowed more than that margin under the virtual dash before the coast
+      # ended, the first restore target is under the dash and the restore begins with decel taps. That is the surge
+      # rule (set minus ego under about 6 mph while recovering) and is better than v0.1, which tapped to the coast's
+      # own target; the dash is not held where it was.
       v_restore = self._floor_clamp(inp, d, inp.v_ego + _mph(C.RESTORE_MARGIN_MPH), inp.v_driver)
       self._apply_target(inp, d, v_restore)
     else:
@@ -535,14 +565,16 @@ class ShadowPolicy:
   def _set(self, d: ShadowDecision, state: State, reason: Reason, v_target: float,
            allow: bool = True, reset: bool = False) -> ShadowDecision:
     if state not in ACTIVE_STATES:
-      self.state, self.reason = state, reason
       if reset:
         # offset forgotten (disengage, cancel, driver button, restore complete): the shadow's own move history goes
         # with it, so the next active state starts from the driver's set speed, not from a stale coast target
         self._v_target_prev = 0.
+        self._v_target_prev_state = State.disabled
         self._move_dir = 0
       elif self.v_target > 0.:
         self._v_target_prev = self.v_target
+        self._v_target_prev_state = self.state
+      self.state, self.reason = state, reason
       self.v_target = 0.
     d.state = state
     d.reason = reason
