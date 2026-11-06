@@ -137,12 +137,16 @@ class TestEarlyCoast:
     assert sim.trace.count_presses() > 0
 
   def test_cut_in_close_and_closing_coasts(self):
-    sim = Sim(World(v_set=70 * MPH, v_ego=65 * MPH, lead=False))
+    v = 65 * MPH
+    sim = Sim(World(v_set=70 * MPH, v_ego=v, lead=False))
     sim.run_seconds(1)
-    # a car cuts in at 1.5 s headway, 6 mph slower (2.7 m/s closing, above the 1.45 m/s threshold at 65 mph)
-    r = sim.run_seconds(C.COAST_PERSIST_S - 0.1, lead=True, d_rel=1.5 * 65 * MPH, v_lead=59 * MPH)
-    assert r["state"] != State.earlyCoast          # trigger present but not yet held for COAST_PERSIST_S
-    r = sim.run_seconds(0.4)
+    # a car cuts in at 1.5 s headway, 8 mph slower (3.6 m/s closing, above the 2.5 m/s secondary threshold) and is
+    # not decelerating: the closing trigger alone, which needs COAST_CLOSING_PERSIST_S of presence
+    sim.w.lead = True
+    _pinned_follow(sim, v, v - 8 * MPH, 0., C.COAST_CLOSING_PERSIST_S - 0.1)
+    assert sim.trace.last()["state"] != State.earlyCoast   # trigger present but not yet held long enough
+    _pinned_follow(sim, v, v - 8 * MPH, 0., 0.6)
+    r = sim.trace.last()
     assert r["state"] == State.earlyCoast and r["reason"] == Reason.coastClosing
     assert r["target"] < 65 * MPH
 
@@ -155,8 +159,11 @@ class TestEarlyCoast:
     assert State.earlyCoast not in sim.trace.states()
     assert r["state"] in (State.idle, State.trafficCap)
 
-  def test_closing_threshold_scales_with_speed(self):
-    # 1.2 m/s closing: trips the 1.0 m/s floor at 35 mph, not the COAST_CLOSING_REL * v_ego = 1.9 m/s threshold at 70 mph
+  def test_closing_threshold_scales_with_speed(self, monkeypatch):
+    # the speed scaling mechanism, with the closing floor and persistence of v0.1 (the v0.2 floor of 2.5 m/s hides it
+    # below 93 mph): 1.2 m/s closing trips the 1.0 m/s floor at 35 mph, not COAST_CLOSING_REL * v_ego = 1.9 m/s at 70 mph
+    monkeypatch.setattr(C, "COAST_CLOSING_MIN_MS", 1.0)
+    monkeypatch.setattr(C, "COAST_CLOSING_PERSIST_S", 0.35)
     for v_mph, expect_coast in ((35, True), (70, False)):
       v = v_mph * MPH
       sim = Sim(World(v_set=(v_mph + 5) * MPH, v_ego=v, lead=True, v_lead=v, d_rel=1.5 * v))
@@ -172,20 +179,16 @@ class TestEarlyCoast:
     """Drive 1, 213 s: the camera dropped the lead for a few frames while closing at 4 m/s; the coast must still fire."""
     sim = Sim(World(v_set=70 * MPH, v_ego=65 * MPH, lead=True, v_lead=65 * MPH, d_rel=55.))
     sim.run_seconds(2)
-    v_slow = 56 * MPH                    # 4 m/s closing, well above threshold
-    sim.run_seconds(0.5, v_lead=v_slow)  # trigger present 0.5 s
-    sim.run_seconds(0.2, lead=False)     # lead flickers out for 4 frames (< COAST_TRIGGER_DROPOUT_S)
-    # the closing filter (tau 0.5 s) needs ~0.25 s to cross the threshold; the trigger then accumulates ~0.25 s before
-    # the flicker and completes COAST_PERSIST_S shortly after re-acquisition
-    r = sim.run_seconds(0.8, lead=True, v_lead=v_slow, d_rel=45.)
+    sim.run_seconds(0.2, v_lead=62 * MPH, a_lead=-1.5)   # lead braking: trigger present 0.2 s (< COAST_PERSIST_S)
+    sim.run_seconds(0.2, lead=False)                      # lead flickers out for 4 frames (< COAST_TRIGGER_DROPOUT_S)
+    r = sim.run_seconds(0.3, lead=True, d_rel=45.)        # back: the 0.2 s already earned still counts
     assert r["state"] == State.earlyCoast, sim.trace.states()[-16:]
-    # the same approach with a long dropout starts the accumulated time over: on re-acquisition the closing filter
-    # resets to the raw value, so the trigger is present at once, but it still has to accumulate COAST_PERSIST_S again
+    # the same approach with a long dropout starts the accumulated time over
     sim = Sim(World(v_set=70 * MPH, v_ego=65 * MPH, lead=True, v_lead=65 * MPH, d_rel=55.))
     sim.run_seconds(2)
-    sim.run_seconds(0.5, v_lead=v_slow)
+    sim.run_seconds(0.2, v_lead=62 * MPH, a_lead=-1.5)
     sim.run_seconds(C.COAST_TRIGGER_DROPOUT_S + 0.1, lead=False)
-    sim.run_seconds(C.COAST_PERSIST_S - 0.1, lead=True, v_lead=v_slow, d_rel=45.)
+    sim.run_seconds(C.COAST_PERSIST_S - 0.1, lead=True, d_rel=45.)
     assert State.earlyCoast not in sim.trace.states()
     r = sim.run_seconds(0.5)
     assert r["state"] == State.earlyCoast
@@ -225,12 +228,76 @@ class TestEarlyCoast:
     assert targets and all(b <= a for a, b in zip(targets, targets[1:], strict=False))
 
 
+def _pinned_follow(sim, v, v_lead, a_lead, seconds):
+  """Hold ego, the gap and the lead's speed/decel fixed so only the trigger logic decides (the sim's follower law
+  would otherwise close the speed difference inside the persistence window)."""
+  for _ in range(int(round(seconds / C.DT_PLANNER))):
+    sim.step(1, v_ego=v, v_lead=v_lead, a_lead=a_lead, d_rel=1.5 * v)
+
+
+class TestTriggerPrecedence:
+  """v0.2: the lead's filtered deceleration is the primary trigger and closing the secondary one with its own,
+  longer persistence (batch 2 video: vision closing flickers by several mph on a steady follow)."""
+
+  def test_lead_decel_reason_wins_when_closing_is_also_present(self):
+    v = 65 * MPH
+    sim = Sim(World(v_set=70 * MPH, v_ego=v, lead=True, v_lead=v, d_rel=1.5 * v))
+    sim.run_seconds(2)
+    # lead 4 m/s slower and braking hard: both conditions present, the reason must name the deceleration
+    _pinned_follow(sim, v, v - 4.0, -1.5, 2.0)
+    r = sim.trace.last()
+    assert r["state"] == State.earlyCoast and r["reason"] == Reason.coastLeadDecel
+
+  def test_closing_alone_needs_its_own_persistence(self, monkeypatch):
+    monkeypatch.setattr(C, "COAST_CLOSING_PERSIST_S", 1.0)
+    monkeypatch.setattr(C, "COAST_PERSIST_S", 0.35)
+    v = 65 * MPH
+    sim = Sim(World(v_set=70 * MPH, v_ego=v, lead=True, v_lead=v, d_rel=1.5 * v))
+    sim.run_seconds(2)
+    # closing 4 m/s, lead not decelerating: present for 0.8 s is not enough for the closing trigger
+    _pinned_follow(sim, v, v - 4.0, 0., 0.8)
+    assert State.earlyCoast not in sim.trace.states()
+    # the closing filter (tau 0.5 s) needs about 0.3 s to cross the threshold, then 1.0 s of persistence
+    _pinned_follow(sim, v, v - 4.0, 0., 0.8)
+    r = sim.trace.last()
+    assert r["state"] == State.earlyCoast and r["reason"] == Reason.coastClosing
+
+  def test_lead_decel_alone_uses_the_short_persistence(self, monkeypatch):
+    monkeypatch.setattr(C, "COAST_CLOSING_PERSIST_S", 1.0)
+    monkeypatch.setattr(C, "COAST_PERSIST_S", 0.35)
+    v = 65 * MPH
+    sim = Sim(World(v_set=70 * MPH, v_ego=v, lead=True, v_lead=v, d_rel=1.5 * v))
+    sim.run_seconds(2)
+    # lead decelerating at 1.5 m/s2 with no closing yet (speed pinned equal): coast after COAST_PERSIST_S, not 1 s
+    _pinned_follow(sim, v, v, -1.5, 0.6)
+    r = sim.trace.last()
+    assert r["state"] == State.earlyCoast and r["reason"] == Reason.coastLeadDecel
+    coast_t = next(row["t"] for row in sim.trace.rows if row["state"] == State.earlyCoast)
+    assert coast_t - 2.0 < 0.6
+
+  def test_each_condition_keeps_its_own_accumulator(self, monkeypatch):
+    monkeypatch.setattr(C, "COAST_CLOSING_PERSIST_S", 2.0)
+    monkeypatch.setattr(C, "COAST_PERSIST_S", 0.35)
+    monkeypatch.setattr(C, "COAST_LEAD_DECEL_MS2", 0.3)
+    v = 65 * MPH
+    sim = Sim(World(v_set=70 * MPH, v_ego=v, lead=True, v_lead=v, d_rel=1.5 * v))
+    sim.run_seconds(2)
+    # 0.8 s of closing without deceleration accumulates nothing for the lead-decel trigger ...
+    _pinned_follow(sim, v, v - 4.0, 0., 0.8)
+    assert State.earlyCoast not in sim.trace.states()
+    # ... so a deceleration that then appears still has to be present for COAST_PERSIST_S on its own
+    _pinned_follow(sim, v, v - 4.0, -0.5, 0.2)
+    assert State.earlyCoast not in sim.trace.states()
+    _pinned_follow(sim, v, v - 4.0, -0.5, 0.3)
+    assert sim.trace.last()["state"] == State.earlyCoast and sim.trace.last()["reason"] == Reason.coastLeadDecel
+
+
 class TestChatter:
   def test_coast_is_not_undone_by_an_instant_restore(self):
     """Drive 2, 236 s: a 9 mph coast drop was pulled all the way back 1 s after closing stopped, then coasted again."""
     sim = Sim(World(v_set=72 * MPH, v_ego=71 * MPH, lead=True, v_lead=71 * MPH, d_rel=55.))
     sim.run_seconds(2)
-    sim.run_seconds(2, v_lead=60 * MPH)            # ~5 m/s closing at 70 mph: coast
+    sim.run_seconds(2, v_lead=60 * MPH, a_lead=-1.0)   # lead 5 m/s slower and braking: coast
     assert sim.trace.last()["state"] == State.earlyCoast
     low = sim.trace.last()["target_units"]
     coast_rows = [x for x in sim.trace.rows if x["state"] == State.earlyCoast]
@@ -252,8 +319,8 @@ class TestChatter:
     sim.run_seconds(4, lead=False)                   # lead gone: restore starts raising the target
     assert sim.trace.last()["state"] == State.restore
     n = len(sim.trace.rows)
-    # a car cuts in 8 mph slower: the coast must not wait for any reversal dwell
-    r = sim.run_seconds(1.0, lead=True, d_rel=1.2 * sim.w.v_ego, v_lead=sim.w.v_ego - 8 * MPH)
+    # a braking car cuts in 8 mph slower: the coast must not wait for any reversal dwell
+    r = sim.run_seconds(1.0, lead=True, d_rel=1.2 * sim.w.v_ego, v_lead=sim.w.v_ego - 8 * MPH, a_lead=-1.0)
     rows = sim.trace.rows[n:]
     first = next(i for i, x in enumerate(rows) if x["state"] == State.earlyCoast)
     assert first * C.DT_PLANNER <= C.COAST_PERSIST_S + 0.3
@@ -317,17 +384,17 @@ class TestDriverWins:
     resumed by holding (and tapping down to) the old coast target instead of the cap around the driver's new speed."""
     sim = Sim(World(v_set=70 * MPH, v_ego=68 * MPH, lead=True, v_lead=68 * MPH, d_rel=50.))
     sim.run_seconds(2)
-    sim.run_seconds(2.5, v_lead=58 * MPH)              # coast: target well below ego
+    sim.run_seconds(2.5, v_lead=58 * MPH, a_lead=-1.0)   # braking lead: coast, target well below ego
     assert sim.trace.last()["state"] == State.earlyCoast
     old_target = sim.trace.last()["target_units"]
     assert old_target < 60
     # driver taps "+" (70 -> 71) while the lead has settled at 64 mph a comfortable gap ahead
-    sim.step(1, button_held=True, v_lead=64 * MPH, d_rel=50.)
+    sim.step(1, button_held=True, v_lead=64 * MPH, d_rel=50., a_lead=0.)
     sim.step(1, button_held=False, button_released=True, v_set=71 * MPH)
     sim.run_seconds(C.DRIVER_PRESS_HOLDOFF_S + 0.2, v_lead=64 * MPH, d_rel=50.)
     r = sim.trace.last()
     assert r["state"] == State.trafficCap
-    assert r["target_units"] >= 64, r                   # cap around the lead's speed, not the stale coast target
+    assert r["target_units"] >= 62, r                   # cap around the lead's speed (flow + 3), not the stale coast target
     # the cap legitimately taps down from the driver's 71 to flow + 3 (a few units), never toward the old coast target
     assert 71 - r["target_units"] <= 8 and r["planned"] >= -8, r
 
@@ -336,13 +403,13 @@ class TestDriverWins:
     which delayed that coast's next down-step by REVERSAL_DWELL_DOWN_S instead of DWELL_DOWN_S."""
     sim = Sim(World(v_set=45 * MPH, v_ego=36 * MPH, lead=True, v_lead=36 * MPH, d_rel=30.))
     sim.run_seconds(2)
-    sim.run_seconds(2, v_lead=30 * MPH)                 # city coast, target about 28
+    sim.run_seconds(2, v_lead=30 * MPH, a_lead=-0.5)    # city coast behind a braking lead, target about 28
     assert sim.trace.last()["state"] == State.earlyCoast
-    sim.run_seconds(2, gas=True)                        # gas pause keeps the old target as "previous"
+    sim.run_seconds(2, gas=True, a_lead=0.)             # gas pause keeps the old target as "previous"
     sim.run_seconds(60, gas=False, lead=False, v_ego=0., standstill=True)   # a minute at a light
-    # highway: driver 70, lead 62 mph closing from 56 m
+    # highway: driver 70, lead 62 mph braking, closing from 56 m
     sim.run_seconds(1, standstill=False, v_ego=70 * MPH, v_set=70 * MPH, lead=True, v_lead=70 * MPH, d_rel=56.)
-    sim.run_seconds(2, v_lead=62 * MPH)
+    sim.run_seconds(2, v_lead=62 * MPH, a_lead=-0.5)
     assert sim.trace.last()["state"] == State.earlyCoast
     assert sim.policy._move_dir == -1                   # the first coast target counted as a DOWN move
     t0 = sim.w.t
@@ -358,16 +425,16 @@ class TestDriverWins:
     entered on the first cycles back without re-earning COAST_PERSIST_S."""
     sim = Sim(World(v_set=70 * MPH, v_ego=65 * MPH, lead=True, v_lead=65 * MPH, d_rel=55.))
     sim.run_seconds(2)
-    # closing well above threshold for less than COAST_PERSIST_S, then gas for 3 s
-    sim.run_seconds(0.5, v_lead=58 * MPH)
+    # lead braking for less than COAST_PERSIST_S, then gas for 3 s
+    sim.run_seconds(0.2, v_lead=63 * MPH, a_lead=-1.5)
     assert State.earlyCoast not in sim.trace.states()
-    sim.run_seconds(3, gas=True, v_lead=sim.w.v_ego, d_rel=sim.w.d_rel)
+    sim.run_seconds(3, gas=True, a_lead=0., v_lead=sim.w.v_ego, d_rel=sim.w.d_rel)
     sim.run_seconds(C.PEDAL_RESUME_DELAY_S + 0.05, gas=False, v_lead=sim.w.v_ego, d_rel=sim.w.d_rel)
     assert sim.trace.last()["state"] != State.pausedOverride
     n = len(sim.trace.rows)
-    sim.run_seconds(C.COAST_PERSIST_S - 0.1, v_lead=58 * MPH)
+    sim.run_seconds(C.COAST_PERSIST_S - 0.1, a_lead=-1.5)
     assert State.earlyCoast not in [x["state"] for x in sim.trace.rows[n:]]
-    r = sim.run_seconds(0.6, v_lead=58 * MPH)
+    r = sim.run_seconds(0.3, a_lead=-1.5)
     assert r["state"] == State.earlyCoast
 
   def test_no_accel_taps_inside_coast(self):
@@ -375,7 +442,7 @@ class TestDriverWins:
     accel to catch the virtual dash up to it. A coast never raises the dash."""
     sim = Sim(World(v_set=40 * MPH, v_ego=36 * MPH, lead=True, v_lead=36 * MPH, d_rel=30.))
     sim.run_seconds(2)
-    sim.run_seconds(2, v_lead=30 * MPH)
+    sim.run_seconds(2, v_lead=30 * MPH, a_lead=-1.0)
     assert sim.trace.last()["state"] == State.earlyCoast
     n = len(sim.trace.rows)
     # cluster forced below the coast target (as if the driver had tapped it down earlier), coast continues
