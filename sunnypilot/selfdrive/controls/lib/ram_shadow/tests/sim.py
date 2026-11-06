@@ -113,7 +113,7 @@ class Sim:
         model_lead_v2=(w.model_v2 if w.model_v2 is not None else max(0., w.v_lead + 2. * w.a_lead)) if w.lead else 0.,
         lp_source_is_cruise=w.lp_source_is_cruise, lp_v_target=w.lp_v_target,
         sla_engaged=w.sla_engaged, scc_active=w.scc_active,
-        virtual_offset_units=self.sched.offset_units,
+        virtual_offset_units=self.sched.offset_units_pending,
       )
       d = self.policy.update(inp)
       tap = self.sched.update(

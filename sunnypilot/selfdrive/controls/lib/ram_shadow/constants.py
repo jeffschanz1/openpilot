@@ -96,7 +96,12 @@ COAST_PRED_DROP_MS = 1.0        # [guess] model predicts the lead to lose this m
                                 # Uses the model's own delta, not its absolute speed: in the 2021 Toyota replay logs the model's lead
                                 # speed read a median 0.77 m/s below radar, which would have tripped an absolute test on bias alone.
 COAST_DROP_MPH = 2.0            # [redneck] coast buffer 1.0 mph base plus up to 3.0; [fleet] a set-speed drop yields only
-                                # 0.1 to 0.5 m/s2 so magnitude matters less than timing.
+                                # 0.1 to 0.5 m/s2 so magnitude matters less than timing. [batch 2] the coast target starts
+                                # this far under the truck's own speed (v0.1 started it under the lead's speed, 7 mph down
+                                # for a 1.2 s flicker on route 08) and ends no lower than this far under the lead's speed.
+COAST_DEEPEN_MPH_PER_S = 2.0    # [batch 2] the coast target walks down at this rate while a trigger stays present; with the
+                                # 3 mph hysteresis that is one 3 mph move every 1.5 s of sustained trigger. Nothing moves
+                                # once the trigger is gone, so a blip costs COAST_DROP_MPH of taps and no more.
 COAST_BELOW_EGO_MIN_MPH = 1.0   # [guess] the coast target must sit below current speed or the DASM has nothing to coast toward.
 COAST_EXIT_HOLD_S = 1.0         # [guess] closing must be gone this long before leaving earlyCoast.
 

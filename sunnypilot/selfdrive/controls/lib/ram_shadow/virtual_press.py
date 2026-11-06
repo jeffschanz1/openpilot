@@ -60,6 +60,13 @@ class VirtualTapScheduler:
     self._inflight.clear()
     self._tap_times.clear()
 
+  @property
+  def offset_units_pending(self) -> int:
+    """Offset including taps already pressed whose dash latency has not elapsed: what the virtual dash will read in
+    TAP_LATENCY_S. The policy plans against this so a state change right after a press does not hold a target one
+    unit above where the dash lands and then press once more to get back there (v0.2)."""
+    return self.offset_units + sum(d for _, d in self._inflight)
+
   @staticmethod
   def _press_enum(direction: int) -> Press:
     return Press.accel if direction > 0 else Press.decel if direction < 0 else Press.none

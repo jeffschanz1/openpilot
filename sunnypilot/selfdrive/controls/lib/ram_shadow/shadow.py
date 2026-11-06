@@ -256,7 +256,7 @@ class RamShadowController:
     inp.lp_v_target = san(planner.output_v_target, SPEED)
     inp.sla_engaged = planner.sla.state in SLA_ENGAGED_STATES
     inp.scc_active = (planner.scc.vision.state in SCC_V_ACTIVE_STATES) or (planner.scc.map.state in SCC_M_ACTIVE_STATES)
-    inp.virtual_offset_units = self.scheduler.offset_units
+    inp.virtual_offset_units = self.scheduler.offset_units_pending   # landed plus in-flight taps (v0.2)
 
     # ---- raw input snapshot into the log (sanitized values)
     msg.isMetric = self.is_metric

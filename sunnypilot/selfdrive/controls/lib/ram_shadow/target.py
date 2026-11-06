@@ -204,6 +204,7 @@ class ShadowPolicy:
     self._decel_held = _Presence()
     self._closing_held = _Presence()
     self._pred_held = _Presence()
+    self._coast_v = None           # earlyCoast ramp: starts COAST_DROP_MPH under ego, deepens while the trigger holds
     self._gas_released_t = -1e9
     self._button_t = -1e9
     # last target move across states, for the reversal dwell: direction (+1 up, -1 down, 0 none), time, and the
@@ -338,7 +339,11 @@ class ShadowPolicy:
       live = self._prev_target_is_live(inp)
       prev = self._v_target_prev if live else 0.
       if prev > 0. and v_new > prev and self._reversal_blocked(inp, +1):
-        self.v_target = prev
+        # Held, but where the virtual dash is now, not at the previous state's deeper target: leaving a coast or a
+        # cap must never keep tapping down toward a target that state no longer wants (route 08 at 962 s: three more
+        # decel taps and 4.8 s at 61 mph inside restore). Taps already in flight still land.
+        v_virtual = (to_units(inp.v_cluster, inp.is_metric) + inp.virtual_offset_units) * unit_ms(inp.is_metric)
+        self.v_target = min(max(prev, v_virtual), v_new)
         d.rate_limited = True
       else:
         # reference for the direction of this first move: the previous target while it is live, else the driver's
@@ -348,7 +353,9 @@ class ShadowPolicy:
       self._target_changed_t = inp.t
       return
     delta = v_new - self.v_target
-    if abs(delta) < _mph(C.CAP_HYST_MPH):
+    # a move of exactly the hysteresis width passes (the coast ramp makes them); the last step of a restore, back to
+    # the driver's own set speed, is exempt so a shallow coast (route 08: 2 mph) can be undone at all
+    if abs(delta) < _mph(C.CAP_HYST_MPH) - 1e-6 and not (self.state == State.restore and v_new >= inp.v_driver - 1e-6):
       d.hysteresis_suppressed = True
       return
     if delta > 0. and not allow_up:
@@ -376,6 +383,7 @@ class ShadowPolicy:
     if self.v_target > 0.:
       self._v_target_prev = self.v_target
     self.v_target = 0.
+    self._coast_v = None
     self._target_changed_t = -1e9
     if state == State.trafficCap:
       self._cap_hold_t = t
@@ -471,9 +479,30 @@ class ShadowPolicy:
       elif self.v_target <= 0.:
         self.v_target = self._floor_clamp(inp, d, inp.v_ego + _mph(C.CAP_MARGIN_MPH), inp.v_driver)
     elif self.state == State.earlyCoast:
-      v_coast = min(d.v_lead_filt, d.v_lead_pred2) - _mph(C.COAST_DROP_MPH)
+      # The coast starts COAST_DROP_MPH under the truck's own speed (enough for the DASM to lift off) and walks down at
+      # COAST_DEEPEN_MPH_PER_S only while a trigger is present, never below COAST_DROP_MPH under the lead's speed. A
+      # one-second blip therefore costs a couple of taps, not a drop to the lead's speed (route 08 at 962 s: 7 mph down
+      # for a 1.2 s flicker). The truck slowing keeps the ramp under its current speed as well.
+      v_under_ego = inp.v_ego - _mph(C.COAST_DROP_MPH)
+      if self._coast_v is None:
+        self._coast_v = v_under_ego
+        if self._prev_target_is_live(inp):
+          # entered from a cap (or a restore still inside its dwell): a coast never starts above that target
+          self._coast_v = min(self._coast_v, self._v_target_prev)
+      elif coast_reason != Reason.none:
+        self._coast_v -= _mph(C.COAST_DEEPEN_MPH_PER_S) * inp.dt
+      self._coast_v = min(self._coast_v, v_under_ego)
+      v_lead_floor = min(d.v_lead_filt, d.v_lead_pred2) - _mph(C.COAST_DROP_MPH)
+      v_coast = max(self._coast_v, v_lead_floor)
       upper = min(inp.v_driver, inp.v_ego - _mph(C.COAST_BELOW_EGO_MIN_MPH))
       self._apply_target(inp, d, self._floor_clamp(inp, d, v_coast, upper), allow_up=False)
+      # The hysteresis step must not leave the target above the slowing truck: a coast target at or above the
+      # current speed gives the DASM nothing to coast toward, so it follows ego down without a dwell.
+      v_cap = self._floor_clamp(inp, d, upper, upper)
+      if self.v_target > v_cap:
+        self.v_target = v_cap
+        self._target_changed_t = inp.t
+        self._move_dir, self._move_t = -1, inp.t   # a downward move for the reversal dwell, whatever its size
     elif self.state == State.restore:
       virtual_units = to_units(inp.v_cluster, inp.is_metric) + inp.virtual_offset_units
       if inp.virtual_offset_units == 0 or virtual_units == to_units(inp.v_driver, inp.is_metric):

@@ -78,10 +78,13 @@ class TestTrafficCap:
     assert sim.trace.last()["state"] == State.trafficCap
     # lead slows 60 -> 45 over 15 s (0.45 m/s2): coast triggers, then cap follows down
     sim.run_seconds(15, a_lead=-0.45)
-    sim.run_seconds(6, a_lead=0.)
+    # the coast's last downward step comes right before the lead settles; the cap's upward move waits REVERSAL_DWELL_UP_S
+    sim.run_seconds(C.COAST_EXIT_HOLD_S + C.REVERSAL_DWELL_UP_S + 1.0, a_lead=0.)
     r = sim.trace.last()
     assert r["state"] == State.trafficCap
-    assert 46 <= r["target_units"] <= 50
+    # flow 45 mph plus the 3 mph margin, minus up to the hysteresis band: the cap can sit where the coast left the
+    # dash when that is within CAP_HYST_MPH of flow + margin (v0.2 holds at the virtual dash, not the coast target)
+    assert 45 <= r["target_units"] <= 50
     # lead accelerates away to 72 mph: traffic clears, restore ramps toward 70 and completes
     sim.run_seconds(12, a_lead=0.9)
     sim.run_seconds(60, a_lead=0.)
@@ -292,6 +295,105 @@ class TestTriggerPrecedence:
     assert sim.trace.last()["state"] == State.earlyCoast and sim.trace.last()["reason"] == Reason.coastLeadDecel
 
 
+class TestCoastDepth:
+  """v0.2: a coast starts COAST_DROP_MPH under the truck's speed and deepens toward the lead's speed only while the
+  trigger stays present, and leaving earlyCoast never continues the old downward motion (route 08 at 962 s: a
+  1.2 s blip set the target 7 mph down, kept tapping into restore and cost 14 dash changes)."""
+
+  def test_coast_starts_just_below_ego_and_deepens_while_triggered(self):
+    v = 65 * MPH
+    sim = Sim(World(v_set=70 * MPH, v_ego=v, lead=True, v_lead=v, d_rel=1.5 * v))
+    sim.run_seconds(2)
+    _pinned_follow(sim, v, v - 3.0, -1.5, 0.6)
+    first = next(r for r in sim.trace.rows if r["state"] == State.earlyCoast)
+    assert first["target_units"] == round(v / MPH) - C.COAST_DROP_MPH
+    # trigger held for 4 more seconds: the target walks down toward the lead's speed, never up
+    _pinned_follow(sim, v, v - 3.0, -1.5, 4.0)
+    rows = [r for r in sim.trace.rows if r["state"] == State.earlyCoast]
+    targets = [r["target_units"] for r in rows]
+    assert all(b <= a for a, b in zip(targets, targets[1:], strict=False))
+    assert targets[-1] < targets[0]
+    assert targets[-1] >= round((v - 3.0) / MPH) - C.COAST_DROP_MPH - 1
+    # the deepening is rate limited: no more than COAST_DEEPEN_MPH_PER_S per second plus the hysteresis step
+    assert targets[0] - targets[-1] <= 4.6 * C.COAST_DEEPEN_MPH_PER_S + C.CAP_HYST_MPH
+
+  def test_coast_holds_depth_once_the_trigger_is_gone(self):
+    v = 65 * MPH
+    sim = Sim(World(v_set=70 * MPH, v_ego=v, lead=True, v_lead=v, d_rel=1.5 * v))
+    sim.run_seconds(2)
+    _pinned_follow(sim, v, v - 3.0, -1.5, 1.5)
+    assert sim.trace.last()["state"] == State.earlyCoast
+    depth = sim.trace.last()["target_units"]
+    # lead back at ego speed, no deceleration: still inside the exit hold, the target must not deepen further
+    _pinned_follow(sim, v, v, 0., 0.8)
+    rows = sim.trace.rows[-16:]
+    assert all(r["state"] == State.earlyCoast for r in rows)
+    assert all(r["target_units"] == depth for r in rows)
+
+  def test_blip_costs_few_dash_changes(self):
+    """A 0.6 s trigger followed by a matched lead: a couple of taps down, a couple back up, not 14."""
+    v = 68 * MPH
+    sim = Sim(World(v_set=70 * MPH, v_ego=v, lead=True, v_lead=v, d_rel=1.5 * v))
+    sim.run_seconds(2)
+    _pinned_follow(sim, v, v - 3.0, -1.5, 0.6)
+    assert sim.trace.last()["state"] == State.earlyCoast
+    _pinned_follow(sim, v, v, 0., 12.0)
+    assert sim.trace.last()["state"] == State.idle
+    presses = sum(1 for r in sim.trace.rows if r["press_started"])
+    # down from the 70 set speed to ego minus COAST_DROP_MPH and back: 4 + 4 (v0.1 went to the lead's speed minus 2)
+    assert presses <= 2 * (70 - 68 + C.COAST_DROP_MPH), presses
+    assert min(r["virtual"] for r in sim.trace.rows) >= round(v / MPH) - C.COAST_DROP_MPH
+
+  def test_shallow_coast_is_fully_restored(self):
+    """Route 08 at 962 s with the ramp: set 68, ego 68, a blip coasts to 66; the 2 mph step back to the driver's
+    set speed is under the 3 mph hysteresis and must still happen once the reversal dwell has passed."""
+    v = 68 * MPH
+    sim = Sim(World(v_set=68 * MPH, v_ego=v, lead=True, v_lead=v, d_rel=1.5 * v))
+    sim.run_seconds(2)
+    _pinned_follow(sim, v, v - 3.0, -1.5, 0.6)
+    assert sim.trace.last()["state"] == State.earlyCoast
+    _pinned_follow(sim, v, v, 0., C.REVERSAL_DWELL_UP_S + 4.0)
+    r = sim.trace.last()
+    assert r["state"] == State.idle and r["reason"] in (Reason.restoreComplete, Reason.leadNotSlower), r
+    assert r["virtual"] == 68
+    presses = sum(1 for x in sim.trace.rows if x["press_started"])
+    assert presses == 2 * C.COAST_DROP_MPH, presses
+
+  def test_leaving_coast_never_continues_the_downward_motion(self):
+    """Policy alone, with the virtual dash held at the cluster speed as if no tap had landed yet: when the coast ends
+    its deep target must not carry into restore (v0.1 held the previous target, so restore kept tapping down)."""
+    v = 65 * MPH
+    policy = ShadowPolicy()
+    t = 0.
+
+    def step(seconds, **kw):
+      nonlocal t
+      d = None
+      for _ in range(int(round(seconds / C.DT_PLANNER))):
+        args = dict(t=t, v_ego=v, cruise_enabled=True, v_cluster=70 * MPH, v_driver=70 * MPH,
+                    lead_present=True, lead_d_rel=1.5 * v, lead_prob=0.95, model_lead_prob=0.95, virtual_offset_units=0)
+        args.update(kw)
+        d = policy.update(ShadowInputs(**args))
+        t += C.DT_PLANNER
+      return d
+
+    step(2, lead_v_lead=v, lead_v_rel=0., lead_a=0., model_lead_v0=v, model_lead_v2=v)
+    d = step(4, lead_v_lead=v - 6., lead_v_rel=-6., lead_a=-2., model_lead_v0=v - 6., model_lead_v2=v - 10.)
+    assert d.state == State.earlyCoast
+    assert d.v_shadow_target < v - (C.COAST_DROP_MPH + 2.) * MPH   # the ramp went well below ego minus 2
+    d = step(0.05, lead_present=False)
+    for _ in range(40):
+      d = step(0.05, lead_present=False)
+      if d.state != State.earlyCoast:
+        break
+    # the virtual dash never moved (offset 0 = 70 mph): the restore target is there, not at the coast's deep target,
+    # and with nothing to restore the policy goes straight to idle (restoreComplete)
+    assert d.state in (State.restore, State.idle)
+    assert d.v_shadow_target >= 70 * MPH - 1e-6
+    if d.state == State.idle:
+      assert d.reason == Reason.restoreComplete
+
+
 class TestChatter:
   def test_coast_is_not_undone_by_an_instant_restore(self):
     """Drive 2, 236 s: a 9 mph coast drop was pulled all the way back 1 s after closing stopped, then coasted again."""
@@ -306,10 +408,12 @@ class TestChatter:
     sim.run_seconds(1.5, lead=False)               # lead gone (changed lanes); exit hold passes
     r = sim.trace.last()
     assert r["state"] == State.restore
-    # the upward move waits REVERSAL_DWELL_UP_S after the coast's last downward move
+    # the upward move waits REVERSAL_DWELL_UP_S after the coast's last downward move; meanwhile the target holds where
+    # the virtual dash got to (taps still outstanding at the exit are dropped, v0.2), never above it
+    hold = max(low, r["virtual"])
     while sim.w.t < t_last_down + C.REVERSAL_DWELL_UP_S - 0.2:
       r = sim.step(1)
-      assert r["target_units"] <= low, (sim.w.t - t_last_down, r)
+      assert r["target_units"] <= hold, (sim.w.t - t_last_down, r)
     r = sim.run_seconds(4)
     assert r["target_units"] > low                   # then it does restore
 
@@ -497,9 +601,10 @@ class TestCoexistence:
 
 class TestFloor:
   def test_target_clamped_at_floor_and_decel_blocked(self):
-    # lead at 15 mph, ego 26 mph closing: coast wants < 20 mph but the dash cannot go there
+    # lead at 15 mph, ego held at 28 mph: the coast ramp wants to go under 20 mph but the dash cannot go there
     sim = Sim(World(v_set=45 * MPH, v_ego=28 * MPH, lead=True, v_lead=15 * MPH, d_rel=25.))
-    r = sim.run_seconds(0.5)
+    _pinned_follow(sim, 28 * MPH, 15 * MPH, 0., 6.0)
+    r = sim.trace.last()
     assert r["state"] in (State.earlyCoast, State.trafficCap)
     assert r["target_units"] == C.V_FLOOR_MPH
     assert any(x["floor_blocked"] for x in sim.trace.rows)
@@ -528,7 +633,8 @@ class TestMetric:
     # 80 km/h flow + 3 mph (4.8 km/h) margin -> about 85 km/h
     assert 83 <= r["target_units"] <= 87
     sim = Sim(World(is_metric=True, v_set=60 / 3.6, v_ego=50 / 3.6, lead=True, v_lead=20 / 3.6, d_rel=20.))
-    r = sim.run_seconds(0.5)
+    _pinned_follow(sim, 50 / 3.6, 20 / 3.6, 0., 8.0)
+    r = sim.trace.last()
     assert r["target_units"] == C.V_FLOOR_KPH
     assert min(x["virtual"] for x in sim.trace.rows) >= C.V_FLOOR_KPH
 
