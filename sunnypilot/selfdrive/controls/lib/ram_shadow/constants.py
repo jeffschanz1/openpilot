@@ -44,12 +44,17 @@ LEAD_PROB_MIN = 0.5             # [sunnypilot] radard publishes a vision lead on
 LEAD_MAX_DIST_M = 60.0          # [vision] median range error 1.5 m to 60 m, 3.3 m at 60 to 80 m, 7.7 m beyond 80 m.
 LEAD_V_FILTER_TAU_S = 0.5       # [guess] vLead noise 0.6 to 0.9 m/s inside 60 m [vision]; smooth before thresholding.
 LEAD_LOST_HOLD_S = 1.5          # [guess] radard decays lead prob with a 0.2 s tau; wait longer before calling traffic clear.
+CAP_LEAD_FILTER_TAU_S = 2.0     # [batch 2] lead speed filter for the cap's enter and exit tests only (the cap target keeps
+                                # LEAD_V_FILTER_TAU_S). On route 1b the 0.5 s filter wandered about 3 mph on a steady follow
+                                # and flipped the cap in and out every few seconds. Set by the v0.2 sweep (docs/v0.2_progress.md).
 
 # --- traffic set-speed cap -----------------------------------------------------------------
 CAP_MARGIN_MPH = 3.0            # [fleet] set-raise events: truck within ~6 mph below set -> median accel 0.15 m/s2, peak 0.43;
                                 # 6 to 10 mph below -> median 0.40, peak ~0.99. 3 mph plus the 2 mph hysteresis stays inside 6.
                                 # [redneck] departure boost is 1.25 to 3.0 mph, consistent.
-CAP_ENTER_GAP_MPH = 5.0         # [guess] only cap when the lead is at least this much slower than the driver's target.
+CAP_ENTER_GAP_MPH = 6.0         # [batch 2] only cap when the lead is at least this much slower than the driver's target. Was 5
+                                # [guess]; the v0.2 sweep (tau 2 s filter) gives moves 2.2 to 1.95 and reversals 1.0 to 0.87 per
+                                # ACC minute at 6, with the exit gap at 2 or 3 making no difference. Coast metrics unchanged.
 CAP_EXIT_GAP_MPH = 2.0          # [guess] hysteresis against CAP_ENTER_GAP: traffic is "clear" once the lead is within 2 mph.
 CAP_TIME_GAP_MAX_S = 3.5        # [guess] between Redneck's 1.8 s departure headway and its 4.0 s coast headway.
 CAP_HYST_MPH = 3.0              # [feasibility F.4] "hysteresis (several mph)" so the dash does not chatter. [drive 2] at 2 mph the

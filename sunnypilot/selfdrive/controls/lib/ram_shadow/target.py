@@ -117,6 +117,7 @@ class ShadowDecision:
   # derived inputs
   v_flow: float = 0.
   v_lead_filt: float = 0.
+  v_lead_cap: float = 0.         # slower-filtered lead speed, the one the cap's enter and exit tests use (v0.2)
   closing: float = 0.
   time_gap: float = 0.
   v_lead_pred2: float = 0.
@@ -213,6 +214,7 @@ class ShadowPolicy:
     self._move_t = -1e9
     self._v_target_prev = 0.
     self._v_lead_filt = _Filter(C.LEAD_V_FILTER_TAU_S)
+    self._v_lead_cap = _Filter(C.CAP_LEAD_FILTER_TAU_S)
     self._closing_filt = _Filter(C.LEAD_V_FILTER_TAU_S)
     self._lead_was_valid = False
     self._last_t = None
@@ -243,8 +245,10 @@ class ShadowPolicy:
     if d.lead_valid:
       if not self._lead_was_valid:
         self._v_lead_filt.reset(inp.lead_v_lead)
+        self._v_lead_cap.reset(inp.lead_v_lead)
         self._closing_filt.reset(-inp.lead_v_rel)
       d.v_lead_filt = self._v_lead_filt.update(inp.lead_v_lead, inp.dt)
+      d.v_lead_cap = self._v_lead_cap.update(inp.lead_v_lead, inp.dt)
       d.closing = self._closing_filt.update(-inp.lead_v_rel, inp.dt)
       d.time_gap = inp.lead_d_rel / max(inp.v_ego, 1.0)
       # Predicted lead speed 2 s out: the model's own predicted change applied to the filtered current lead speed.
@@ -256,6 +260,7 @@ class ShadowPolicy:
       d.v_flow = min(inp.v_ego, d.v_lead_filt)
     else:
       d.v_lead_filt = self._v_lead_filt.x
+      d.v_lead_cap = self._v_lead_cap.x
       d.closing = 0.
       d.time_gap = 0.
       d.v_lead_pred2 = d.v_lead_filt
@@ -266,7 +271,10 @@ class ShadowPolicy:
     d.would_conflict_scc = inp.scc_active
 
   def _lead_slower_than_driver(self, inp: ShadowInputs, d: ShadowDecision, gap_mph: float) -> bool:
-    return d.lead_valid and (inp.v_driver - d.v_lead_filt) >= _mph(gap_mph)
+    """Cap enter and exit test on the slower-filtered lead speed (CAP_LEAD_FILTER_TAU_S). Route 1b at 445 to 456 s:
+    with the 0.5 s filter a lead 2 to 4 mph under the set speed flipped the cap in and out every few seconds on a
+    steady follow, because the vision lead speed wanders by about 3 mph, the width of the enter/exit band."""
+    return d.lead_valid and (inp.v_driver - d.v_lead_cap) >= _mph(gap_mph)
 
   def _cap_enter(self, inp: ShadowInputs, d: ShadowDecision) -> bool:
     return (d.lead_valid and d.time_gap <= C.CAP_TIME_GAP_MAX_S

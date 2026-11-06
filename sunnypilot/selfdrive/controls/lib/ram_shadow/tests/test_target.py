@@ -113,6 +113,23 @@ class TestTrafficCap:
     r = sim.run_seconds(2, lead=True)
     assert r["state"] == State.trafficCap
 
+  def test_cap_does_not_flap_on_a_wandering_lead_speed(self):
+    """Route 1b, 445 to 456 s: set 75, lead 71 to 73 mph, the vision lead speed wandering about 3 mph with a 4 s
+    period across the enter/exit band. The cap's enter and exit tests use the slow-filtered lead speed, so the
+    state does not flip in and out every few seconds (v0.1: idle, cap, coast, restore, cap and back within 10 s)."""
+    import math
+    v = 71 * MPH                                   # 4 mph under the set speed: inside the 2 to 5 mph enter/exit band
+    sim = Sim(World(v_set=75 * MPH, v_ego=72 * MPH, lead=True, v_lead=v, d_rel=30.))
+    sim.run_seconds(3)
+    for i in range(int(30 / C.DT_PLANNER)):
+      wobble = 2.5 * MPH * math.sin(2 * math.pi * i * C.DT_PLANNER / 6.0)
+      sim.step(1, v_ego=72 * MPH, v_lead=v + wobble, a_lead=0., d_rel=30.)
+    states = sim.trace.states()[-600:]
+    changes = sum(1 for a, b in zip(states, states[1:], strict=False) if a != b)
+    # with the 0.5 s filter this scenario gives 9 state changes in 30 s
+    assert changes <= 2, (changes, sorted({s.name for s in states}))
+    assert sim.trace.count_presses() <= 6, sim.trace.count_presses()
+
   def test_lead_pulls_away_restores_at_bounded_rate(self):
     sim = steady_follow(70, 45, 30.)
     sim.run_seconds(6)
