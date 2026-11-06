@@ -1,7 +1,11 @@
 # Ram 1500 passive longitudinal shadow (v0, log only)
 
-Branch `ram-shadow-v0.1` (pushed to `github.com/jeffschanz1/openpilot`; developed locally as `ram-shadow-v0`) on top of
-sunnypilot release-mici v2026.002.002. Install on the comma with `installer.comma.ai/jeffschanz1/ram-shadow-v0.1`. The shadow computes what a
+Branch `ram-shadow-v0.2` (to be pushed to `github.com/jeffschanz1/openpilot`; developed locally as `ram-shadow-v0`; v0.1 is
+the pushed `ram-shadow-v0.1`) on top of sunnypilot release-mici v2026.002.002. Install on the comma with
+`installer.comma.ai/jeffschanz1/ram-shadow-v0.2` once pushed (v0.1: `.../ram-shadow-v0.1`). v0.2 makes the lead's
+deceleration the primary coast trigger, starts the coast 2 mph under the truck's speed, filters the cap's lead speed
+over 2 s and watches the coast conditions through driver pauses; the log gains `triggerHeldS`, `closingThreshold` and
+`rawTrigger`. The shadow computes what a
 cruise-button traffic cap and early coast would do and writes it to `longitudinalPlanSP.ramShadow`
 every planner cycle (20 Hz in rlog, 2 Hz in qlog). It sends nothing to the truck.
 
