@@ -87,21 +87,36 @@ class ReplaySubMaster:
     return self.msgs[s]
 
 
-def replay(paths, force_platform: bool, out_csv: str, fingerprint_override: str | None = None):
+def make_controller(force_platform: bool, fingerprint_override: str | None = None, cls=RamShadowController):
+  """The controller the replay drives. kill_file='' ignores the device kill switch: replay is offline and should
+  always compute. cls lets an offline tool (the constants sweep) substitute a recording subclass."""
   from cereal import car
   cp = car.CarParams.new_message()
   cp.carFingerprint = fingerprint_override or "UNKNOWN"
   cp_sp = custom.CarParamsSP.new_message()
   cp_sp.pcmCruiseSpeed = True
-  # kill_file='' ignores the device kill switch: replay is offline and should always compute
-  ctrl = RamShadowController(cp.as_reader(), cp_sp.as_reader(), force_platform=force_platform, kill_file="")
+  return cls(cp.as_reader(), cp_sp.as_reader(), force_platform=force_platform, kill_file="")
+
+
+class _NoWriter:
+  """Stands in for the CSV writer when the caller wants the controller run but no file (out_csv falsy)."""
+
+  def writeheader(self):
+    pass
+
+  def writerow(self, row):
+    pass
+
+
+def replay(paths, force_platform: bool, out_csv: str, fingerprint_override: str | None = None, ctrl=None):
+  ctrl = ctrl if ctrl is not None else make_controller(force_platform, fingerprint_override)
   sm = ReplaySubMaster()
   view = PlannerView()
   stats = collections.Counter()
   t0 = None
   n_rows = 0
-  with open(out_csv, "w", newline="") as f:
-    w = csv.DictWriter(f, fieldnames=COLUMNS)
+  with (open(out_csv, "w", newline="") if out_csv else open(os.devnull, "w")) as f:
+    w = csv.DictWriter(f, fieldnames=COLUMNS) if out_csv else _NoWriter()
     w.writeheader()
     for path in paths:
       for ev in iter_events(path, stats):
@@ -120,8 +135,8 @@ def replay(paths, force_platform: bool, out_csv: str, fingerprint_override: str 
             holder = custom.LongitudinalPlanSP.new_message()
             ctrl.update_and_fill(sm, view, holder.ramShadow)
             rs = holder.as_reader().ramShadow
-            row = flatten(rs, ev.logMonoTime, t0)
-            w.writerow(row)
+            if out_csv:
+              w.writerow(flatten(rs, ev.logMonoTime, t0))
             n_rows += 1
             stats["state:" + str(rs.state)] += 1
             if rs.intendedPress != "none":
