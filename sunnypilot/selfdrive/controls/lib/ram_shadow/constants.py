@@ -99,7 +99,12 @@ COAST_CLOSING_PERSIST_S = 1.0   # [batch 2] persistence for the closing trigger 
 COAST_TRIGGER_DROPOUT_S = 0.4   # [drive 1] a trigger gap shorter than this does not reset the accumulated time. The lead
                                 # flickers invalid during real approaches when it sits near LEAD_MAX_DIST_M (drive 1 at 213 s,
                                 # the hard -4 m/s2 stop: valid runs of 2 to 7 frames, gaps up to 6 frames = 0.3 s).
-COAST_LEAD_DECEL_MS2 = 0.2      # [batch 2] primary trigger since v0.2 (checked before closing). Was 0.75 [guess], which never
+COAST_LEAD_DECEL_MS2 = 0.25     # [batch 3] was 0.2 in v0.2. Over 228 ACC minutes 0.25 keeps all 36 called onsets and removes 19
+                                # false coasts, at the cost of 0.25 to 0.5 s of median lead time (1.5 to 1.25 s on batch 3); Jeff
+                                # accepted that trade and the lead-time exit line moved to 1.2 s. 0.3 loses 5 catches (rejected
+                                # twice). On this truck aLeadK is the model's own lead acceleration (vision-only radard copies
+                                # modelV2.leadsV3.a[0]), so its lag is the model's.
+                                # [batch 2] primary trigger since v0.2 (checked before closing). Was 0.75 [guess], which never
                                 # fired in time on the truck. radard's aLeadK sat near zero on every steady follow that fooled
                                 # the closing trigger and read -0.3 to -1.2 a second or more before the stock brake onsets.
                                 # Sweep over 79 ACC minutes (results/v0.2/coast_trigger_sweep.md): 0.2 catches 16 of 40 stock

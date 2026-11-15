@@ -488,7 +488,7 @@ class TestReviewV02:
     # control: the same easing-off by a lead already slower than the truck does trigger (the 0.5 s lead-speed
     # filter needs about half a second to come down from the faster lead's speed first)
     vl = v - 3 * MPH
-    d = step(C.COAST_PERSIST_S + 1.0, lead_v_lead=vl, lead_v_rel=vl - v, lead_a=-0.25, model_lead_v0=vl, model_lead_v2=vl - 0.5)
+    d = step(C.COAST_PERSIST_S + 1.0, lead_v_lead=vl, lead_v_rel=vl - v, lead_a=-0.3, model_lead_v0=vl, model_lead_v2=vl - 0.5)
     assert d.state == State.earlyCoast and d.reason == Reason.coastLeadDecel, d
 
 
@@ -880,6 +880,17 @@ class TestGradedLeadDecel:
       step(2, 45, 45)
       d = step(0.5, 45, 44, lead_a=a, lead_d_rel=gap_s * 45 * MPH)
       assert d.raw_trigger == expect, (gap_s, d)
+
+  def test_near_threshold_is_a_quarter_of_a_metre_per_second_squared(self):
+    """v0.3: COAST_LEAD_DECEL_MS2 0.2 to 0.25. A lead easing off at 0.22 m/s2 no longer starts a coast; 0.3 does."""
+    assert C.COAST_LEAD_DECEL_MS2 == 0.25
+    _, step = _policy_steps()
+    step(2, 45, 45)
+    for _ in range(60):
+      d = step(C.DT_PLANNER, 45, 44, lead_a=-0.22, **self.NEAR)
+      assert d.state != State.earlyCoast and d.raw_trigger == Reason.none, d
+    d = step(C.COAST_PERSIST_S + 0.1, 45, 44, lead_a=-0.3, **self.NEAR)
+    assert d.state == State.earlyCoast and d.reason == Reason.coastLeadDecel, d
 
   def test_closing_trigger_is_not_graded(self):
     _, step = _policy_steps()
