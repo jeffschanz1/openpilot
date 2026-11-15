@@ -68,6 +68,13 @@ CAP_TARGET_HYST_MPH = 4.0       # [batch 3] hysteresis for target moves inside t
                                 # keep CAP_HYST_MPH. Batch 3 (88% highway): the cap spent 40% of ACC time following traffic
                                 # waves at 3.3 moves and 1.4 reversals per ACC minute. Sweep results/v0.3_sweep: 4 gives about
                                 # 2.3 and 1.0 on that batch, 5 gives 2.0 and 0.9. Jeff chose 4 (tighter tracking).
+CAP_ACCEL_HOLD_S = 60.0         # [batch 3] after the driver raises the set speed the cap stays out until traffic has cleared once
+                                # (lead within CAP_EXIT_GAP_MPH of the set speed, or no lead for LEAD_LOST_HOLD_S) or this long
+                                # has passed. Route 25 at 288 s (video event 24): 1.5 s after Jeff pressed accel 66 to 72 behind
+                                # a 45 mph lead in a releasing jam, the cap tapped the virtual dash 20 mph back down. 21 such
+                                # drops of 5 mph or more in 206 presses over 228 ACC minutes. Jeff chose the latch with a 60 s
+                                # limit over a plain 10 s hold-off (recommendations section 6, option C). Early coast is not
+                                # held. 0 switches the hold off.
 DWELL_DOWN_S = 1.0              # [feasibility F.4] "minimum dwell between changes (seconds, not frames)"; drop faster than raise.
 DWELL_UP_S = 3.0                # [feasibility C] a slower restore than drop is the mechanism that reduces the surge.
 REVERSAL_DWELL_UP_S = 6.0       # [drive 2] an upward target move must wait this long after the last downward move, across

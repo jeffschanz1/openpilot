@@ -113,6 +113,8 @@ def test_shadow_was_actually_active(runs):
   assert {'trafficCap', 'earlyCoast', 'restore'} <= states, states
   assert presses > 0
   planner, _ = runs["active"]
+  # the scenario's accel press must have started the v0.3 cap hold, so that path is inside the proof as well
+  assert planner.ram_shadow.policy._accel_press_t > 0.
   assert planner.ram_shadow.error_count == 0
 
 

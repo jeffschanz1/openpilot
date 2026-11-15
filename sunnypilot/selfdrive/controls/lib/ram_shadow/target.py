@@ -220,6 +220,11 @@ class ShadowPolicy:
     self._closing_filt = _Filter(C.LEAD_V_FILTER_TAU_S)
     self._lead_was_valid = False
     self._lead_invalid_t = -1e9     # when the lead last went invalid; a short gap keeps the filters (review finding 1)
+    # cap hold after a driver accel press (v0.3): the driver's set speed last cycle while engaged (0 when not
+    # engaged), whether cap entry is being held off, and when the press that started the hold was seen
+    self._v_driver_prev = 0.
+    self._accel_hold = False
+    self._accel_press_t = -1e9
     self._last_t = None
 
   def _check_time(self, t: float) -> None:
@@ -240,6 +245,8 @@ class ShadowPolicy:
       self._coast_v = None
       self._lead_invalid_t = -1e9
       self._lead_was_valid = False
+      self._accel_hold = False
+      self._accel_press_t = -1e9
     self._last_t = t
 
   # ----------------------------------------------------------------------------------- helpers
@@ -289,7 +296,31 @@ class ShadowPolicy:
     steady follow, because the vision lead speed wanders by about 3 mph, the width of the enter/exit band."""
     return d.lead_valid and (inp.v_driver - d.v_lead_cap) >= _mph(gap_mph)
 
+  def _update_accel_hold(self, inp: ShadowInputs, d: ShadowDecision, engaged: bool) -> None:
+    """Cap hold after a driver accel press (v0.3, design rule 3: a physical press redefines the target). The press
+    is seen as the driver's set speed stepping up between two engaged cycles, so engaging or resuming is not a
+    press and no button input is needed. The hold ends when traffic has cleared once (a valid lead within
+    CAP_EXIT_GAP_MPH of the set speed, or no valid lead for LEAD_LOST_HOLD_S) or CAP_ACCEL_HOLD_S after the press,
+    whichever comes first; it is not evaluated while disengaged, where only the time limit runs. Only cap entry is
+    held (see _cap_enter): the early coast still answers a slowing lead.
+    Shadow-mode note: v_driver is the real dash, which the shadow's own taps never move. A live build has to tell
+    the driver's presses from its own taps before this detection can be used as it stands."""
+    if not engaged:
+      self._v_driver_prev = 0.
+      return
+    if self._v_driver_prev > 0. and inp.v_driver >= self._v_driver_prev + 0.5 * unit_ms(inp.is_metric):
+      self._accel_hold = True
+      self._accel_press_t = inp.t
+    self._v_driver_prev = inp.v_driver
+    if self._accel_hold:
+      cleared = d.lead_valid and not self._lead_slower_than_driver(inp, d, C.CAP_EXIT_GAP_MPH)
+      lost = (not d.lead_valid) and (inp.t - self._lead_invalid_t) >= C.LEAD_LOST_HOLD_S
+      if cleared or lost or (inp.t - self._accel_press_t) >= C.CAP_ACCEL_HOLD_S:
+        self._accel_hold = False
+
   def _cap_enter(self, inp: ShadowInputs, d: ShadowDecision) -> bool:
+    if self._accel_hold:
+      return False
     return (d.lead_valid and d.time_gap <= C.CAP_TIME_GAP_MAX_S
             and self._lead_slower_than_driver(inp, d, C.CAP_ENTER_GAP_MPH))
 
@@ -426,6 +457,9 @@ class ShadowPolicy:
     d.v_driver_target = inp.v_driver
     self._check_time(inp.t)
     self._derive(inp, d)
+    engaged = (inp.platform_ok and inp.param_on and inp.cruise_enabled
+               and not inp.brake_pressed and not inp.cancel_pressed)   # none of the "disabled" gates below
+    self._update_accel_hold(inp, d, engaged)
 
     # Gates that produce "disabled": the shadow holds no opinion and forgets its offset.
     if not inp.platform_ok:

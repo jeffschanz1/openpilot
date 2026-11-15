@@ -547,13 +547,14 @@ class TestDriverWins:
     sim.run_seconds(5)
     off = sim.trace.last()["offset"]
     assert off < 0
-    # driver taps "+": cluster 70 -> 71, event released this cycle. The dash now reads what the driver wants:
-    # the virtual offset is dropped and nothing will be restored afterwards.
+    # driver taps "-": cluster 70 -> 69, event released this cycle. The dash now reads what the driver wants:
+    # the virtual offset is dropped and nothing will be restored afterwards. (A "+" tap would also start the v0.3
+    # cap hold, see TestCapHoldAfterAccelPress.)
     sim.step(1, button_held=True)
-    r = sim.step(1, button_held=False, button_released=True, v_set=71 * MPH)
+    r = sim.step(1, button_held=False, button_released=True, v_set=69 * MPH)
     assert r["state"] == State.pausedOverride and r["reason"] == Reason.driverButton
     assert r["offset"] == 0 and r["reset"]
-    assert r["virtual"] == 71
+    assert r["virtual"] == 69
     r = sim.run_seconds(C.DRIVER_PRESS_HOLDOFF_S - 0.3)
     assert r["state"] == State.pausedOverride
     assert sim.trace.count_presses() == sum(1 for x in sim.trace.rows[:int(5 / C.DT_PLANNER) + 1] if x["press_started"])
@@ -590,15 +591,15 @@ class TestDriverWins:
     assert sim.trace.last()["state"] == State.earlyCoast
     old_target = sim.trace.last()["target_units"]
     assert old_target < 60
-    # driver taps "+" (70 -> 71) while the lead has settled at 64 mph a comfortable gap ahead
+    # driver taps "-" (70 -> 69) while the lead has settled at 64 mph a comfortable gap ahead
     sim.step(1, button_held=True, v_lead=64 * MPH, d_rel=50., a_lead=0.)
-    sim.step(1, button_held=False, button_released=True, v_set=71 * MPH)
+    sim.step(1, button_held=False, button_released=True, v_set=69 * MPH)
     sim.run_seconds(C.DRIVER_PRESS_HOLDOFF_S + 0.2, v_lead=64 * MPH, d_rel=50.)
     r = sim.trace.last()
     assert r["state"] == State.trafficCap
     assert r["target_units"] >= 62, r                   # cap around the lead's speed (flow + 3), not the stale coast target
-    # the cap legitimately taps down from the driver's 71 to flow + 3 (a few units), never toward the old coast target
-    assert 71 - r["target_units"] <= 8 and r["planned"] >= -8, r
+    # the cap legitimately taps down from the driver's 69 to lead + 3 (a few units), never toward the old coast target
+    assert 69 - r["target_units"] <= 8 and r["planned"] >= -8, r
 
   def test_stale_previous_target_does_not_flip_first_move_direction(self):
     """Review finding: a target from minutes earlier made a later coast's first target count as an upward move,
@@ -898,6 +899,119 @@ class TestGradedLeadDecel:
     closing = C.COAST_CLOSING_MIN_MS + 1.0
     d = step(C.COAST_CLOSING_PERSIST_S + 1.0, 45, 45 - closing / MPH, lead_a=0., **self.FAR)
     assert d.state == State.earlyCoast and d.reason == Reason.coastClosing, d
+
+
+class TestCapHoldAfterAccelPress:
+  """v0.3: after the driver raises the set speed the cap stays out until traffic has cleared once or
+  CAP_ACCEL_HOLD_S has passed (recommendations section 6, option C). Route 25 at 288 s: 1.5 s after an accel press
+  from 66 to 72 behind a 45 mph lead the cap tapped the virtual dash 20 mph back down."""
+
+  @staticmethod
+  def _capped_then_pressed(set_from=66, set_to=72, lead=45):
+    sim = steady_follow(set_from, lead, 30.)
+    sim.run_seconds(6)
+    assert sim.trace.last()["state"] == State.trafficCap
+    sim.run_seconds(0.5, button_held=True, v_set=set_to * MPH)
+    sim.step(1, button_held=False, button_released=True)
+    return sim, len(sim.trace.rows)
+
+  def test_cap_stays_out_after_an_accel_press(self):
+    sim, n = self._capped_then_pressed()
+    sim.run_seconds(20)
+    rows = sim.trace.rows[n:]
+    assert State.trafficCap not in {r["state"] for r in rows}
+    assert not any(r["press_started"] for r in rows)       # the dash stays where the driver put it
+    assert rows[-1]["virtual"] == 72 and rows[-1]["state"] == State.idle
+
+  def test_without_the_hold_the_cap_overrules_the_press(self, monkeypatch):
+    """The v0.2 behaviour, with the hold switched off: the cap is back DRIVER_PRESS_HOLDOFF_S after the press."""
+    monkeypatch.setattr(C, "CAP_ACCEL_HOLD_S", 0.)
+    sim, n = self._capped_then_pressed()
+    sim.run_seconds(C.DRIVER_PRESS_HOLDOFF_S + 3.0)
+    rows = sim.trace.rows[n:]
+    assert rows[-1]["state"] == State.trafficCap
+    assert sum(1 for r in rows if r["press_started"]) >= 5
+
+  def test_hold_times_out(self, monkeypatch):
+    monkeypatch.setattr(C, "CAP_ACCEL_HOLD_S", 8.)
+    sim, n = self._capped_then_pressed()
+    t_press = sim.policy._accel_press_t
+    sim.run_seconds(6.5)
+    assert State.trafficCap not in {r["state"] for r in sim.trace.rows[n:]}
+    sim.run_seconds(3.0)
+    assert sim.trace.last()["state"] == State.trafficCap, sim.trace.last()
+    first = next(x for x in sim.trace.rows[n:] if x["state"] == State.trafficCap)
+    assert abs(first["t"] - t_press - 8.0) <= 0.11, first["t"] - t_press
+
+  def test_hold_ends_once_the_lead_has_come_up_to_the_set_speed(self):
+    sim, n = self._capped_then_pressed()
+    sim.run_seconds(3)
+    assert sim.policy._accel_hold
+    # the lead runs up to the new set speed: traffic has cleared once
+    sim.run_seconds(15, a_lead=1.0)
+    sim.run_seconds(10, a_lead=0., v_lead=72 * MPH)
+    assert not sim.policy._accel_hold
+    assert State.trafficCap not in {r["state"] for r in sim.trace.rows[n:]}
+    # a new, much slower lead well inside the 60 s limit: the cap is free to act again
+    sim.run_seconds(C.LEAD_LOST_HOLD_S + 0.1, lead=False)
+    sim.run_seconds(12, lead=True, v_lead=55 * MPH, d_rel=40., v_ego=57 * MPH)
+    assert State.trafficCap in {r["state"] for r in sim.trace.rows[n:]}
+
+  def test_hold_ends_when_the_lead_is_gone_for_the_lost_hold(self):
+    sim, n = self._capped_then_pressed()
+    sim.run_seconds(3)
+    sim.run_seconds(C.LEAD_LOST_HOLD_S - 0.3, lead=False)
+    assert sim.policy._accel_hold                      # a flicker does not end it
+    sim.run_seconds(0.5, lead=False)
+    assert not sim.policy._accel_hold
+
+  def test_early_coast_still_acts_during_the_hold(self):
+    sim, n = self._capped_then_pressed()
+    sim.run_seconds(3)
+    sim.run_seconds(2.0, a_lead=-1.5)
+    r = sim.trace.last()
+    assert sim.policy._accel_hold
+    assert r["state"] == State.earlyCoast and r["reason"] == Reason.coastLeadDecel, r
+    # when the coast ends the hold still keeps the cap out: the exit goes to restore
+    sim.run_seconds(C.COAST_EXIT_HOLD_S + 0.5, a_lead=0.)
+    after = [x["state"] for x in sim.trace.rows[n:]]
+    assert State.trafficCap not in after and after[-1] in (State.restore, State.idle)
+
+  def test_decel_press_does_not_start_a_hold(self):
+    sim = steady_follow(72, 45, 30.)
+    sim.run_seconds(6)
+    sim.run_seconds(0.5, button_held=True, v_set=66 * MPH)
+    sim.step(1, button_held=False, button_released=True)
+    assert not sim.policy._accel_hold
+    r = sim.run_seconds(C.DRIVER_PRESS_HOLDOFF_S + 1.0)
+    assert r["state"] == State.trafficCap
+
+  def test_engaging_or_resuming_is_not_a_press(self):
+    sim = steady_follow(66, 45, 30.)
+    sim.run_seconds(3)
+    sim.run_seconds(2, cruise=False, v_set=0.)          # disengaged, dash blank
+    sim.run_seconds(0.1, cruise=True, v_set=72 * MPH)   # resumes at a higher set speed than before
+    assert not sim.policy._accel_hold
+    r = sim.run_seconds(4)
+    assert r["state"] == State.trafficCap
+
+  def test_hold_survives_a_disengagement_but_not_its_time_limit(self, monkeypatch):
+    monkeypatch.setattr(C, "CAP_ACCEL_HOLD_S", 10.)
+    sim, n = self._capped_then_pressed()
+    sim.run_seconds(2, cruise=False)
+    sim.run_seconds(4, cruise=True)
+    assert sim.policy._accel_hold
+    assert State.trafficCap not in {r["state"] for r in sim.trace.rows[n:]}
+    sim.run_seconds(6)
+    assert not sim.policy._accel_hold and sim.trace.last()["state"] == State.trafficCap
+
+  def test_clock_jump_releases_the_hold(self):
+    sim, n = self._capped_then_pressed()
+    sim.run_seconds(1)
+    assert sim.policy._accel_hold
+    sim.w.t -= 100.
+    sim.step(1)
+    assert not sim.policy._accel_hold
 
 
 def test_policy_is_deterministic_and_pure():

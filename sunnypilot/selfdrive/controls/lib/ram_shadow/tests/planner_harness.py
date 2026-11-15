@@ -132,9 +132,13 @@ class Scenario:
     self.v_ego += np.clip(target - self.v_ego, -1.5 * DT, 0.8 * DT)
     gas = 9.0 <= t < 10.0
     button_events = []
-    if abs(t - 13.0) < DT / 2:   # driver taps "+" once at t = 13 s
+    # driver taps "+" once at t = 4 s (it was at 13 s before v0.3). The cap has been active since about 2 s; the press
+    # pauses the shadow and starts the v0.3 cap hold, so the coast of 6 to 12 s runs during the hold and exits to
+    # restore. At 13 s the hold would have kept both the cap and the restore out of the rest of the drive, and with
+    # them out of the byte-identity proof.
+    if abs(t - 4.0) < DT / 2:
       button_events.append(("accelCruise", True))
-    if abs(t - 13.1) < DT / 2:
+    if abs(t - 4.1) < DT / 2:
       button_events.append(("accelCruise", False))
       self.v_set += 1 * MPH
       self.toggle ^= 1 << 3

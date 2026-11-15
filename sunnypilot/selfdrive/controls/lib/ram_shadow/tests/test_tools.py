@@ -20,7 +20,7 @@ from openpilot.tools.ram_shadow.replay_shadow import replay
 from openpilot.tools.ram_shadow.shadow_csv import iter_events, read_log_bytes
 
 
-def _write_synthetic_rlog(path, n_cycles=200):
+def _write_synthetic_rlog(path, n_cycles=200, model_last=False):
   CP, CP_SP = H.make_cp(), H.make_cp_sp()
   planner = LongitudinalPlanner(CP, CP_SP)
   scen = H.Scenario()
@@ -34,7 +34,11 @@ def _write_synthetic_rlog(path, n_cycles=200):
   for i in range(n_cycles):
     mono, msgs = scen.step(i)
     sm.frame = i
-    for s, e in msgs.items():
+    # model_last writes modelV2 after the other inputs of its cycle: plannerd runs on modelV2 with everything that
+    # arrived before it, and the replay tool steps on modelV2 the same way. In dict order (modelV2 before
+    # selfdriveStateSP) the replay sees each button event one cycle late, which matters to the roundtrip test now
+    # that the scenario's press falls inside its 200 cycles (v0.3). The framing tests keep the dict order.
+    for s, e in (sorted(msgs.items(), key=lambda kv: kv[0] == 'modelV2') if model_last else msgs.items()):
       sm.set(s, e, mono)
       chunks.append(e.to_bytes())
     pm = H.FakePubMaster()
@@ -50,7 +54,7 @@ def _write_synthetic_rlog(path, n_cycles=200):
 
 def test_extract_and_replay_roundtrip(tmp_path):
   rlog = str(tmp_path / "rlog.zst")
-  planner, _ = _write_synthetic_rlog(rlog, 200)
+  planner, _ = _write_synthetic_rlog(rlog, 200, model_last=True)
   assert planner.ram_shadow.error_count == 0
 
   out = str(tmp_path / "extract.csv")
