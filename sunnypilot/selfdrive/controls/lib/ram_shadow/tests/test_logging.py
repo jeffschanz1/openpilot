@@ -28,7 +28,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.virtual_press import
 V02_COMMIT = "ea8bc57"          # ram-shadow-v0.2: RamShadowLog fields 0 to 91
 N_OLD_FIELDS = 92
 N_CYCLES = 400
-PINNED = (30, 0x698B5DB6)       # (LOGIC_VERSION, constants CRC) of v0.3.0
+PINNED = (31, 0x0522BC68)       # (LOGIC_VERSION, constants CRC) of v0.3 with its review fixes (30, 0x698B5DB6 before them)
 
 
 def _field_table(struct_schema):
@@ -377,6 +377,30 @@ class TestExitCause:
     for _ in range(int((C.LEAD_LOST_HOLD_S + 0.2) / C.DT_PLANNER)):
       sim.step(1, d_rel=gap, v_ego=v0)      # pinned: the sim's follower would speed up into the open gap
     assert _last_exit(sim) == (ExitCause.capTimeGap, State.trafficCap)
+
+  def test_cap_exit_cause_is_what_started_the_lost_timer(self):
+    """v0.3 review nit 7: a lead that is far for most of LEAD_LOST_HOLD_S and absent on the last cycle is logged
+    as far, and the other way round as absent. A lead that comes back in between starts the cause over."""
+    n = int((C.LEAD_LOST_HOLD_S + 0.2) / C.DT_PLANNER)
+    sim = _follow()
+    for _ in range(n - 6):
+      sim.step(1, d_rel=C.LEAD_MAX_DIST_M + 10.)
+    assert sim.policy.state == State.trafficCap
+    sim.step(6, lead=False)
+    assert _last_exit(sim) == (ExitCause.capLeadFar, State.trafficCap)
+    sim = _follow()
+    sim.step(n - 6, lead=False)
+    assert sim.policy.state == State.trafficCap
+    for _ in range(6):
+      sim.step(1, lead=True, d_rel=C.LEAD_MAX_DIST_M + 10.)
+    assert _last_exit(sim) == (ExitCause.capLeadAbsent, State.trafficCap)
+    sim = _follow()
+    for _ in range(10):
+      sim.step(1, d_rel=C.LEAD_MAX_DIST_M + 10.)
+    sim.step(5, d_rel=35.)                         # back inside: the timer and its cause start over
+    assert sim.policy._cap_lost_cause == ExitCause.none
+    sim.step(n, lead=False)
+    assert _last_exit(sim) == (ExitCause.capLeadAbsent, State.trafficCap)
 
   def test_cap_to_coast_then_back_to_cap(self):
     sim = _follow(70, 60, 45.)

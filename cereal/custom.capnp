@@ -576,7 +576,7 @@ struct RamShadowLog {
 
   # ---- v0.3 logging additions (append-only; every field reads 0 / none / false on a v0.1 or v0.2 log)
   # version
-  logicVersion @92 :UInt16;         # 0 = v0.1 or v0.2 (tell apart by initData.gitBranch); 30 = v0.3.0, 31 = v0.3.1, ...
+  logicVersion @92 :UInt16;         # 0 = v0.1 or v0.2 (tell apart by initData.gitBranch); 30 = v0.3 before its review (never driven), 31 = v0.3
   constantsCrc @93 :UInt32;         # zlib.crc32 of the sorted "NAME=repr(value)" lines of the numeric constants, computed once
 
   # episodes (an episode is one stay in trafficCap, earlyCoast or restore)
@@ -600,9 +600,9 @@ struct RamShadowLog {
   predHeldS @109 :Float32;
 
   # driver accel press and the cap hold (v0.3)
-  capHoldActive @110 :Bool;         # cap entry is being held off after a driver accel press
-  capHoldRemainingS @111 :Float32;  # seconds until the hold times out; 0 when not active
-  driverAccelPressCount @112 :UInt16;  # cumulative: vDriver stepped up while engaged (the detection the hold uses); wraps
+  capHoldActive @110 :Bool;         # cap entry is being held off after a driver accel press; false on every disengaged row
+  capHoldRemainingS @111 :Float32;  # seconds until the hold times out (60 s after the LAST press); 0 when not active
+  driverAccelPressCount @112 :UInt16;  # cumulative accel presses: vDriver steps up while engaged, steps on consecutive cycles counted once; wraps
 
   # cumulative chatter counters (never reset while plannerd runs; wrap at 65535)
   tapStartsAccel @113 :UInt16;
@@ -695,7 +695,8 @@ struct RamShadowLog {
     coastTriggerGoneToCap @1;       # no raw trigger for COAST_EXIT_HOLD_S, cap entry test passed
     coastTriggerGoneToRestore @2;   # no raw trigger for COAST_EXIT_HOLD_S, no cap
     capLeadCleared @3;              # valid lead within CAP_EXIT_GAP_MPH of the driver's set speed
-    capLeadAbsent @4;               # no lead (or a low-probability one) for LEAD_LOST_HOLD_S
+    capLeadAbsent @4;               # no lead (or a low-probability one) for LEAD_LOST_HOLD_S. For @4 to @6 the cause is what
+                                    # started the lost timer, not what the last cycle saw
     capLeadFar @5;                  # lead beyond LEAD_MAX_DIST_M for LEAD_LOST_HOLD_S
     capTimeGap @6;                  # time gap above CAP_TIME_GAP_MAX_S for LEAD_LOST_HOLD_S
     capToCoast @7;                  # a gated coast trigger took over

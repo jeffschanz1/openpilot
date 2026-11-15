@@ -300,6 +300,7 @@ class ShadowPolicy:
     # cap hold after a driver accel press (v0.3): the driver's set speed last cycle while engaged (0 when not
     # engaged), whether cap entry is being held off, and when the press that started the hold was seen
     self._v_driver_prev = 0.
+    self._engaged_t = None          # start of the current engagement, for CAP_ENGAGE_SETTLE_S (v0.3 review finding 2)
     self._accel_hold = False
     self._accel_press_t = -1e9
     self._last_t = None
@@ -317,6 +318,9 @@ class ShadowPolicy:
     self._lead_event_t = -1e9
     self._lead_jump_m = 0.
     self._lead_d_prev = None
+    self._engaged_now = False
+    self._accel_step_t = -1e9
+    self._cap_lost_cause = ExitCause.none
 
   def copy_counters(self, old: "ShadowPolicy") -> None:
     """Log only: carry the cumulative counters over from the policy this one replaces (shadow switched off and on),
@@ -352,9 +356,12 @@ class ShadowPolicy:
       self._lead_was_valid = False
       self._accel_hold = False
       self._accel_press_t = -1e9
+      self._engaged_t = None
       self._episode_t = t
       self._lead_event_t = -1e9
       self._lead_d_prev = None
+      self._accel_step_t = -1e9
+      self._cap_lost_cause = ExitCause.none
     self._last_t = t
 
   # ----------------------------------------------------------------------------------- helpers
@@ -431,20 +438,31 @@ class ShadowPolicy:
 
   def _update_accel_hold(self, inp: ShadowInputs, d: ShadowDecision, engaged: bool) -> None:
     """Cap hold after a driver accel press (v0.3, design rule 3: a physical press redefines the target). The press
-    is seen as the driver's set speed stepping up between two engaged cycles, so engaging or resuming is not a
-    press and no button input is needed. The hold ends when traffic has cleared once (a valid lead within
-    CAP_EXIT_GAP_MPH of the set speed, or no valid lead for LEAD_LOST_HOLD_S) or CAP_ACCEL_HOLD_S after the press,
-    whichever comes first; it is not evaluated while disengaged, where only the time limit runs. Only cap entry is
-    held (see _cap_enter): the early coast still answers a slowing lead.
+    is seen as the driver's set speed stepping up between two engaged cycles, so no button input is needed.
+    Engaging or resuming is not a press: steps in the first CAP_ENGAGE_SETTLE_S of an engagement are ignored,
+    because on the truck the set speed can reach carState a cycle or two after the engaged flag (v0.3 review
+    finding 2). The hold ends when traffic has cleared once (a valid lead within CAP_EXIT_GAP_MPH of the set
+    speed, or no valid lead for LEAD_LOST_HOLD_S) or CAP_ACCEL_HOLD_S after the last press, whichever comes first:
+    every further press is a new request and starts the time limit again. The hold is not evaluated while
+    disengaged, where only the time limit runs. Only cap entry is held (see _cap_enter): the early coast still
+    answers a slowing lead.
     Shadow-mode note: v_driver is the real dash, which the shadow's own taps never move. A live build has to tell
     the driver's presses from its own taps before this detection can be used as it stands."""
     if not engaged:
       self._v_driver_prev = 0.
+      self._engaged_t = None
       return
-    if self._v_driver_prev > 0. and inp.v_driver >= self._v_driver_prev + 0.5 * unit_ms(inp.is_metric):
+    if self._engaged_t is None:
+      self._engaged_t = inp.t
+    settled = (inp.t - self._engaged_t) >= C.CAP_ENGAGE_SETTLE_S
+    if settled and self._v_driver_prev > 0. and inp.v_driver >= self._v_driver_prev + 0.5 * unit_ms(inp.is_metric):
       self._accel_hold = True
       self._accel_press_t = inp.t
-      self._accel_press_count = (self._accel_press_count + 1) & 0xFFFF   # log only
+      # log only: one press can arrive as two 1 km/h steps on consecutive cycles (3 of 744 steps on the 40 routes);
+      # a step right after another one is the same press, so the counter equals the accel button presses
+      if (inp.t - self._accel_step_t) > C.LOG_PRESS_MERGE_S:
+        self._accel_press_count = (self._accel_press_count + 1) & 0xFFFF
+      self._accel_step_t = inp.t
     self._v_driver_prev = inp.v_driver
     if self._accel_hold:
       cleared = d.lead_valid and not self._lead_slower_than_driver(inp, d, C.CAP_EXIT_GAP_MPH)
@@ -637,6 +655,7 @@ class ShadowPolicy:
     self.v_target = 0.
     self._coast_v = None
     self._target_changed_t = -1e9
+    self._cap_lost_cause = ExitCause.none   # log only
     if state == State.trafficCap:
       self._cap_hold_t = t
 
@@ -649,6 +668,7 @@ class ShadowPolicy:
     self._derive(inp, d)
     engaged = (inp.platform_ok and inp.param_on and inp.cruise_enabled
                and not inp.brake_pressed and not inp.cancel_pressed)   # none of the "disabled" gates below
+    self._engaged_now = engaged   # log only
     self._update_accel_hold(inp, d, engaged)
     d.cap_gate_mask = self._cap_gates(inp, d)   # log only
 
@@ -702,8 +722,14 @@ class ShadowPolicy:
       self._closing_last_t = inp.t
     if self._cap_stay(inp, d):
       self._cap_hold_t = inp.t
+      self._cap_lost_cause = ExitCause.none
     elif self.state == State.trafficCap:
-      d.cap_gate_mask |= KG_LOST_TIMER   # log only
+      # log only: the lost timer is running. Its cause is taken on the cycle it starts, so a lead that was far for
+      # most of LEAD_LOST_HOLD_S and absent on the last cycle is logged as far (v0.3 review finding 7).
+      d.cap_gate_mask |= KG_LOST_TIMER
+      if self._cap_lost_cause == ExitCause.none:
+        self._cap_lost_cause = (ExitCause.capLeadFar if d.lead_far else ExitCause.capTimeGap if d.lead_valid
+                                else ExitCause.capLeadAbsent)
 
     # ---- transitions (the ExitCause arguments are log only)
     if coast_reason != Reason.none and self.state != State.earlyCoast:
@@ -722,8 +748,10 @@ class ShadowPolicy:
       cleared = d.lead_valid and not self._lead_slower_than_driver(inp, d, C.CAP_EXIT_GAP_MPH)
       lost = (inp.t - self._cap_hold_t) >= C.LEAD_LOST_HOLD_S
       if cleared or lost:
-        cause = (ExitCause.capLeadCleared if cleared else ExitCause.capLeadFar if d.lead_far
-                 else ExitCause.capTimeGap if d.lead_valid else ExitCause.capLeadAbsent)
+        cause = (ExitCause.capLeadCleared if cleared
+                 else self._cap_lost_cause if self._cap_lost_cause != ExitCause.none
+                 else ExitCause.capLeadFar if d.lead_far else ExitCause.capTimeGap if d.lead_valid
+                 else ExitCause.capLeadAbsent)
         self._enter(State.restore, Reason.restoring, inp.t, cause)
     elif self._cap_enter(inp, d):
       self._enter(State.trafficCap, Reason.capping, inp.t, ExitCause.restoreToCap)
@@ -851,8 +879,11 @@ class ShadowPolicy:
     d.episode_prev_state = self._episode_prev_state
     d.last_exit_cause = self._last_exit_cause
     d.last_exit_state = self._last_exit_state
-    d.cap_hold_active = self._accel_hold
-    d.cap_hold_remaining_s = max(0., C.CAP_ACCEL_HOLD_S - (t - self._accel_press_t)) if self._accel_hold else 0.
+    # The latch itself outlives a disengagement on purpose (only its time limit runs there, and clearing it would
+    # change what the cap does after a re-engagement), so the two log fields are masked instead: a row logged while
+    # disengaged never shows a hold (v0.3 review finding 8).
+    d.cap_hold_active = self._accel_hold and self._engaged_now
+    d.cap_hold_remaining_s = max(0., C.CAP_ACCEL_HOLD_S - (t - self._accel_press_t)) if d.cap_hold_active else 0.
     d.driver_accel_press_count = self._accel_press_count
     d.lead_switch_count = self._lead_switch_count
     d.lead_age_s = min(max(0., t - self._lead_event_t), C.LOG_LEAD_AGE_MAX_S)

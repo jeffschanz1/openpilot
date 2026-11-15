@@ -74,7 +74,15 @@ CAP_ACCEL_HOLD_S = 60.0         # [batch 3] after the driver raises the set spee
                                 # a 45 mph lead in a releasing jam, the cap tapped the virtual dash 20 mph back down. 21 such
                                 # drops of 5 mph or more in 206 presses over 228 ACC minutes. Jeff chose the latch with a 60 s
                                 # limit over a plain 10 s hold-off (recommendations section 6, option C). Early coast is not
-                                # held. 0 switches the hold off.
+                                # held. 0 switches the hold off. The limit runs from the LAST press: each further press is a
+                                # new request and re-arms it (replay over 40 routes: 80 holds, median 4.6 s, 9 ran to the
+                                # limit, longest 78.8 s).
+CAP_ENGAGE_SETTLE_S = 0.2       # [batch 1 to 3] set-speed steps in the first 0.2 s of an engagement are not accel presses. On
+                                # the truck the set speed can reach carState after the engaged flag: of 161 engagements on the
+                                # 40 routes, 15 showed the previous value on the first engaged cycle and the new one 0.05 s
+                                # later (20 more went 0 to the set speed the same way) and one took 0.10 s; the earliest real
+                                # accel tap after an engagement came at 0.25 s. Without the window a resume to 55 mph behind
+                                # a 45 mph lead read as a press and held the cap out for 60 s (v0.3 review finding 2).
 DWELL_DOWN_S = 1.0              # [feasibility F.4] "minimum dwell between changes (seconds, not frames)"; drop faster than raise.
 DWELL_UP_S = 3.0                # [feasibility C] a slower restore than drop is the mechanism that reduces the surge.
 REVERSAL_DWELL_UP_S = 6.0       # [drive 2] an upward target move must wait this long after the last downward move, across
@@ -176,12 +184,17 @@ DRIVER_PRESS_HOLDOFF_S = 1.5    # [drive 1] Jeff's own decel runs come at 4 to 5
                                 # above ICBM's 0.4 s re-entry; the resumed target uses the new cluster speed as the driver target.
 
 # --- logging (v0.3) ------------------------------------------------------------------------
-LOGIC_VERSION = 30              # logged as logicVersion: 30 = v0.3.0, 31 = v0.3.1. 0 is what a v0.1 or v0.2 log reads, so it is
+LOGIC_VERSION = 31              # logged as logicVersion: 30 = v0.3.0 (the build before its review, never driven), 31 = v0.3 with
+                                # the review fixes, the first v0.3 on the truck. 0 is what a v0.1 or v0.2 log reads, so it is
                                 # never a valid version. Bump it with every change to the logic or to a constant in this file:
                                 # tests/test_logging.py pins the pair (LOGIC_VERSION, constants CRC) and fails otherwise.
 LOG_LEAD_JUMP_M = 4.0           # [batch 3] a lead switch is logged when the range moves this much more in one cycle than the
                                 # relative speed explains (the threshold the batch 3 analysis used after the fact). Log only.
 LOG_LEAD_AGE_MAX_S = 600.0      # leadAgeS saturates here.
+LOG_PRESS_MERGE_S = 0.075       # driverAccelPressCount: a set-speed step up on the cycle after another one is the same press
+                                # (vCruise is whole km/h, so a 1 mph press is 1 or 2 km/h and now and then lands over two
+                                # cycles). With this the counter gave 741 on the 40 routes, the number of accel button
+                                # presses in the same logs; the fastest real taps are 0.10 s apart or more. Log only.
 LOG_TAP_RUN_GAP_S = 1.0         # tap starts in one direction less than this apart are one run (one set-speed move), the rule
                                 # tools/analysis/shadow_eval.py uses for moves and reversals per ACC minute. Log only.
 

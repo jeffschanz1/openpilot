@@ -995,6 +995,92 @@ class TestCapHoldAfterAccelPress:
     r = sim.run_seconds(4)
     assert r["state"] == State.trafficCap
 
+  def test_set_speed_arriving_after_the_engaged_flag_is_not_a_press(self):
+    """v0.3 review finding 2. On the truck the set speed can reach carState a cycle after the engaged flag: 15 of
+    161 engagements on the 40 routes showed the previous value on the first engaged cycle and the new one 0.05 s
+    later (route 00000006 at 429.2 s: 42.9 then 55.3 mph), one took 0.10 s. A resume to 55 mph behind a 45 mph lead
+    read that step as an accel press and kept the cap out for 60 s."""
+    for lag_cycles in (1, 2, 3):
+      sim = steady_follow(43, 45, 30.)
+      sim.run_seconds(3)
+      sim.run_seconds(2, cruise=False)                       # disengaged, the dash keeps the old 43
+      sim.step(lag_cycles, cruise=True)                      # engaged flag first, set speed still the old value
+      sim.step(1, v_set=55 * MPH)                            # the resumed set speed arrives
+      assert not sim.policy._accel_hold and sim.policy._accel_press_count == 0, lag_cycles
+      n = len(sim.trace.rows)
+      sim.run_seconds(4)
+      rows = sim.trace.rows[n:]
+      assert Reason.capHold not in {r["reason"] for r in rows}
+      first_cap = next(i for i, r in enumerate(rows) if r["state"] == State.trafficCap)
+      assert first_cap * C.DT_PLANNER <= 2.5, (lag_cycles, first_cap)   # the cap filter's own delay, not the 60 s hold
+
+  def test_a_press_after_the_settle_window_still_starts_the_hold(self):
+    """The earliest real accel tap after an engagement on the 40 routes came 0.25 s after the edge."""
+    sim = steady_follow(66, 45, 30.)
+    sim.run_seconds(3)
+    sim.run_seconds(2, cruise=False)
+    sim.run_seconds(0.25, cruise=True)
+    assert not sim.policy._accel_hold
+    sim.step(1, v_set=67 * MPH)
+    assert sim.policy._accel_hold and sim.policy._accel_press_count == 1
+
+  def test_settle_window_is_per_engagement_and_ends(self):
+    assert 2 * C.DT_PLANNER < C.CAP_ENGAGE_SETTLE_S <= 0.25       # past the measured lag, short of the first real tap
+    policy, step = _policy_steps(66.)
+    step(1.0, 45, 45)
+    assert policy._engaged_t == 0.
+    step(0.5, 45, 45, cruise_enabled=False)
+    assert policy._engaged_t is None
+    step(C.DT_PLANNER, 45, 45)
+    assert abs(policy._engaged_t - 1.5) < 1e-6
+    step(C.DT_PLANNER, 45, 45, v_driver=72 * MPH)             # inside the window: ignored
+    assert not policy._accel_hold
+    step(0.5, 45, 45, v_driver=72 * MPH)
+    step(C.DT_PLANNER, 45, 45, v_driver=73 * MPH)             # after it: a press
+    assert policy._accel_hold
+
+  def test_press_count_counts_presses_not_km_h_steps(self):
+    """v0.3 review nit 6. vCruise is whole km/h: one 1 mph press can arrive as two 1 km/h steps on consecutive
+    cycles and is one press; taps 0.15 s apart or more are separate presses. Log only, the hold is the same."""
+    KPH = C.KPH_TO_MS
+    policy, step = _policy_steps(66.)
+    step(1.0, 45, 45)
+    v = 66 * MPH
+    step(C.DT_PLANNER, 45, 45, v_driver=v + 1 * KPH)
+    step(C.DT_PLANNER, 45, 45, v_driver=v + 2 * KPH)           # same press, second half
+    assert policy._accel_press_count == 1
+    step(0.10, 45, 45, v_driver=v + 2 * KPH)
+    step(C.DT_PLANNER, 45, 45, v_driver=v + 4 * KPH)           # next tap, 0.15 s after the first
+    step(0.15, 45, 45, v_driver=v + 4 * KPH)
+    d = step(C.DT_PLANNER, 45, 45, v_driver=v + 5 * KPH)
+    assert policy._accel_press_count == 3 and d.driver_accel_press_count == 3
+    assert policy._accel_hold and abs(policy._accel_press_t - (1.0 + 8 * C.DT_PLANNER)) < 1e-6   # re-armed by the last one
+
+  def test_every_press_restarts_the_time_limit(self, monkeypatch):
+    """v0.3 review nit 5, by design: CAP_ACCEL_HOLD_S runs from the last press, each press is a new request."""
+    monkeypatch.setattr(C, "CAP_ACCEL_HOLD_S", 8.)
+    sim, n = self._capped_then_pressed()
+    sim.run_seconds(5)
+    sim.run_seconds(0.5, button_held=True, v_set=73 * MPH)
+    sim.step(1, button_held=False, button_released=True)
+    sim.run_seconds(6)                                        # 11.5 s after the first press, 6.5 s after the second
+    assert sim.policy._accel_hold and State.trafficCap not in {r["state"] for r in sim.trace.rows[n:]}
+    sim.run_seconds(3)
+    assert not sim.policy._accel_hold and sim.trace.last()["state"] == State.trafficCap
+
+  def test_hold_is_not_logged_while_disengaged(self):
+    """v0.3 review nit 8: the latch outlives a disengagement (decisions unchanged), the log fields do not show it."""
+    policy, step = _policy_steps(66.)
+    step(6.0, 45, 45)
+    d = step(C.DT_PLANNER, 45, 45, v_driver=72 * MPH)
+    assert policy._accel_hold and d.cap_hold_active and d.cap_hold_remaining_s > C.CAP_ACCEL_HOLD_S - 1.
+    d = step(1.0, 45, 45, v_driver=72 * MPH, cruise_enabled=False)
+    assert policy._accel_hold and not d.cap_hold_active and d.cap_hold_remaining_s == 0.
+    d = step(1.0, 45, 45, v_driver=72 * MPH, brake_pressed=True)
+    assert policy._accel_hold and not d.cap_hold_active
+    d = step(C.DT_PLANNER, 45, 45, v_driver=72 * MPH)
+    assert d.cap_hold_active and d.reason == Reason.capHold
+
   def test_hold_survives_a_disengagement_but_not_its_time_limit(self, monkeypatch):
     monkeypatch.setattr(C, "CAP_ACCEL_HOLD_S", 10.)
     sim, n = self._capped_then_pressed()
