@@ -355,8 +355,10 @@ class ShadowPolicy:
     after that (long idle, another road) the driver's set speed is the reference again."""
     return self._v_target_prev > 0. and (inp.t - self._move_t) < max(C.REVERSAL_DWELL_UP_S, C.REVERSAL_DWELL_DOWN_S)
 
-  def _apply_target(self, inp: ShadowInputs, d: ShadowDecision, v_new: float, allow_up: bool = True) -> None:
-    """Hysteresis-gated, dwell-limited move of self.v_target toward v_new. The first set in a new state is immediate,
+  def _apply_target(self, inp: ShadowInputs, d: ShadowDecision, v_new: float, allow_up: bool = True,
+                    hyst_mph: float | None = None) -> None:
+    """Hysteresis-gated, dwell-limited move of self.v_target toward v_new. hyst_mph is the width of the hysteresis
+    for this caller (the cap passes its own, wider one; None means CAP_HYST_MPH, read at call time). The first set in a new state is immediate,
     with one exception: an UPWARD first set that would undo the previous state's recent downward move is held at the
     previous target until REVERSAL_DWELL_UP_S has passed (a coast is never undone by an instant restore). A downward
     first set is never held: a coast after a restore is instant."""
@@ -380,7 +382,8 @@ class ShadowPolicy:
     delta = v_new - self.v_target
     # a move of exactly the hysteresis width passes (the coast ramp makes them); the last step of a restore, back to
     # the driver's own set speed, is exempt so a shallow coast (route 08: 2 mph) can be undone at all
-    if abs(delta) < _mph(C.CAP_HYST_MPH) - 1e-6 and not (self.state == State.restore and v_new >= inp.v_driver - 1e-6):
+    hyst = _mph(C.CAP_HYST_MPH if hyst_mph is None else hyst_mph)
+    if abs(delta) < hyst - 1e-6 and not (self.state == State.restore and v_new >= inp.v_driver - 1e-6):
       d.hysteresis_suppressed = True
       return
     if delta > 0. and not allow_up:
@@ -506,8 +509,13 @@ class ShadowPolicy:
     # ---- targets
     if self.state == State.trafficCap:
       if d.lead_valid:  # during a lead flicker inside LEAD_LOST_HOLD_S, hold the current target
-        v_cap = self._floor_clamp(inp, d, d.v_flow + _mph(C.CAP_MARGIN_MPH), inp.v_driver)
-        self._apply_target(inp, d, v_cap)
+        # The cap target follows the lead's speed through the 2 s cap filter, the same value the enter and exit
+        # tests use; the truck's own speed is only a surge limit (set speed at most CAP_EGO_MARGIN_MPH above it).
+        # v0.2 followed the lower of ego and lead: live, a truck held by its set speed never runs above it, so with
+        # a hysteresis wider than the margin the target could not move up again (v0.3 recommendations section 5).
+        v_follow = min(d.v_lead_cap + _mph(C.CAP_MARGIN_MPH), inp.v_ego + _mph(C.CAP_EGO_MARGIN_MPH))
+        v_cap = self._floor_clamp(inp, d, v_follow, inp.v_driver)
+        self._apply_target(inp, d, v_cap, hyst_mph=C.CAP_TARGET_HYST_MPH)
       elif self.v_target <= 0.:
         self.v_target = self._floor_clamp(inp, d, inp.v_ego + _mph(C.CAP_MARGIN_MPH), inp.v_driver)
     elif self.state == State.earlyCoast:

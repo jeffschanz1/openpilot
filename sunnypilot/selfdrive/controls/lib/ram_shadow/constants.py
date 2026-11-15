@@ -60,6 +60,14 @@ CAP_TIME_GAP_MAX_S = 3.5        # [guess] between Redneck's 1.8 s departure head
 CAP_HYST_MPH = 3.0              # [feasibility F.4] "hysteresis (several mph)" so the dash does not chatter. [drive 2] at 2 mph the
                                 # cap followed a wobbling flow in 2 mph steps every 3 to 7 s (349 to 391 s); 3 mph is one tap more
                                 # per move and roughly half the moves.
+CAP_EGO_MARGIN_MPH = 6.0        # [batch 3] the cap target follows the lead (2 s filter) plus CAP_MARGIN_MPH and is limited to the
+                                # truck's own speed plus this, the surge limit. v0.2 used the lower of ego and lead plus 3,
+                                # which in closed loop cannot move up once the hysteresis is wider than the margin, because a
+                                # truck held by its set speed never runs above it (docs/v0.3_recommendations.md section 5).
+CAP_TARGET_HYST_MPH = 4.0       # [batch 3] hysteresis for target moves inside trafficCap only; the coast ramp and the restore
+                                # keep CAP_HYST_MPH. Batch 3 (88% highway): the cap spent 40% of ACC time following traffic
+                                # waves at 3.3 moves and 1.4 reversals per ACC minute. Sweep results/v0.3_sweep: 4 gives about
+                                # 2.3 and 1.0 on that batch, 5 gives 2.0 and 0.9. Jeff chose 4 (tighter tracking).
 DWELL_DOWN_S = 1.0              # [feasibility F.4] "minimum dwell between changes (seconds, not frames)"; drop faster than raise.
 DWELL_UP_S = 3.0                # [feasibility C] a slower restore than drop is the mechanism that reduces the surge.
 REVERSAL_DWELL_UP_S = 6.0       # [drive 2] an upward target move must wait this long after the last downward move, across

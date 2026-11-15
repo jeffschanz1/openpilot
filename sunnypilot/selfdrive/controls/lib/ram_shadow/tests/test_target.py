@@ -752,6 +752,94 @@ class TestMetric:
     assert min(x["virtual"] for x in sim.trace.rows) >= C.V_FLOOR_KPH
 
 
+def _policy_steps(v_set_mph=70.):
+  """Policy-only stepping with every input pinned by the caller (no follower law, no scheduler): returns
+  (policy, step). step(seconds, v_ego_mph, v_lead_mph, **overrides) feeds a steady lead at a 1.5 s gap unless
+  overridden and returns the last decision."""
+  policy = ShadowPolicy()
+  t = [0.]
+
+  def step(seconds, v_ego_mph, v_lead_mph, **kw):
+    d = None
+    v, vl = v_ego_mph * MPH, v_lead_mph * MPH
+    for _ in range(int(round(seconds / C.DT_PLANNER))):
+      args = dict(t=t[0], v_ego=v, cruise_enabled=True, v_cluster=v_set_mph * MPH, v_driver=v_set_mph * MPH,
+                  lead_present=True, lead_d_rel=1.5 * v, lead_v_lead=vl, lead_v_rel=vl - v, lead_prob=0.95,
+                  model_lead_prob=0.95, model_lead_v0=vl, model_lead_v2=vl, virtual_offset_units=0)
+      args.update(kw)
+      d = policy.update(ShadowInputs(**args))
+      t[0] += C.DT_PLANNER
+    return d
+  return policy, step
+
+
+class TestCapFollowsLead:
+  """v0.3: the cap target is the lead's 2 s filtered speed plus CAP_MARGIN_MPH, limited to the truck's speed plus
+  CAP_EGO_MARGIN_MPH, with its own hysteresis CAP_TARGET_HYST_MPH (docs/v0.3_recommendations.md sections 5 and 7)."""
+
+  def test_target_is_lead_plus_margin_when_the_truck_is_slower(self):
+    _, step = _policy_steps()
+    d = step(3, 48, 50)       # v0.2 gave min(ego, lead) + 3 = 51
+    assert d.state == State.trafficCap
+    assert abs(d.v_shadow_target / MPH - (50 + C.CAP_MARGIN_MPH)) < 0.2, d.v_shadow_target / MPH
+
+  def test_target_is_limited_to_ego_plus_the_surge_margin(self):
+    _, step = _policy_steps()
+    d = step(3, 40, 55)       # lead plus 3 would be 58, 18 mph over the truck
+    assert d.state == State.trafficCap
+    assert abs(d.v_shadow_target / MPH - (40 + C.CAP_EGO_MARGIN_MPH)) < 0.2, d.v_shadow_target / MPH
+
+  def test_target_never_above_the_driver_set_speed_or_under_the_floor(self):
+    _, step = _policy_steps(v_set_mph=57)
+    d = step(3, 50, 51)       # lead plus 3 is 54: under the set speed
+    assert d.state == State.trafficCap and d.v_shadow_target <= 57 * MPH + 1e-6
+    _, step = _policy_steps(v_set_mph=54)
+    d = step(3, 47, 47.5)     # lead plus 3 is 50.5, set 54
+    assert d.v_shadow_target <= 54 * MPH + 1e-6
+    _, step = _policy_steps(v_set_mph=40)
+    d = step(3, 26, 16, lead_v_rel=0.)   # crawling lead: lead plus 3 is under the 20 mph floor
+    assert d.state == State.trafficCap and d.floor_blocked
+    assert abs(d.v_shadow_target / MPH - C.V_FLOOR_MPH) < 1e-6
+
+  def test_cap_uses_its_own_wider_hysteresis(self):
+    assert C.CAP_TARGET_HYST_MPH > C.CAP_HYST_MPH
+    _, step = _policy_steps()
+    d = step(3, 50, 50)
+    t0 = d.v_shadow_target
+    assert abs(t0 / MPH - 53) < 0.2
+    # the lead 3.5 mph faster: past the coast and restore hysteresis (3), inside the cap's own (4): no move, ever
+    d = step(20, 53, 53.5)
+    assert d.state == State.trafficCap and d.v_shadow_target == t0 and d.hysteresis_suppressed
+    # 4.5 mph faster: the target moves
+    d = step(12, 53, 54.5)
+    assert d.state == State.trafficCap
+    # (as soon as the filtered lead speed is one hysteresis width above the old target's lead speed)
+    assert 53 + C.CAP_TARGET_HYST_MPH - 1e-6 <= d.v_shadow_target / MPH <= 57.5 + 1e-6, d.v_shadow_target / MPH
+
+  def test_cap_moves_up_while_the_truck_sits_under_its_set_speed(self):
+    """The closed-loop case of recommendations section 5: live, a truck held by a 53 mph set speed runs at or under
+    53. v0.2's rule (lower of ego and lead, plus 3) then asked for at most 56, inside a 4 mph hysteresis, and the
+    cap could not rise when the lead pulled away. The lead's own speed drives the target now."""
+    _, step = _policy_steps()
+    d = step(3, 50, 50)
+    assert abs(d.v_shadow_target / MPH - 53) < 0.2
+    d = step(15, 52, 58)      # truck pinned 1 mph under the 53 target, lead pulling away
+    assert d.state == State.trafficCap
+    assert abs(d.v_shadow_target / MPH - (52 + C.CAP_EGO_MARGIN_MPH)) < 0.2, d.v_shadow_target / MPH
+
+  def test_coast_ramp_and_restore_keep_the_narrow_hysteresis(self, monkeypatch):
+    """CAP_HYST_MPH still paces the coast ramp: the first deepening move comes at 3 mph, not at the cap's 4."""
+    monkeypatch.setattr(C, "CAP_TARGET_HYST_MPH", 9.0)   # would freeze the ramp if the coast used it
+    _, step = _policy_steps()
+    step(2, 65, 65)
+    d = step(C.COAST_PERSIST_S + 0.1, 65, 62, lead_a=-1.0)
+    assert d.state == State.earlyCoast
+    first = d.v_shadow_target
+    d = step(C.CAP_HYST_MPH / C.COAST_DEEPEN_MPH_PER_S + 0.3, 65, 55, lead_a=-1.0)
+    assert d.state == State.earlyCoast
+    assert d.v_shadow_target <= first - C.CAP_HYST_MPH * MPH + 1e-6, (first / MPH, d.v_shadow_target / MPH)
+
+
 def test_policy_is_deterministic_and_pure():
   """Two policies fed the same inputs produce identical decisions (no hidden global state)."""
   a, b = ShadowPolicy(), ShadowPolicy()
