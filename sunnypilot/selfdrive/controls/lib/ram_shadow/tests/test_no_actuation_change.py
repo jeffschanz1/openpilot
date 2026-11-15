@@ -2,7 +2,7 @@
 Hard constraint 1: the shadow must not change anything that can reach the car.
 
 Runs the real LongitudinalPlanner (upstream planner + LongitudinalPlannerSP) over an identical synthetic
-Ram drive in four configurations and asserts that longitudinalPlan, longitudinalPlanSP (minus the ramShadow
+Ram drive (both phases of planner_harness.Scenario, 55 s) in five configurations and asserts that longitudinalPlan, longitudinalPlanSP (minus the ramShadow
 sub-struct) and the ICBM outputs computed from longitudinalPlanSP are byte-identical:
 
   A. shadow active (Ram platform, param on)
@@ -25,7 +25,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import constants as 
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import shadow as shadow_mod
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.controller import IntelligentCruiseButtonManagement
 
-N_CYCLES = 400
+N_CYCLES = H.N_CYCLES_FULL
 
 
 def _plan_dict(lp_bytes):
@@ -105,22 +105,53 @@ def runs():
 
 
 def test_shadow_was_actually_active(runs):
-  _, out = runs["active"]
-  states = set()
-  presses = 0
+  """The byte-identity proof only covers the shadow code the scenario actually runs. Every path named here must be
+  reached, and for long enough, or a later change to the scenario or to a constant silently takes it out of the
+  proof (v0.2 review finding 5, v0.3 review finding 1: the v0.3 scenario had 19 cap cycles against v0.2's 160 and
+  never fired the cut-in trigger)."""
+  planner, out = runs["active"]
+  rows = []
   for _, lpsp in out:
     _, _, _, sh = _plan_sp_dict_and_bytes(lpsp)
     assert sh is not None and sh['enabled'] is True
-    states.add(sh['state'])
-    presses += sh['intendedPress'] != 'none'
-  # all three active states must be reached, or the coast ramp, the hold-at-virtual rule and the pause watching
-  # silently drop out of the byte-identity proof when a constant changes (v0.2 review finding 5)
-  assert {'trafficCap', 'earlyCoast', 'restore'} <= states, states
-  assert presses > 0
-  planner, _ = runs["active"]
-  # the scenario's accel press must have started the v0.3 cap hold, so that path is inside the proof as well
-  assert planner.ram_shadow.policy._accel_press_t > 0.
+    rows.append(sh)
   assert planner.ram_shadow.error_count == 0
+  n_state = {s: sum(1 for r in rows if r['state'] == s) for s in ('trafficCap', 'earlyCoast', 'restore', 'pausedOverride')}
+  n_reason = {x: sum(1 for r in rows if r['reason'] == x) for x in ('capping', 'coastLeadDecel', 'coastCutIn', 'capHold')}
+  # a long stay in the cap (v0.2's scenario had 160 cycles), a real coast, a restore and the driver pauses
+  assert n_state['trafficCap'] >= 300, n_state
+  assert n_state['earlyCoast'] >= 100 and n_state['restore'] >= 50 and n_state['pausedOverride'] >= 100, n_state
+  assert sum(1 for r in rows if r['intendedPress'] != 'none') >= 100
+  # both coast triggers that exist on the truck's data: lead deceleration (phase 1) and the range collapse (phase 2)
+  assert n_reason['coastLeadDecel'] >= 20 and n_reason['coastCutIn'] >= 20, n_reason
+  assert any(r['rawConditions'] & 8 for r in rows) and max(r['cutInHeldS'] for r in rows) >= C.CUTIN_PERSIST_S
+  # the in-cap target rule ran more than once: inside one cap episode the target moved up with the lead
+  ups = 0
+  for a, b in zip(rows, rows[1:], strict=False):
+    if a['state'] == b['state'] == 'trafficCap' and a['episodeId'] == b['episodeId'] and b['vShadowTarget'] > a['vShadowTarget'] + 0.1:
+      ups += 1
+  assert ups >= 1
+  # the cap hold: set by both "+" taps, the reason logged while it keeps the cap out
+  assert rows[-1]['driverAccelPressCount'] == 2
+  hold = [i for i, r in enumerate(rows) if r['capHoldActive']]
+  assert len(hold) >= 200 and n_reason['capHold'] >= 20, (len(hold), n_reason)
+  # ... and cleared twice by its two traffic-cleared paths, never by the time limit: after each tap the hold has
+  # ended well inside CAP_ACCEL_HOLD_S and the cap is back afterwards (phase 1 ends it through the lead going away,
+  # phase 2 through the lead coming up to the set speed while still valid)
+  for t_tap in (4.0, 34.0):
+    i_tap = int(round(t_tap / H.DT))
+    seg = [i for i in hold if i >= i_tap and (i == i_tap or i < i_tap + int(C.CAP_ACCEL_HOLD_S / H.DT))]
+    seg = [i for i in seg if all(rows[k]['capHoldActive'] for k in range(seg[0], i + 1))]
+    assert seg and seg[0] <= i_tap + 4, (t_tap, seg[:3])
+    i_end = seg[-1] + 1
+    assert (i_end - i_tap) * H.DT < C.CAP_ACCEL_HOLD_S - 10., (t_tap, i_end)
+    assert not rows[i_end]['capHoldActive']
+    assert any(r['state'] == 'trafficCap' for r in rows[i_end:i_end + 200]), t_tap
+  i2 = max(i for i in hold)
+  assert rows[i2]['leadValid'] and rows[i2 + 1]['leadValid']   # phase 2: cleared with the lead still there
+  # the cap's exits and the coast's exits that were reached, as logged
+  causes = {r['lastExitCause'] for r in rows}
+  assert {'capToCoast', 'driverButton', 'driverGas', 'coastTriggerGoneToRestore', 'coastTriggerGoneToCap', 'restoreToCap'} <= causes, causes
 
 
 def test_param_off_disables(runs):

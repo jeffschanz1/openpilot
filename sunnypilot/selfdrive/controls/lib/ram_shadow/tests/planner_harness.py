@@ -98,8 +98,20 @@ def _event(service, mono_ns):
   return e
 
 
+N_CYCLES_FULL = 1140   # 57 s: both phases of the Scenario below
+
+
 class Scenario:
-  """Deterministic synthetic Ram drive. Call step(i) to get the message set for cycle i."""
+  """Deterministic synthetic Ram drive. Call step(i) to get the message set for cycle i.
+
+  Phase 1, 0 to 20 s (the first 400 cycles, what the pre-drive check and most tests run): a lead that slows and
+  pulls away, a gas dab, one "+" tap at 4 s. Short cap, the cap hold set by the tap and ended by the lead going
+  away, an early coast on lead deceleration, a restore.
+  Phase 2, 20 to 57 s (v0.3 review finding 1, run by test_no_actuation_change.py over N_CYCLES_FULL cycles): a long
+  stay in trafficCap behind a lead whose speed rises 5 mph (the in-cap target rule runs and moves the target up), a
+  second "+" tap at 34 s that holds the cap out, the lead running up to the set speed (the hold is cleared by
+  traffic clearing, not by its time limit), the lead dropping back (the cap re-enters), and at 52 s a cut-in: the
+  range falls from 40 m to 18 m in 1.5 s behind a slower car (the range-collapse trigger starts a coast)."""
 
   def __init__(self, n_cycles=400):
     self.n = n_cycles
@@ -107,9 +119,37 @@ class Scenario:
     self.v_ego = 60 * MPH
     self.toggle = 0
 
+  @staticmethod
+  def _phase2_lead(t):
+    """(present, d_rel, v_lead, a_lead) for t >= 20 s. a_lead is reported as 0 while the lead drops back at 44 s and
+    at the cut-in, so that the lead-deceleration trigger stays out and the cap and the range collapse are what act."""
+    if t < 26.0:
+      v = 58.
+    elif t < 30.0:
+      v = 58. + 5. * (t - 26.0) / 4.0          # the flow speeds up 5 mph: the cap target has to follow it up
+    elif t < 36.0:
+      v = 63.
+    elif t < 40.0:
+      v = 63. + 9. * (t - 36.0) / 4.0          # after the "+" tap at 34 s the lead runs up to the set speed (72)
+    elif t < 44.0:
+      v = 72.
+    elif t < 47.0:
+      v = 72. - 13. * (t - 44.0) / 3.0         # and drops back: the hold is over, the cap may enter again
+    elif t < 52.0:
+      v = 59.
+    else:
+      v = 53.                                  # the car that cuts in is slower
+    d_rel = 40.
+    if t >= 52.0:
+      d_rel = max(18., 40. - 22. * (t - 52.0) / 1.5)
+    a = 0.56 if 26.0 <= t < 30.0 else (1.0 if 36.0 <= t < 40.0 else 0.)
+    return True, d_rel, v * MPH, a
+
   def lead_profile(self, t):
     # no lead for 2 s, then a lead at 45 m going 55 mph that slows to 45 mph between 6 and 12 s,
-    # then pulls away from 15 s, gone after 18 s
+    # then pulls away from 15 s, gone after 18 s; phase 2 from 20 s
+    if t >= 20.0:
+      return self._phase2_lead(t)
     if t < 2.0 or t > 18.0:
       return False, 0., 0., 0.
     v_lead = 55 * MPH
@@ -136,12 +176,15 @@ class Scenario:
     # pauses the shadow and starts the v0.3 cap hold, so the coast of 6 to 12 s runs during the hold and exits to
     # restore. At 13 s the hold would have kept both the cap and the restore out of the rest of the drive, and with
     # them out of the byte-identity proof.
-    if abs(t - 4.0) < DT / 2:
-      button_events.append(("accelCruise", True))
-    if abs(t - 4.1) < DT / 2:
-      button_events.append(("accelCruise", False))
-      self.v_set += 1 * MPH
-      self.toggle ^= 1 << 3
+    # second "+" tap at 34 s, inside the long cap of phase 2: pause, then the hold keeps the cap out until the lead
+    # has come up to the set speed
+    for t_tap in (4.0, 34.0):
+      if abs(t - t_tap) < DT / 2:
+        button_events.append(("accelCruise", True))
+      if abs(t - (t_tap + 0.1)) < DT / 2:
+        button_events.append(("accelCruise", False))
+        self.v_set += 1 * MPH
+        self.toggle ^= 1 << 3
 
     msgs = {}
     cs = _event('carState', mono)
