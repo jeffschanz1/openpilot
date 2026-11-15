@@ -97,6 +97,33 @@ def test_extract_and_replay_roundtrip(tmp_path):
   assert mism == 0, f"{mism} cycles differ between logged and replayed shadow"
 
 
+def test_flatten_keeps_a_row_with_an_enum_value_this_schema_does_not_know():
+  """v0.3 review finding 3: a reader built from an older schema raises on str() of an enumerant added later
+  (pycapnp: "Member was null"). The CSV row is kept and carries the raw number instead."""
+  from openpilot.tools.ram_shadow import shadow_csv
+
+  class Unknown:
+    raw = 37
+
+    def __str__(self):
+      raise RuntimeError("Member was null.")
+
+  class Known:
+    raw = 12
+
+    def __str__(self):
+      return "coastLeadDecel"
+
+  assert shadow_csv._enum(Unknown()) == "37"
+  assert shadow_csv._enum(Known()) == "coastLeadDecel"
+  from cereal import custom
+  rs = custom.RamShadowLog.new_message()
+  rs.reason = "coastCutIn"
+  rs.rawTrigger = "capHold"
+  row = shadow_csv.flatten(rs.as_reader(), 0)
+  assert row["reason"] == "coastCutIn" and row["rawTrigger"] == "capHold" and row["lastExitCause"] == "none"
+
+
 def test_extract_ignores_logs_without_shadow(tmp_path):
   p = str(tmp_path / "plain.zst")
   e = log.Event.new_message()

@@ -1,11 +1,12 @@
 # Ram 1500 passive longitudinal shadow (v0, log only)
 
-Branch `ram-shadow-v0.2` (to be pushed to `github.com/jeffschanz1/openpilot`; developed locally as `ram-shadow-v0`; v0.1 is
-the pushed `ram-shadow-v0.1`) on top of sunnypilot release-mici v2026.002.002. Install on the comma with
-`installer.comma.ai/jeffschanz1/ram-shadow-v0.2` once pushed (v0.1: `.../ram-shadow-v0.1`). v0.2 makes the lead's
-deceleration the primary coast trigger, starts the coast 2 mph under the truck's speed, filters the cap's lead speed
-over 2 s and watches the coast conditions through driver pauses; the log gains `triggerHeldS`, `closingThreshold` and
-`rawTrigger`. The shadow computes what a
+Branch `ram-shadow-v0.3` (local only until Jeff approves a push to `github.com/jeffschanz1/openpilot`; v0.2 and v0.1
+are the pushed `ram-shadow-v0.2` and `ram-shadow-v0.1`) on top of sunnypilot release-mici v2026.002.002. Install on
+the comma with `installer.comma.ai/jeffschanz1/ram-shadow-v0.3` once pushed (v0.2: `.../ram-shadow-v0.2`). v0.3 makes
+the cap target follow the lead's 2 s filtered speed with its own 4 mph hysteresis, grades the lead-deceleration
+threshold by time gap, keeps the cap out after a driver accel press until traffic clears (60 s after the last press
+at most), adds a range-collapse (cut-in) coast trigger, and appends 35 log fields (`logicVersion` 31).
+The shadow computes what a
 cruise-button traffic cap and early coast would do and writes it to `longitudinalPlanSP.ramShadow`
 every planner cycle (20 Hz in rlog, 2 Hz in qlog). It sends nothing to the truck.
 
@@ -56,6 +57,15 @@ ACC state and follow-distance setting from the raw CAN stream. Column reference:
 Day-1 health check: `enabled fraction` close to 1 while ACC is on, `errorCount_max` 0, `inputsClamped`
 almost always 0, `timeGapForcedRelease` rare, `state` cycling through idle / trafficCap / earlyCoast /
 restore in traffic, `vClusterMph` equal to the dash.
+
+Read v0.3 logs with a v0.3 (or later) checkout. v0.3 appends 35 fields and two `reason` values (`coastCutIn`,
+`capHold`) to the schema. An older checkout reads every old field of a v0.3 row, but pycapnp built from the v0.2
+or v0.1 schema raises `RuntimeError: Member was null` on `str()`, `repr()` or `to_dict()` of a row whose `reason`
+or `rawTrigger` is one of the two new values, so its extractor and every `tools/analysis` script stop at the
+first such row. Nothing on the comma is affected (the device loads the branch's own `custom.capnp`). From v0.3 on
+`shadow_csv.flatten` writes the raw number of an enum value its schema does not know instead of raising, so a v0.3
+checkout reading a later log keeps every row; a number in the `state`, `reason`, `rawTrigger` or `lastExitCause`
+column means "newer than this checkout". `logicVersion` is 0 on v0.1 and v0.2 logs and 31 on v0.3.
 
 Schema caveat: `ramShadow` is field `@8` of this fork's `LongitudinalPlanSP`. If upstream sunnypilot later
 adds its own `@8`, logs from that branch would decode here as nonsense and this fork's logs would decode

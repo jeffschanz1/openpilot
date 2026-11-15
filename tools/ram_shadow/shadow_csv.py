@@ -175,12 +175,23 @@ def _val(v):
   return v
 
 
+def _enum(v):
+  """Name of an enum value, or its number as text when this checkout's schema does not know it. A log written by
+  a later branch can carry enumerants added after this schema (v0.3 added reasons 22 and 23 and a v0.2 reader
+  raised "Member was null" on str() of them, v0.3 review finding 3); the row is kept and the raw number says
+  which value it was."""
+  try:
+    return str(v)
+  except Exception:
+    return str(int(v.raw))
+
+
 def flatten(rs, log_mono_time: int, t0_ns: int | None = None) -> dict:
   """rs: a RamShadowLog reader (longitudinalPlanSP.ramShadow). Returns a CSV row dict."""
   row = {"logMonoTime": log_mono_time, "t_s": f"{(log_mono_time - (t0_ns or 0)) / 1e9:.3f}"}
   for k in SCALARS:
     v = getattr(rs, k)
-    row[k] = _val(v) if not hasattr(v, "raw") else str(v)
+    row[k] = _val(v) if not hasattr(v, "raw") else _enum(v)
   for name, sub in (("leadOne", rs.leadOne), ("leadTwo", rs.leadTwo)):
     for f in LEAD_FIELDS:
       row[f"{name}_{f}"] = _val(getattr(sub, f))
