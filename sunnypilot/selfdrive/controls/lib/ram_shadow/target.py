@@ -9,6 +9,7 @@ The policy decides a state and a target set speed. It never issues a button itse
 VirtualTapScheduler (virtual_press.py) turns the target into a simulated press stream, and
 shadow.py writes both to the log. Nothing here returns anything the planner consumes.
 """
+from collections import deque
 from dataclasses import dataclass
 from enum import IntEnum
 
@@ -124,6 +125,8 @@ class ShadowDecision:
   closing_threshold: float = 0.  # m/s, speed-scaled closing threshold in force this cycle
   trigger_held_s: float = 0.     # longest accumulated presence of a raw coast condition (gaps under COAST_TRIGGER_DROPOUT_S bridged)
   raw_trigger: Reason = Reason.none   # first raw coast condition present this cycle, logged even while paused or idle (v0.2)
+  gap_ref: float = 0.            # m, largest range to a valid lead over the last CUTIN_WINDOW_S (0 = none); the gap being held
+  cut_in: bool = False           # raw range-collapse condition this cycle (v0.3); not in the log schema yet
 
 
 def unit_ms(is_metric: bool) -> float:
@@ -206,6 +209,10 @@ class ShadowPolicy:
     self._decel_held = _Presence()
     self._closing_held = _Presence()
     self._pred_held = _Presence()
+    self._cutin_held = _Presence()
+    # (t, range) of the valid-lead samples of the last CUTIN_WINDOW_S, for the range-collapse trigger (v0.3). Bounded
+    # twice: by time in _derive and by maxlen here.
+    self._gap_hist = deque(maxlen=C.CUTIN_HISTORY_MAX)
     self._coast_v = None           # earlyCoast ramp: starts COAST_DROP_MPH under ego, deepens while the trigger holds
     self._gas_released_t = -1e9
     self._button_t = -1e9
@@ -236,6 +243,8 @@ class ShadowPolicy:
       self._decel_held.reset()
       self._closing_held.reset()
       self._pred_held.reset()
+      self._cutin_held.reset()
+      self._gap_hist.clear()
       self._gas_released_t = -1e9
       self._button_t = -1e9
       self._move_t = -1e9
@@ -287,6 +296,16 @@ class ShadowPolicy:
         self._lead_invalid_t = inp.t
     self._lead_was_valid = d.lead_valid
 
+    # The gap being held, for the range-collapse trigger: the largest range to a valid lead over the last
+    # CUTIN_WINDOW_S. Samples leave by age, so a lead that has been gone for the whole window leaves no reference
+    # and a car arriving on an open road is not a collapse.
+    hist = self._gap_hist
+    if d.lead_valid:
+      hist.append((inp.t, inp.lead_d_rel))
+    while hist and (inp.t - hist[0][0]) > C.CUTIN_WINDOW_S:
+      hist.popleft()
+    d.gap_ref = max(g for _, g in hist) if hist else 0.
+
     d.would_conflict_sla = inp.sla_engaged
     d.would_conflict_scc = inp.scc_active
 
@@ -328,13 +347,13 @@ class ShadowPolicy:
     return (d.lead_valid and d.time_gap <= C.CAP_TIME_GAP_MAX_S
             and self._lead_slower_than_driver(inp, d, C.CAP_EXIT_GAP_MPH))
 
-  def _coast_conditions(self, inp: ShadowInputs, d: ShadowDecision) -> tuple[bool, bool, bool]:
-    """The three raw coast conditions this cycle, before persistence: (lead decelerating, closing, predicted drop).
-    The closing threshold grows with ego speed because the same 1 m/s of camera-measured closing is routine gap
-    regulation at 70 mph and an approaching slowdown at 35 mph."""
+  def _coast_conditions(self, inp: ShadowInputs, d: ShadowDecision) -> tuple[bool, bool, bool, bool]:
+    """The four raw coast conditions this cycle, before persistence: (lead decelerating, closing, predicted drop,
+    range collapse). The closing threshold grows with ego speed because the same 1 m/s of camera-measured closing
+    is routine gap regulation at 70 mph and an approaching slowdown at 35 mph."""
     d.closing_threshold = max(C.COAST_CLOSING_MIN_MS, C.COAST_CLOSING_REL * max(inp.v_ego, 0.))
     if not d.lead_valid or d.time_gap > C.COAST_TIME_GAP_MAX_S:
-      return False, False, False
+      return False, False, False, False
     # A lead that is still faster than the truck and merely easing off is not a reason to coast: the ego-minus-1
     # clamp would put the target well under the lead's speed (v0.2 review finding 3).
     not_faster = d.v_lead_filt <= inp.v_ego + C.COAST_LEAD_FASTER_MARGIN_MS
@@ -344,7 +363,15 @@ class ShadowPolicy:
     decel = inp.lead_a <= -decel_min and inp.lead_prob >= C.COAST_PROB_MIN and not_faster
     closing = d.closing >= d.closing_threshold
     predicted = (d.v_lead_filt - d.v_lead_pred2) >= C.COAST_PRED_DROP_MS
-    return decel, closing, predicted
+    # Range collapse (v0.3): the range has fallen to CUTIN_GAP_RATIO of the gap that was being held, inside
+    # CUTIN_WINDOW_S. That is a car cutting in (video events 12 to 14: 37 to 18 m, 25 to 11 m and 48 to 21 m in
+    # about 2.5 s, stock braking one to two seconds later), which neither the lead's deceleration nor the filtered
+    # closing speed shows in time. It is relative to the held gap on purpose: an absolute time-gap threshold fired
+    # on route 19's steady 20 m follow at stock distance setting 0.
+    cut_in = (C.CUTIN_GAP_RATIO > 0. and d.gap_ref > 0. and inp.lead_d_rel <= C.CUTIN_GAP_RATIO * d.gap_ref
+              and d.time_gap <= C.CUTIN_TIME_GAP_MAX_S and d.closing >= C.CUTIN_CLOSING_MIN_MS
+              and inp.lead_prob >= C.COAST_PROB_MIN)
+    return decel, closing, predicted, cut_in
 
   def _coast_trigger(self, inp: ShadowInputs, d: ShadowDecision) -> tuple[Reason, Reason]:
     """(raw, gated): the first raw condition present this cycle, in precedence order, and the first one that has
@@ -353,15 +380,18 @@ class ShadowPolicy:
     section 6 of results/drives/shadow_drives_2026-11-06.md), so closing is the secondary trigger and needs
     COAST_CLOSING_PERSIST_S of presence against COAST_PERSIST_S for the other two. Each condition keeps its own
     accumulator; a gap shorter than COAST_TRIGGER_DROPOUT_S (a lead flicker) does not reset it."""
-    decel, closing, predicted = self._coast_conditions(inp, d)
+    decel, closing, predicted, cut_in = self._coast_conditions(inp, d)
+    d.cut_in = cut_in
     held = (self._decel_held.update(decel, inp.t, inp.dt),
             self._closing_held.update(closing, inp.t, inp.dt),
-            self._pred_held.update(predicted, inp.t, inp.dt))
+            self._pred_held.update(predicted, inp.t, inp.dt),
+            self._cutin_held.update(cut_in, inp.t, inp.dt))
     d.trigger_held_s = 0.
     raw = gated = Reason.none
     for present, reason, held_s, need in ((decel, Reason.coastLeadDecel, held[0], C.COAST_PERSIST_S),
                                           (closing, Reason.coastClosing, held[1], C.COAST_CLOSING_PERSIST_S),
-                                          (predicted, Reason.coastPredicted, held[2], C.COAST_PERSIST_S)):
+                                          (predicted, Reason.coastPredicted, held[2], C.COAST_PERSIST_S),
+                                          (cut_in, Reason.coastClosing, held[3], C.CUTIN_PERSIST_S)):
       if present:
         if raw == Reason.none:
           raw = reason

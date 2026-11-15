@@ -128,6 +128,24 @@ COAST_FAR_LEAD_DECEL_MS2 = 0.5  # [batch 3] the far-gap threshold; flat from 0.5
 COAST_LEAD_FASTER_MARGIN_MS = 0.5  # [v0.2 review] the lead-decel trigger needs the filtered lead speed at or under ego plus this:
                                 # a faster lead that eases off is not a slowdown, and the ego-minus-1 clamp would otherwise put
                                 # the coast target well under the lead's speed (0 of 45 coast entries on the batch were affected).
+CUTIN_WINDOW_S = 2.5            # [batch 3] range-collapse (cut-in) trigger, v0.3. The reference is the largest range to a valid
+                                # lead over this window, "the gap being held". On video events 12, 13 and 14 (routes 2a and 21)
+                                # the vision range slid from the old lead to the cutting-in car over 2 to 3 s.
+CUTIN_GAP_RATIO = 0.6           # [batch 3] the condition is range <= this share of the reference: 37 to 18 m, 25 to 11 m and 48 to
+                                # 21 m on the three events. Relative on purpose: the absolute 0.7 s time-gap trigger tried first
+                                # fired six times on route 19's steady 20 m follow at stock distance setting 0. Sweep over all 40
+                                # routes (results/v0.3_sweep/cutin/): 0.65 alone gives 22 coasts, 9 true and 11 false; 0.60 gives
+                                # 13, 7 true and 5 false; 0.55 loses one of the true ones. 0 switches the trigger off.
+CUTIN_CLOSING_MIN_MS = 0.5      # [batch 3] and the filtered closing speed at least this: a car that cuts in and pulls away needs
+                                # no lift. Takes the 13 coasts at ratio 0.60 to 10 (7 true, 2 false, 1 late).
+CUTIN_TIME_GAP_MAX_S = 1.0      # [batch 3] and the collapsed gap no longer than this. A second gate, not the definition: it is
+                                # Jeff's highway following gap (results/following_gap.md, distance setting 1), so a range that
+                                # halves and still leaves more than the gap he holds anyway is not acted on. Takes the 10 coasts
+                                # to 8 (7 true, 1 false, none on routes 19 or 1a beyond one true each). Thin evidence: it removes
+                                # one false and one late coast at 1.01 and 1.03 s.
+CUTIN_PERSIST_S = 0.25          # [guess] presence needed before the trigger may start a coast; the three events were called 0.7,
+                                # 0.9 and 1.45 s ahead of the stock brake, which comes one to two seconds after the cut-in.
+CUTIN_HISTORY_MAX = 128         # samples kept for the reference: 2.5 s at 20 Hz is 50. A hard bound on the buffer whatever dt is.
 COAST_PROB_MIN = 0.7            # [guess] stricter than LEAD_PROB_MIN for the lead-decel trigger.
 COAST_PRED_DROP_MS = 1.0        # [guess] model predicts the lead to lose this much speed over the next 2 s (leadsV3 v[2 s] - v[0]).
                                 # Uses the model's own delta, not its absolute speed: in the 2021 Toyota replay logs the model's lead

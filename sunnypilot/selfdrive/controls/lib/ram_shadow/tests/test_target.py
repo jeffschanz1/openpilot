@@ -1014,6 +1014,106 @@ class TestCapHoldAfterAccelPress:
     assert not sim.policy._accel_hold
 
 
+class TestRangeCollapse:
+  """v0.3 cut-in trigger: the range falls to CUTIN_GAP_RATIO of the largest range of the last CUTIN_WINDOW_S, with
+  the lead not opening and the collapsed gap at or under CUTIN_TIME_GAP_MAX_S. No schema change in this commit: the
+  coast is logged with the closest existing reason, coastClosing, and the raw condition is on ShadowDecision.cut_in."""
+
+  V = 68.          # mph, video event 12 (route 2a at 1756 s): 37 m to 18 m in about 2.5 s at 68 mph
+  KW = dict(lead_v_rel=-1.5, lead_a=0.)    # closing at 1.5 m/s: under the closing trigger, no lead deceleration
+
+  def _collapse(self, step, d_from, d_to, seconds, v=None, **kw):
+    v = self.V if v is None else v
+    args = dict(self.KW)
+    args.update(kw)
+    n = int(round(seconds / C.DT_PLANNER))
+    out = []
+    for i in range(n):
+      out.append(step(C.DT_PLANNER, v, v - 3.4, lead_d_rel=d_from + (d_to - d_from) * (i + 1) / n, **args))
+    return out
+
+  def test_cut_in_starts_a_coast(self):
+    _, step = _policy_steps(v_set_mph=72)
+    d = step(5, self.V, self.V - 3.4, lead_d_rel=37., **self.KW)
+    assert d.state != State.earlyCoast and not d.cut_in and abs(d.gap_ref - 37.) < 1e-6
+    ds = self._collapse(step, 37., 18., 2.5)
+    first = next(i for i, x in enumerate(ds) if x.cut_in)
+    # the raw condition appears when the range crosses 0.6 of the held gap: 22.2 m, 1.95 s into the slide
+    assert abs(first * C.DT_PLANNER - 1.95) <= 0.1, first * C.DT_PLANNER
+    coast = next(i for i, x in enumerate(ds) if x.state == State.earlyCoast)
+    assert 0. < (coast - first) * C.DT_PLANNER <= C.CUTIN_PERSIST_S + 0.06
+    assert ds[coast].reason == Reason.coastClosing and ds[coast].raw_trigger == Reason.coastClosing
+    assert ds[coast].closing < ds[coast].closing_threshold     # the closing trigger itself is not what fired
+    assert ds[coast].v_shadow_target <= (self.V - C.COAST_DROP_MPH) * MPH + 1e-6
+
+  def test_steady_tight_follow_is_not_a_collapse(self):
+    """Route 19: 64 to 72 mph with a steady 20 m gap at stock distance setting 0, where the absolute tight-gap
+    trigger of the first sweep fired six times."""
+    import math
+    _, step = _policy_steps(v_set_mph=72)
+    for i in range(int(40 / C.DT_PLANNER)):
+      gap = 20. + 3. * math.sin(i / 7.) + 1.5 * math.sin(i / 1.3)
+      d = step(C.DT_PLANNER, 70, 69, lead_d_rel=gap, lead_v_rel=-0.8 * math.cos(i / 7.), lead_a=0.)
+      assert not d.cut_in and d.state != State.earlyCoast, (i, d)
+
+  def test_collapse_that_leaves_a_normal_gap_is_ignored(self):
+    _, step = _policy_steps(v_set_mph=72)
+    v = 60.
+    step(5, v, v - 3.4, lead_d_rel=58., **self.KW)
+    gap_after = (C.CUTIN_TIME_GAP_MAX_S + 0.15) * v * MPH       # about half the range, still over the ceiling
+    assert gap_after <= C.CUTIN_GAP_RATIO * 58.
+    ds = self._collapse(step, 58., gap_after, 2.0, v=v) + [step(1.0, v, v - 3.4, lead_d_rel=gap_after, **self.KW)]
+    assert not any(x.cut_in for x in ds)
+
+  def test_car_that_cuts_in_and_pulls_away_is_ignored(self):
+    _, step = _policy_steps(v_set_mph=72)
+    step(5, self.V, self.V, lead_d_rel=37., lead_v_rel=0., lead_a=0.)
+    ds = self._collapse(step, 37., 18., 2.0, lead_v_rel=1.0)
+    ds.append(step(1.0, self.V, self.V + 2, lead_d_rel=19., lead_v_rel=1.0, lead_a=0.))
+    assert not any(x.cut_in for x in ds)
+
+  def test_lead_arriving_on_an_open_road_has_no_reference(self):
+    _, step = _policy_steps(v_set_mph=72)
+    step(5, self.V, self.V, lead_d_rel=37., lead_v_rel=0., lead_a=0.)
+    d = step(C.CUTIN_WINDOW_S + 0.2, self.V, self.V, lead_present=False)
+    assert d.gap_ref == 0.
+    d = step(1.0, self.V, self.V - 3.4, lead_d_rel=16., **self.KW)
+    assert not d.cut_in and abs(d.gap_ref - 16.) < 1e-6
+
+  def test_condition_ends_when_the_old_gap_leaves_the_window(self):
+    _, step = _policy_steps(v_set_mph=72)
+    step(5, self.V, self.V - 3.4, lead_d_rel=37., **self.KW)
+    ds = self._collapse(step, 37., 18., 2.5)
+    assert ds[-1].cut_in
+    d = step(C.CUTIN_WINDOW_S + 0.1, self.V, self.V - 3.4, lead_d_rel=18., **self.KW)
+    assert not d.cut_in and abs(d.gap_ref - 18.) < 1e-6
+
+  def test_low_probability_lead_is_ignored(self):
+    _, step = _policy_steps(v_set_mph=72)
+    step(5, self.V, self.V - 3.4, lead_d_rel=37., **self.KW)
+    ds = self._collapse(step, 37., 18., 2.5, lead_prob=(C.LEAD_PROB_MIN + C.COAST_PROB_MIN) / 2.)
+    assert not any(x.cut_in for x in ds)
+
+  def test_ratio_zero_switches_the_trigger_off(self, monkeypatch):
+    monkeypatch.setattr(C, "CUTIN_GAP_RATIO", 0.)
+    _, step = _policy_steps(v_set_mph=72)
+    step(5, self.V, self.V - 3.4, lead_d_rel=37., **self.KW)
+    ds = self._collapse(step, 37., 18., 2.5)
+    assert not any(x.cut_in or x.state == State.earlyCoast for x in ds)
+
+  def test_history_is_bounded_and_cleared_by_a_clock_jump(self):
+    policy = ShadowPolicy()
+    t = 100.
+    for i in range(3000):                      # 100 Hz, far more samples per window than the buffer holds
+      policy.update(ShadowInputs(t=t, dt=0.01, cruise_enabled=True, v_ego=30., v_cluster=32., v_driver=32.,
+                                 lead_present=True, lead_d_rel=30., lead_v_lead=30., lead_prob=0.95))
+      t += 0.01
+    assert len(policy._gap_hist) == C.CUTIN_HISTORY_MAX
+    assert policy._gap_hist[-1][0] - policy._gap_hist[0][0] <= C.CUTIN_WINDOW_S
+    policy.update(ShadowInputs(t=5., cruise_enabled=True, v_ego=30., v_cluster=32., v_driver=32.))
+    assert len(policy._gap_hist) == 0
+
+
 def test_policy_is_deterministic_and_pure():
   """Two policies fed the same inputs produce identical decisions (no hidden global state)."""
   a, b = ShadowPolicy(), ShadowPolicy()
