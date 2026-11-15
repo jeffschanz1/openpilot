@@ -15,6 +15,7 @@ import zstandard
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.tests import planner_harness as H
 from cereal import log
 from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import constants as C
 from openpilot.tools.ram_shadow.extract_shadow_log import extract
 from openpilot.tools.ram_shadow.replay_shadow import replay
 from openpilot.tools.ram_shadow.shadow_csv import iter_events, read_log_bytes
@@ -72,7 +73,16 @@ def test_extract_and_replay_roundtrip(tmp_path):
   from openpilot.tools.ram_shadow.shadow_csv import COLUMNS
   for col in ("triggerHeldS", "closingThreshold", "rawTrigger"):
     assert col in COLUMNS and col in rows[0], col
-  assert {r["rawTrigger"] for r in rows} <= {"none", "coastClosing", "coastLeadDecel", "coastPredicted"}, {r["rawTrigger"] for r in rows}
+  assert {r["rawTrigger"] for r in rows} <= {"none", "coastClosing", "coastLeadDecel", "coastPredicted", "coastCutIn"}, \
+    {r["rawTrigger"] for r in rows}
+  # v0.3 logging columns are carried, enums render as names, counters as integers
+  for col in ("logicVersion", "constantsCrc", "episodeId", "lastExitCause", "vLeadCap", "capHoldActive", "tapRunCount",
+              "coastGateMask", "tPolicyNs", "gapRef", "cutInHeldS"):
+    assert col in COLUMNS and col in rows[0], col
+  assert {r["logicVersion"] for r in rows} == {str(C.LOGIC_VERSION)}
+  assert "driverButton" in {r["lastExitCause"] for r in rows} and int(rows[-1]["tapRunCount"]) >= 1
+  assert int(rows[-1]["episodeId"]) >= 2 and {r["inputsClamped"] for r in rows} == {"0"}
+  assert health[f"logicVersion:{C.LOGIC_VERSION}"] == 200 and health["inputsClamped_max"] == 0
   assert "coastLeadDecel" in {r["rawTrigger"] for r in rows} or "coastClosing" in {r["rawTrigger"] for r in rows}
   assert all(float(r["closingThreshold"]) >= 0. and float(r["triggerHeldS"]) >= 0. for r in rows)
 

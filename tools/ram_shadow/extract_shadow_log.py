@@ -81,6 +81,10 @@ def extract(paths, out_csv, with_can=False):
       health["state:" + row["state"]] += 1
       health["errorCount_max"] = max(health["errorCount_max"], int(row["errorCount"] or 0))
       health["press_cycles"] += row["intendedPress"] != "none"
+      health[f"logicVersion:{row['logicVersion']}"] += 1          # 0 = a v0.1 or v0.2 log: the v0.3 columns are absent, not zero
+      if str(row["logicVersion"]) != "0":
+        health[f"constantsCrc:{int(row['constantsCrc']):08x}"] += 1
+      health["inputsClamped_max"] = max(health["inputsClamped_max"], int(row["inputsClamped"] or 0))
       if row["computeTimeUs"]:
         compute.append(int(row["computeTimeUs"]))
   rows.sort(key=lambda r: r["logMonoTime"])
@@ -113,6 +117,10 @@ def main():
   if branches and not any("ram-shadow" in b for b in branches):
     msg = f"WARNING: log was written by branch {branches}; ramShadow (LongitudinalPlanSP @8) is only meaningful"
     print(msg + " for ram-shadow branches and may be mis-decoded here")
+  for what in ("logicVersion", "constantsCrc"):
+    seen = sorted(k for k in health if k.startswith(what + ":"))
+    if len(seen) > 1:
+      print(f"WARNING: more than one {what} in these logs: {seen}")
   frac = health["enabled"] / max(1, health["rows"])
   print(f"enabled fraction: {frac:.3f}")
   print(f"wrote {args.out}")

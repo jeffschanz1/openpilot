@@ -1016,8 +1016,8 @@ class TestCapHoldAfterAccelPress:
 
 class TestRangeCollapse:
   """v0.3 cut-in trigger: the range falls to CUTIN_GAP_RATIO of the largest range of the last CUTIN_WINDOW_S, with
-  the lead not opening and the collapsed gap at or under CUTIN_TIME_GAP_MAX_S. No schema change in this commit: the
-  coast is logged with the closest existing reason, coastClosing, and the raw condition is on ShadowDecision.cut_in."""
+  the lead not opening and the collapsed gap at or under CUTIN_TIME_GAP_MAX_S. A coast it starts carries the reason
+  coastCutIn (its own enumerant since the v0.3 logging commit) and the raw condition is on ShadowDecision.cut_in."""
 
   V = 68.          # mph, video event 12 (route 2a at 1756 s): 37 m to 18 m in about 2.5 s at 68 mph
   KW = dict(lead_v_rel=-1.5, lead_a=0.)    # closing at 1.5 m/s: under the closing trigger, no lead deceleration
@@ -1042,7 +1042,7 @@ class TestRangeCollapse:
     assert abs(first * C.DT_PLANNER - 1.95) <= 0.1, first * C.DT_PLANNER
     coast = next(i for i, x in enumerate(ds) if x.state == State.earlyCoast)
     assert 0. < (coast - first) * C.DT_PLANNER <= C.CUTIN_PERSIST_S + 0.06
-    assert ds[coast].reason == Reason.coastClosing and ds[coast].raw_trigger == Reason.coastClosing
+    assert ds[coast].reason == Reason.coastCutIn and ds[coast].raw_trigger == Reason.coastCutIn
     assert ds[coast].closing < ds[coast].closing_threshold     # the closing trigger itself is not what fired
     assert ds[coast].v_shadow_target <= (self.V - C.COAST_DROP_MPH) * MPH + 1e-6
 

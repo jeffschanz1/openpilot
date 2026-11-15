@@ -9,10 +9,14 @@ to anything that can reach CAN. Every exception is caught, counted and reported 
 
 Inputs are sanitized before use: non-finite or implausible values are replaced and counted in
 inputsClamped, and every integer written to the message is range-clamped to its capnp type.
+
+The v0.3 logging fields (custom.capnp ordinals 92 and up) are written by their own guarded calls: a fault there is
+counted in errorCount with a "log: " prefix on lastError and leaves the row's decision data as it is.
 """
 import math
 import os
 import time
+import zlib
 
 from cereal import custom
 from opendbc.car import structs
@@ -55,6 +59,7 @@ I16 = (-32768, 32767)
 U8 = (0, 255)
 U16 = (0, 65535)
 U32 = (0, 4294967295)
+U64 = (0, 18446744073709551615)
 F32_MAX = 3.4e38
 
 
@@ -111,6 +116,34 @@ class _Sanitizer:
       return f32(x, *lo_hi)
     return x
 
+  def target(self, v) -> float:
+    """A sunnypilot speed target for the log. These hold V_CRUISE_UNSET (255) when the source has no opinion, which
+    is above the SPEED range: it is logged at the top of the range as before, but not counted. Counting it put
+    inputsClamped at 3 on every row of the first three batches, so the counter could not flag a real bad input.
+    Anything else out of range, and any non-finite value, is still counted."""
+    try:
+      x = float(v)
+    except (TypeError, ValueError, OverflowError):
+      self.count += 1
+      return 0.
+    if SPEED[1] < x <= C.V_CRUISE_UNSET:
+      return SPEED[1]
+    return self(x, SPEED)
+
+
+def constants_crc() -> int:
+  """zlib.crc32 of the sorted "NAME=repr(value)" lines of the numeric constants in ram_shadow.constants (numbers and
+  tuples of numbers; paths and names are left out). Logged as constantsCrc so two routes, or the device and a
+  replay, can be told to have run on the same constants."""
+  lines = []
+  for name in sorted(vars(C)):
+    if not name.isupper():
+      continue
+    v = getattr(C, name)
+    if isinstance(v, (bool, int, float)) or (isinstance(v, tuple) and v and all(isinstance(x, (bool, int, float)) for x in v)):
+      lines.append(f"{name}={v!r}")
+  return zlib.crc32("\n".join(lines).encode("ascii", "replace")) & 0xFFFFFFFF
+
 
 def read_enabled(params: Params | None, kill_file: str) -> bool:
   """
@@ -161,6 +194,13 @@ class RamShadowController:
     self._was_enabled = False
     self.decision = ShadowDecision()
     self.tap = TapOutput()
+    # v0.3 logging
+    self._t_policy_ns = 0
+    self._offset_discarded = 0
+    try:
+      self._constants_crc = constants_crc()
+    except Exception:
+      self._constants_crc = 0
     self._read_params(force=True)
 
   # ------------------------------------------------------------------------------------------
@@ -178,8 +218,11 @@ class RamShadowController:
       self.param_on = read_enabled(self.params, self.kill_file) if self.platform_ok else False
 
   def _reset_runtime_state(self) -> None:
-    """Called when the shadow is switched off so a later switch-on starts clean."""
+    """Called when the shadow is switched off so a later switch-on starts clean. The cumulative log counters are
+    kept (the policy's are copied over, the scheduler's are not touched by reset())."""
+    old = self.policy
     self.policy = ShadowPolicy()
+    self.policy.copy_counters(old)
     self.scheduler.reset()
     self._release_toggle_prev = None
     for k in self._held_cycles:
@@ -224,6 +267,7 @@ class RamShadowController:
     t = mono / 1e9 if mono else time.monotonic()
     dt = C.DT_PLANNER if self._t_prev is None else min(max(t - self._t_prev, 0.01), 0.5)
     self._t_prev = t
+    self._t_policy_ns = clamp_int(mono if mono else t * 1e9, U64)   # the clock the policy runs on, logged as tPolicyNs
 
     inp = ShadowInputs(t=t, dt=dt, platform_ok=self.platform_ok, param_on=self.param_on, is_metric=self.is_metric)
     inp.v_ego = san(CS.vEgo, SPEED)
@@ -308,17 +352,20 @@ class RamShadowController:
     if mpc is not None:
       msg.planSource = clamp_int(getattr(mpc, 'source', 0), U8)
     msg.planATarget = san(getattr(planner, 'output_a_target', 0.), ACCEL)
+    # planHasLead is the value longitudinalPlan.hasLead gets in the same cycle: upstream sets that field from
+    # radarState.leadOne.status (selfdrive/controls/lib/longitudinal_planner.py), not from the MPC, so on every log it
+    # equals leadOne.present. It says nothing about whether the planner's MPC is following a lead.
     msg.planHasLead = inp.lead_present
 
     msg.slaState = planner.sla.state
     msg.slaEnabled = bool(planner.sla.is_enabled)
-    msg.slaVTarget = san(planner.sla.output_v_target, SPEED)
+    msg.slaVTarget = san.target(planner.sla.output_v_target)
     msg.sccVisionState = planner.scc.vision.state
-    msg.sccVisionVTarget = san(planner.scc.vision.output_v_target, SPEED)
+    msg.sccVisionVTarget = san.target(planner.scc.vision.output_v_target)
     msg.sccVisionCurLatAcc = san(planner.scc.vision.current_lat_acc, LATACC)
     msg.sccVisionMaxPredLatAcc = san(planner.scc.vision.max_pred_lat_acc, LATACC)
     msg.sccMapState = planner.scc.map.state
-    msg.sccMapVTarget = san(planner.scc.map.output_v_target, SPEED)
+    msg.sccMapVTarget = san.target(planner.scc.map.output_v_target)
     msg.lpSource = planner.source
     msg.lpVTarget = inp.lp_v_target
     icbm = ss_sp.intelligentCruiseButtonManagement
@@ -372,6 +419,72 @@ class RamShadowController:
     msg.closingThreshold = f32(d.closing_threshold, 0., 1e3)
     msg.rawTrigger = int(d.raw_trigger)
 
+  # ------------------------------------------------------------------------------------------ v0.3 logging
+  def _count_error(self, e: Exception, prefix: str = "") -> None:
+    self.error_count += 1
+    try:
+      self.last_error = (prefix + f"{type(e).__name__}: {e}")[:C.LAST_ERROR_MAX_CHARS]
+    except Exception:
+      self.last_error = (prefix + type(e).__name__)[:C.LAST_ERROR_MAX_CHARS]
+    if self.error_count <= C.MAX_ERRORS_LOGGED:
+      try:
+        cloudlog.exception("ram_shadow: exception in shadow update (count=%d)", self.error_count)
+      except Exception:
+        pass
+
+  def _fill_version(self, msg) -> None:
+    """logicVersion and constantsCrc go on every row, including the disabled ones. Guarded on its own."""
+    try:
+      msg.logicVersion = clamp_int(C.LOGIC_VERSION, U16)
+      msg.constantsCrc = clamp_int(self._constants_crc, U32)
+    except Exception as e:
+      self._count_error(e, "log: ")
+
+  def _fill_log_fields(self, inp: ShadowInputs, d: ShadowDecision, tap: TapOutput, msg) -> None:
+    """The v0.3 logging fields: copies of what the policy and the scheduler already computed, plus two values kept
+    here. Counters are written modulo 65536 so a difference between two rows survives one wrap."""
+    if d.reset_offset and inp.virtual_offset_units != 0:
+      self._offset_discarded = inp.virtual_offset_units
+    msg.episodeId = clamp_int(d.episode_id, U16)
+    msg.episodeAgeS = f32(d.episode_age_s, 0., 1e6)
+    msg.episodeEntryReason = int(d.episode_entry_reason)
+    msg.episodePrevState = int(d.episode_prev_state)
+    msg.lastExitCause = int(d.last_exit_cause)
+    msg.lastExitState = int(d.last_exit_state)
+    msg.vLeadCap = f32(d.v_lead_cap)
+    msg.vTargetWanted = f32(d.v_target_wanted)
+    msg.leadDecelThreshold = f32(d.lead_decel_threshold, 0., 1e3)
+    msg.rawConditions = clamp_int(d.raw_conditions, U8)
+    msg.coastGateMask = clamp_int(d.coast_gate_mask, U16)
+    msg.capGateMask = clamp_int(d.cap_gate_mask, U8)
+    msg.moveBlockMask = clamp_int(d.move_block_mask | tap.block_mask, U16)
+    msg.decelHeldS = f32(d.decel_held_s, 0., 1e4)
+    msg.closingHeldS = f32(d.closing_held_s, 0., 1e4)
+    msg.predHeldS = f32(d.pred_held_s, 0., 1e4)
+    msg.capHoldActive = bool(d.cap_hold_active)
+    msg.capHoldRemainingS = f32(d.cap_hold_remaining_s, 0., 1e6)
+    msg.driverAccelPressCount = clamp_int(d.driver_accel_press_count, U16)
+    msg.tapStartsAccel = clamp_int(tap.tap_starts_accel, U16)
+    msg.tapStartsDecel = clamp_int(tap.tap_starts_decel, U16)
+    msg.tapRunCount = clamp_int(tap.tap_run_count, U16)
+    msg.tapReversalCount = clamp_int(tap.tap_reversal_count, U16)
+    msg.leadSwitchCount = clamp_int(d.lead_switch_count, U16)
+    msg.leadAgeS = f32(d.lead_age_s, 0., 1e4)
+    msg.leadJumpM = f32(d.lead_jump_m, -1e4, 1e4)
+    msg.tPolicyNs = clamp_int(self._t_policy_ns, U64)
+    msg.virtualOffsetPendingMph = clamp_int(inp.virtual_offset_units, I16)
+    msg.offsetDiscardedMph = clamp_int(self._offset_discarded, I16)
+    msg.forcedReleaseCount = clamp_int(tap.forced_release_count, U16)
+    msg.gapRef = f32(d.gap_ref, 0., 1e4)
+    msg.gapRatio = f32(inp.lead_d_rel / d.gap_ref, 0., 1e3) if (d.lead_valid and d.gap_ref > 0.) else 0.
+    msg.cutInHeldS = f32(d.cutin_held_s, 0., 1e4)
+
+  def _fill_log_safe(self, inp: ShadowInputs, d: ShadowDecision, tap: TapOutput, msg) -> None:
+    try:
+      self._fill_log_fields(inp, d, tap, msg)
+    except Exception as e:  # a fault in the logging block costs these fields, never the row's decision data
+      self._count_error(e, "log: ")
+
   # ------------------------------------------------------------------------------------------
   def update_and_fill(self, sm, planner, msg) -> None:
     """Fill longitudinalPlanSP.ramShadow. Never raises. Returns nothing."""
@@ -380,6 +493,7 @@ class RamShadowController:
     try:
       msg.frame = clamp_int(self.frame, U32)
       msg.monoTime = time.monotonic_ns()
+      self._fill_version(msg)
       if not self.platform_ok:
         # Not a Ram 1500: no input gathering, no policy. The sub-struct carries only the gate result.
         msg.enabled = False
@@ -410,17 +524,9 @@ class RamShadowController:
       )
       self.decision, self.tap = d, tap
       self._fill_outputs(inp, d, tap, msg)
+      self._fill_log_safe(inp, d, tap, msg)
     except Exception as e:  # fail-safe: the planner must never see a shadow exception
-      self.error_count += 1
-      try:
-        self.last_error = f"{type(e).__name__}: {e}"[:C.LAST_ERROR_MAX_CHARS]
-      except Exception:
-        self.last_error = type(e).__name__[:C.LAST_ERROR_MAX_CHARS]
-      if self.error_count <= C.MAX_ERRORS_LOGGED:
-        try:
-          cloudlog.exception("ram_shadow: exception in shadow update (count=%d)", self.error_count)
-        except Exception:
-          pass
+      self._count_error(e)
       try:
         msg.state = int(State.disabled)
         msg.reason = int(Reason.error)

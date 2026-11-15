@@ -1,0 +1,498 @@
+"""
+v0.3 logging fields (custom.capnp RamShadowLog ordinals 92 and up).
+
+Three things are checked: the schema change is append-only and both directions of old/new reading work (a
+subprocess loads the v0.2 schema, the check the v0.2 review made by hand); the new fields are filled with what the
+policy and the scheduler really did; and the bookkeeping behind them (episodes, exit causes, counters) behaves
+across pauses, the kill switch and a clock reset. None of these fields is read by a decision, which
+test_no_actuation_change.py covers together with a faulting logging block.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.tests import planner_harness as H  # installs stubs if needed
+from cereal import log, custom
+from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import constants as C
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import target as T
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.shadow import constants_crc
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.target import ExitCause, Reason, ShadowInputs, ShadowPolicy, State
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.tests.sim import Sim, World, MPH
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.virtual_press import VirtualTapScheduler
+
+V02_COMMIT = "ea8bc57"          # ram-shadow-v0.2: RamShadowLog fields 0 to 91
+N_OLD_FIELDS = 92
+N_CYCLES = 400
+PINNED = (30, 0x698B5DB6)       # (LOGIC_VERSION, constants CRC) of v0.3.0
+
+
+def _field_table(struct_schema):
+  """name -> (ordinal, type, data offset) for every field of a struct schema: what the wire format depends on."""
+  out = {}
+  for i, f in enumerate(struct_schema.node.struct.fields):
+    slot = f.slot
+    out[f.name] = (f.ordinal.explicit if f.ordinal.which() == "explicit" else i, str(slot.type.which()), int(slot.offset))
+  return out
+
+
+def _enum_table(enum_schema):
+  return {name: int(v) for name, v in enum_schema.enumerants.items()}
+
+
+@pytest.fixture(scope="module")
+def shadow_rows():
+  """The synthetic drive through the real planner: (planner, [ramShadow reader dicts], [raw longitudinalPlanSP bytes])."""
+  CP, CP_SP = H.make_cp(), H.make_cp_sp()
+  planner, out = H.run_planner(lambda: LongitudinalPlanner(CP, CP_SP), H.Scenario, N_CYCLES)
+  rows = []
+  for _, lpsp in out:
+    with log.Event.from_bytes(lpsp) as ev:
+      rows.append(ev.longitudinalPlanSP.ramShadow.to_dict())
+  return planner, rows, [b for _, b in out]
+
+
+# ------------------------------------------------------------------------------------------ schema
+OLD_READER = r'''
+import json, sys
+import cereal
+from cereal import log, custom
+S = custom.RamShadowLog
+fields = {}
+for i, f in enumerate(S.schema.node.struct.fields):
+  fields[f.name] = (f.ordinal.explicit if f.ordinal.which() == "explicit" else i, str(f.slot.type.which()), int(f.slot.offset))
+enums = {n: {k: int(v) for k, v in getattr(S, n).schema.enumerants.items()} for n in ("State", "Reason", "Press")}
+new_bytes = bytes.fromhex(open(sys.argv[1]).read())
+read = []
+for chunk in new_bytes.split(b"\x00SPLIT\x00"):
+  with log.Event.from_bytes(chunk) as ev:
+    rs = ev.longitudinalPlanSP.ramShadow
+    try:
+      reason = str(rs.reason)
+    except Exception as e:
+      reason = "EXC " + type(e).__name__
+    read.append({"vEgo": rs.vEgo, "state": str(rs.state), "reason": reason, "reason_raw": int(rs.reason.raw),
+                 "frame": rs.frame, "vShadowTarget": rs.vShadowTarget, "virtualMph": rs.virtualMph,
+                 "triggerHeldS": rs.triggerHeldS, "leadOne_dRel": rs.leadOne.dRel, "lastError": str(rs.lastError),
+                 "modelVel": list(rs.modelVel), "enabled": bool(rs.enabled)})
+old = log.Event.new_message()
+old.logMonoTime = 77
+sp = old.init("longitudinalPlanSP")
+sp.ramShadow.enabled = True
+sp.ramShadow.frame = 1234
+sp.ramShadow.vEgo = 21.5
+sp.ramShadow.state = "earlyCoast"
+sp.ramShadow.reason = "coastLeadDecel"
+sp.ramShadow.rawTrigger = "coastLeadDecel"
+sp.ramShadow.triggerHeldS = 0.75
+sp.ramShadow.leadOne.dRel = 33.0
+sp.ramShadow.lastError = "none here"
+print(json.dumps({"cereal": cereal.__file__, "fields": fields, "enums": enums, "read": read,
+                  "old_message_hex": old.to_bytes().hex()}))
+'''
+
+
+@pytest.fixture(scope="module")
+def old_schema_run(tmp_path_factory, shadow_rows):
+  """Run OLD_READER under the v0.2 custom.capnp with two v0.3 messages to read: one from the synthetic drive and one
+  carrying the two new Reason enumerants."""
+  if shutil.which("git") is None:
+    pytest.skip("needs git to fetch the v0.2 schema")
+  repo = H.REPO_ROOT
+  old_schema = subprocess.run(["git", "-C", repo, "show", f"{V02_COMMIT}:cereal/custom.capnp"], capture_output=True, text=True)
+  if old_schema.returncode != 0:
+    pytest.skip("v0.2 commit not in this clone")
+  tmp = tmp_path_factory.mktemp("old_schema")
+  cereal_copy = tmp / "cereal"
+  shutil.copytree(os.path.join(repo, "cereal"), cereal_copy, symlinks=False, ignore=shutil.ignore_patterns("gen", "__pycache__"))
+  (cereal_copy / "custom.capnp").write_text(old_schema.stdout)
+
+  _, rows, raw = shadow_rows
+  pick = next(i for i, r in enumerate(rows) if r["state"] == "earlyCoast")
+  new = log.Event.new_message()
+  new.logMonoTime = 5
+  rs = new.init("longitudinalPlanSP").ramShadow
+  rs.vEgo = 12.5
+  rs.frame = 99
+  rs.state = "idle"
+  rs.reason = "capHold"
+  rs.rawTrigger = "coastCutIn"
+  rs.episodeId = 65535
+  rs.tPolicyNs = 2 ** 63
+  rs.lastExitCause = "capLeadCleared"
+  rs.cutInHeldS = 1.25
+  (tmp / "new.hex").write_text((raw[pick] + b"\x00SPLIT\x00" + new.to_bytes()).hex())
+
+  env = dict(os.environ)
+  inherited = [d for d in os.environ.get("PYTHONPATH", "").split(os.pathsep) if d]
+  env["PYTHONPATH"] = os.pathsep.join([str(tmp), repo] + inherited)
+  r = subprocess.run([sys.executable, "-c", OLD_READER, str(tmp / "new.hex")], capture_output=True, text=True, env=env,
+                     timeout=300, cwd=str(tmp))
+  assert r.returncode == 0, r.stderr[-3000:]
+  res = json.loads(r.stdout.strip().splitlines()[-1])
+  assert str(tmp) in res["cereal"], res["cereal"]          # the old schema really was loaded
+  return res, rows[pick]
+
+
+def test_schema_is_append_only(old_schema_run):
+  """Every v0.2 field keeps its name, ordinal, type and data offset; the new ones follow with contiguous ordinals;
+  enumerants are only appended."""
+  res, _ = old_schema_run
+  old = {k: tuple(v) for k, v in res["fields"].items()}
+  new = _field_table(custom.RamShadowLog.schema)
+  assert len(old) == N_OLD_FIELDS and sorted(v[0] for v in old.values()) == list(range(N_OLD_FIELDS))
+  for name, spec in old.items():
+    assert new.get(name) == spec, (name, spec, new.get(name))
+  added = sorted((v[0], k) for k, v in new.items() if k not in old)
+  assert [o for o, _ in added] == list(range(N_OLD_FIELDS, len(new))), added
+  assert added[0] == (92, "logicVersion") and added[-1] == (126, "cutInHeldS"), (added[0], added[-1])
+  S = custom.RamShadowLog
+  for enum_name in ("State", "Reason", "Press"):
+    now = _enum_table(getattr(S, enum_name).schema)
+    for k, v in res["enums"][enum_name].items():
+      assert now[k] == v, (enum_name, k)
+    extra = sorted(v for k, v in now.items() if k not in res["enums"][enum_name])
+    assert extra == list(range(len(res["enums"][enum_name]), len(now))), (enum_name, extra)
+  assert _enum_table(S.Reason.schema)["coastCutIn"] == 22 and _enum_table(S.Reason.schema)["capHold"] == 23
+
+
+def test_python_enums_match_the_schema():
+  S = custom.RamShadowLog
+  for py, cap in ((State, S.State), (Reason, S.Reason), (ExitCause, S.ExitCause)):
+    assert {m.name: int(m) for m in py} == _enum_table(cap.schema), py.__name__
+
+
+def test_v02_reader_reads_a_v03_message(old_schema_run):
+  """A reader built from the v0.2 schema gets the old fields of a v0.3 message back unchanged."""
+  res, row = old_schema_run
+  got = res["read"][0]
+  assert got["enabled"] is True and got["state"] == "earlyCoast" and got["reason"] == row["reason"]
+  for k in ("vEgo", "frame", "vShadowTarget", "virtualMph", "triggerHeldS"):
+    assert got[k] == pytest.approx(row[k]), k
+  assert got["leadOne_dRel"] == pytest.approx(row["leadOne"]["dRel"])
+  assert got["modelVel"] == pytest.approx(row["modelVel"])
+  # the enumerants v0.2 does not know arrive as their raw number, whatever that reader's str() makes of them
+  second = res["read"][1]
+  assert second["reason_raw"] == 23 and second["state"] == "idle" and second["vEgo"] == pytest.approx(12.5)
+
+
+def test_v03_reader_reads_a_v02_message(old_schema_run):
+  """A message written with the v0.2 schema reads with this one: old fields intact, new fields 0 / none / false."""
+  res, _ = old_schema_run
+  with log.Event.from_bytes(bytes.fromhex(res["old_message_hex"])) as ev:
+    rs = ev.longitudinalPlanSP.ramShadow
+    assert rs.frame == 1234 and rs.vEgo == pytest.approx(21.5) and str(rs.state) == "earlyCoast"
+    assert str(rs.reason) == "coastLeadDecel" and str(rs.rawTrigger) == "coastLeadDecel"
+    assert rs.leadOne.dRel == pytest.approx(33.0) and rs.lastError == "none here"
+    d = rs.to_dict()
+  old_names = set(res["fields"])
+  for name in _field_table(custom.RamShadowLog.schema):
+    if name in old_names:
+      continue
+    v = d[name]
+    assert v in (0, 0.0, False, "none", "disabled"), (name, v)
+  # and the extractor's row for it carries every new column
+  from openpilot.tools.ram_shadow.shadow_csv import COLUMNS, flatten, decode_masks
+  with log.Event.from_bytes(bytes.fromhex(res["old_message_hex"])) as ev:
+    row = flatten(ev.longitudinalPlanSP.ramShadow, ev.logMonoTime)
+  for name in _field_table(custom.RamShadowLog.schema):
+    if name not in old_names:
+      assert name in COLUMNS and name in row, name
+  assert row["logicVersion"] == 0 and row["lastExitCause"] == "none" and row["episodeEntryReason"] == "none"
+  assert set(decode_masks(row).values()) == {0}
+
+
+# ------------------------------------------------------------------------------------------ version
+def test_logic_version_and_constants_crc_are_pinned():
+  """Changing a constant (or the logic) without bumping LOGIC_VERSION and this pair fails here, so two logs with the
+  same logicVersion and constantsCrc ran on the same numbers."""
+  assert C.LOGIC_VERSION >= 30
+  assert (C.LOGIC_VERSION, constants_crc()) == PINNED, (C.LOGIC_VERSION, hex(constants_crc()))
+
+
+def test_constants_crc_follows_the_numbers_only(monkeypatch):
+  before = constants_crc()
+  monkeypatch.setattr(C, "KILL_FILE", "/somewhere/else")
+  assert constants_crc() == before
+  monkeypatch.setattr(C, "CAP_TARGET_HYST_MPH", C.CAP_TARGET_HYST_MPH + 1.0)
+  assert constants_crc() != before
+
+
+# ------------------------------------------------------------------------------------------ fields populate
+def test_new_fields_are_filled_on_the_synthetic_drive(shadow_rows):
+  planner, rows, _ = shadow_rows
+  assert planner.ram_shadow.error_count == 0
+  assert {r["logicVersion"] for r in rows} == {C.LOGIC_VERSION}
+  assert {r["constantsCrc"] for r in rows} == {constants_crc()}
+  # the clock the policy ran on is the harness's modelV2 logMonoTime
+  assert [r["tPolicyNs"] for r in rows[:3]] == [int(1e9 + i * C.DT_PLANNER * 1e9) for i in range(3)]
+
+  # episodes: the id steps by one at every entry to an active state and the age restarts there
+  active = ("trafficCap", "earlyCoast", "restore")
+  entries = 0
+  for a, b in zip(rows, rows[1:], strict=False):
+    if b["state"] in active and (a["state"] != b["state"]):
+      entries += 1
+      assert b["episodeId"] == a["episodeId"] + 1 and b["episodeAgeS"] == pytest.approx(0.), (a["frame"], b["frame"])
+      assert b["episodePrevState"] == a["state"]
+    else:
+      assert b["episodeId"] == a["episodeId"]
+    if b["state"] in active and a["state"] == b["state"]:
+      assert b["episodeAgeS"] == pytest.approx(a["episodeAgeS"] + C.DT_PLANNER, abs=1e-3)
+    if b["state"] not in active:
+      assert b["episodeAgeS"] == 0.
+  assert entries >= 3 and rows[-1]["episodeId"] == entries
+  causes = {r["lastExitCause"] for r in rows}
+  assert "driverButton" in causes                          # the 4 s "+" tap ended the first cap
+  assert "coastTriggerGoneToRestore" in causes             # the coast ended inside the accel hold: no cap
+  assert {r["episodeEntryReason"] for r in rows if r["state"] == "earlyCoast"} <= {"coastLeadDecel", "coastClosing",
+                                                                                   "coastPredicted", "coastCutIn"}
+
+  # the accel press and the hold it starts
+  assert rows[-1]["driverAccelPressCount"] == 1
+  held = [r for r in rows if r["capHoldActive"]]
+  assert held and held[0]["capHoldRemainingS"] == pytest.approx(C.CAP_ACCEL_HOLD_S, abs=0.11)
+  assert all(r["capGateMask"] & T.KG_ACCEL_HOLD for r in held) and not any(r["state"] == "trafficCap" for r in held)
+  assert any(r["reason"] == "capHold" for r in held)
+  assert any(r["offsetDiscardedMph"] < 0 for r in rows)    # the press threw the cap's negative offset away
+
+  # values the decision used
+  for r in rows:
+    if r["leadValid"]:
+      assert r["vLeadCap"] > 0. and r["gapRef"] >= r["leadOne"]["dRel"] - 1e-3 and 0. < r["gapRatio"] <= 1.0 + 1e-6
+    if r["state"] in active:
+      assert r["vTargetWanted"] > 0.
+    assert r["leadDecelThreshold"] in (pytest.approx(C.COAST_LEAD_DECEL_MS2), pytest.approx(C.COAST_FAR_LEAD_DECEL_MS2))
+    assert r["decelHeldS"] >= 0. and r["closingHeldS"] >= 0. and r["predHeldS"] >= 0. and r["cutInHeldS"] >= 0.
+    assert bool(r["rawConditions"]) == (r["rawTrigger"] != "none")
+  assert any(r["rawConditions"] & T.RAW_DECEL for r in rows)
+  assert any(r["coastGateMask"] & T.CG_DRIVER_PAUSE for r in rows if r["state"] == "pausedOverride")
+  assert all(r["coastGateMask"] & T.CG_NO_LEAD for r in rows if not r["leadValid"] and r["state"] != "disabled")
+  assert any(r["moveBlockMask"] for r in rows)
+  assert rows[-1]["leadSwitchCount"] >= 1 and all(0. <= r["leadAgeS"] <= C.LOG_LEAD_AGE_MAX_S for r in rows)
+
+  # the chatter counters equal what shadow_eval derives from the pressActive edges of the same rows
+  starts = [(i * C.DT_PLANNER, b["intendedPress"]) for i, (a, b) in enumerate(zip(rows, rows[1:], strict=False), 1)
+            if b["pressActive"] and not a["pressActive"]]
+  if rows[0]["pressActive"]:
+    starts.insert(0, (0., rows[0]["intendedPress"]))
+  runs = []
+  for t, direction in starts:
+    if runs and t - runs[-1][0] < 1.0 and runs[-1][1] == direction:
+      runs[-1] = (t, direction)
+    else:
+      runs.append((t, direction))
+  last = rows[-1]
+  assert len(starts) > 5
+  assert last["tapStartsAccel"] == sum(1 for _, d in starts if d == "accel")
+  assert last["tapStartsDecel"] == sum(1 for _, d in starts if d == "decel")
+  assert last["tapRunCount"] == len(runs)
+  assert last["tapReversalCount"] == sum(1 for a, b in zip(runs, runs[1:], strict=False) if a[1] != b[1])
+  assert last["forcedReleaseCount"] == 0
+
+
+def test_inputs_clamped_reads_zero_when_nothing_is_clamped(shadow_rows):
+  """v0.1 and v0.2 counted the three "no opinion" SLA/SCC targets (V_CRUISE_UNSET, above the logged speed range) on
+  every cycle, so inputsClamped never read 0. They are logged as before and no longer counted."""
+  _, rows, _ = shadow_rows
+  assert {r["inputsClamped"] for r in rows} == {0}
+  assert {r["slaVTarget"] for r in rows} == {150.0}        # still clamped into the logged range
+
+
+def test_real_bad_inputs_are_still_counted():
+  from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.shadow import _Sanitizer
+  san = _Sanitizer()
+  assert san.target(C.V_CRUISE_UNSET) == 150.0 and san.target(40.0) == 40.0 and san.count == 0
+  assert san.target(float("nan")) == 0. and san.count == 1
+  assert san.target(float("inf")) == 150.0 and san.count == 2
+  assert san.target(1e9) == 150.0 and san.count == 3
+  assert san.target(-50.) == -10.0 and san.count == 4
+  assert san.target("x") == 0. and san.count == 5
+
+
+def test_plan_has_lead_equals_lead_one_present(shadow_rows):
+  _, rows, _ = shadow_rows
+  assert all(r["planHasLead"] == r["leadOne"]["present"] for r in rows)
+  assert {r["planHasLead"] for r in rows} == {True, False}
+
+
+def test_counters_survive_the_kill_switch(tmp_path):
+  """Switching the shadow off and on rebuilds the policy; the cumulative counters and the episode id carry on, and
+  the episode that was running is closed with shadowOff."""
+  from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.shadow import RamShadowController
+  kill = str(tmp_path / "ram_shadow_disabled")
+  ctrl = RamShadowController(H.make_cp(), H.make_cp_sp(), kill_file=kill)
+  sim = Sim(World(v_set=70 * MPH, v_ego=50 * MPH, lead=True, v_lead=50 * MPH, d_rel=35.))
+  ctrl.policy, ctrl.scheduler = sim.policy, sim.sched
+  sim.run_seconds(6)
+  assert sim.policy.state == State.trafficCap
+  eid, taps, switches = sim.policy._episode_id, sim.sched.tap_starts_decel, sim.policy._lead_switch_count
+  assert eid >= 1 and taps > 5 and switches >= 1
+  ctrl._reset_runtime_state()
+  assert ctrl.policy is not sim.policy
+  assert ctrl.policy._episode_id == eid and ctrl.policy._lead_switch_count == switches
+  assert (ctrl.policy._last_exit_cause, ctrl.policy._last_exit_state) == (ExitCause.shadowOff, State.trafficCap)
+  assert ctrl.scheduler.tap_starts_decel == taps and ctrl.scheduler.offset_units == 0
+
+
+# ------------------------------------------------------------------------------------------ policy bookkeeping
+def _follow(v_set=70, v_lead=50, d_rel=35.):
+  sim = Sim(World(v_set=v_set * MPH, v_ego=v_lead * MPH, lead=True, v_lead=v_lead * MPH, d_rel=d_rel))
+  sim.run_seconds(6)
+  assert sim.policy.state == State.trafficCap
+  return sim
+
+
+def _last_exit(sim):
+  return sim.policy._last_exit_cause, sim.policy._last_exit_state
+
+
+class TestExitCause:
+  def test_cap_lead_cleared(self):
+    sim = _follow()
+    seen = []
+    v = sim.w.v_ego
+    for i in range(int(25 / C.DT_PLANNER)):      # the lead runs up to the set speed with the truck and the gap pinned
+      sim.step(1, v_ego=v, d_rel=35., a_lead=0., v_lead=min(70., 50. + i * C.DT_PLANNER) * MPH)
+      if not seen or seen[-1] != _last_exit(sim):
+        seen.append(_last_exit(sim))
+    assert (ExitCause.capLeadCleared, State.trafficCap) in seen, seen
+
+  def test_cap_lead_absent_far_and_time_gap(self):
+    sim = _follow()
+    sim.run_seconds(C.LEAD_LOST_HOLD_S + 0.2, lead=False)
+    assert _last_exit(sim) == (ExitCause.capLeadAbsent, State.trafficCap)
+    sim = _follow()
+    for _ in range(int((C.LEAD_LOST_HOLD_S + 0.2) / C.DT_PLANNER)):
+      sim.step(1, d_rel=C.LEAD_MAX_DIST_M + 10.)
+    assert _last_exit(sim) == (ExitCause.capLeadFar, State.trafficCap)
+    sim = _follow(70, 30, 20.)
+    v0 = sim.w.v_ego
+    gap = (C.CAP_TIME_GAP_MAX_S + 0.3) * v0
+    assert gap < C.LEAD_MAX_DIST_M
+    for _ in range(int((C.LEAD_LOST_HOLD_S + 0.2) / C.DT_PLANNER)):
+      sim.step(1, d_rel=gap, v_ego=v0)      # pinned: the sim's follower would speed up into the open gap
+    assert _last_exit(sim) == (ExitCause.capTimeGap, State.trafficCap)
+
+  def test_cap_to_coast_then_back_to_cap(self):
+    sim = _follow(70, 60, 45.)
+    sim.run_seconds(3, a_lead=-1.0)
+    assert sim.policy.state == State.earlyCoast and _last_exit(sim) == (ExitCause.capToCoast, State.trafficCap)
+    sim.run_seconds(C.COAST_EXIT_HOLD_S + 1.0, a_lead=0.)
+    assert sim.policy.state == State.trafficCap
+    assert _last_exit(sim) == (ExitCause.coastTriggerGoneToCap, State.earlyCoast)
+
+  def test_coast_to_restore_and_restore_complete(self):
+    sim = Sim(World(v_set=70 * MPH, v_ego=68 * MPH, lead=True, v_lead=68 * MPH, d_rel=50.))
+    sim.run_seconds(2)
+    sim.run_seconds(2, v_lead=63 * MPH, a_lead=-1.0)
+    assert sim.policy.state == State.earlyCoast
+    sim.run_seconds(C.COAST_EXIT_HOLD_S + 0.6, lead=False)
+    assert sim.policy.state == State.restore
+    assert _last_exit(sim) == (ExitCause.coastTriggerGoneToRestore, State.earlyCoast)
+    sim.run_seconds(40)
+    assert sim.policy.state == State.idle and _last_exit(sim) == (ExitCause.restoreComplete, State.restore)
+
+  def test_driver_and_disengage_causes(self):
+    for kw, cause in ((dict(button_held=True), ExitCause.driverButton), (dict(gas=True), ExitCause.driverGas),
+                      (dict(brake=True), ExitCause.driverBrake), (dict(cancel=True), ExitCause.cancel),
+                      (dict(cruise=False), ExitCause.cruiseOff), (dict(standstill=True), ExitCause.standstill),
+                      (dict(param_on=False), ExitCause.shadowOff)):
+      sim = _follow()
+      sim.step(1, **kw)
+      assert _last_exit(sim) == (cause, State.trafficCap), kw
+    sim = _follow(70, 30, 20.)
+    sim.step(1, v_ego=20 * MPH)
+    assert _last_exit(sim) == (ExitCause.belowMinSpeed, State.trafficCap)
+
+  def test_cause_is_latched_until_the_next_exit(self):
+    sim = _follow()
+    sim.step(1, gas=True)
+    sim.run_seconds(3, gas=False)
+    assert sim.policy.state == State.trafficCap and _last_exit(sim) == (ExitCause.driverGas, State.trafficCap)
+
+
+class TestEpisodes:
+  def test_id_counts_entries_and_survives_pause_and_clock_reset(self):
+    sim = _follow()
+    assert sim.policy._episode_id == 1
+    sim.run_seconds(1.0, gas=True)
+    assert sim.policy._episode_id == 1
+    sim.run_seconds(C.PEDAL_RESUME_DELAY_S + 0.5, gas=False)
+    assert sim.policy.state == State.trafficCap and sim.policy._episode_id == 2
+    d = sim.policy.update(ShadowInputs(t=sim.w.t - 500., cruise_enabled=True, v_ego=sim.w.v_ego, v_cluster=sim.w.v_set,
+                                       v_driver=sim.w.v_set, lead_present=True, lead_d_rel=35., lead_v_lead=sim.w.v_lead,
+                                       lead_prob=0.95))
+    assert d.episode_id == 2 and d.state == State.trafficCap and 0. <= d.episode_age_s < 1.0
+
+  def test_decision_carries_the_episode_fields(self):
+    sim = _follow()
+    d = sim.policy.update(ShadowInputs(t=sim.w.t, cruise_enabled=True, v_ego=sim.w.v_ego, v_cluster=sim.w.v_set,
+                                       v_driver=sim.w.v_set, lead_present=True, lead_d_rel=sim.w.d_rel,
+                                       lead_v_lead=sim.w.v_lead, lead_prob=0.95))
+    assert d.episode_id == 1 and d.episode_entry_reason == Reason.capping and d.episode_prev_state in (State.idle, State.disabled)
+    assert d.episode_age_s == pytest.approx(6.0, abs=0.2)
+    assert d.last_exit_cause == ExitCause.none
+
+  def test_counters_wrap_instead_of_growing(self):
+    p = ShadowPolicy()
+    p._episode_id = 65535
+    p._enter(State.trafficCap, Reason.capping, 1.0)
+    assert p._episode_id == 0
+
+
+class TestLeadIdentity:
+  def test_jump_and_revalidation_are_counted(self):
+    sim = Sim(World(v_set=70 * MPH, v_ego=60 * MPH, lead=True, v_lead=60 * MPH, d_rel=40.))
+    sim.run_seconds(3)
+    assert sim.policy._lead_switch_count == 1 and sim.policy._lead_jump_m == 0.     # the lead became valid
+    sim.step(1, d_rel=28.)                                                           # 12 m closer in one cycle
+    assert sim.policy._lead_switch_count == 2 and -16. < sim.policy._lead_jump_m < -10.
+    sim.run_seconds(2)
+    assert sim.policy._lead_switch_count == 2                                        # ordinary gap changes do not count
+    sim.run_seconds(0.2, lead=False)
+    sim.step(1, lead=True)
+    assert sim.policy._lead_switch_count == 3 and sim.policy._lead_jump_m == 0.
+
+
+class TestSchedulerCounters:
+  @staticmethod
+  def _tap(s, t, target):
+    return s.update(t=t, target_units=target, cluster_units=70, floor_units=20, allow=True, reset=False)
+
+  def test_runs_and_reversals_follow_the_shadow_eval_rule(self):
+    s = VirtualTapScheduler()
+    t = 0.
+    for _ in range(40):                 # three decel taps toward 67
+      self._tap(s, t, 67)
+      t += C.DT_PLANNER
+    assert (s.tap_starts_decel, s.tap_starts_accel, s.tap_run_count, s.tap_reversal_count) == (3, 0, 1, 0)
+    for _ in range(40):                 # more than a second later, same direction: a second run, no reversal
+      self._tap(s, t, 66)
+      t += C.DT_PLANNER
+    assert (s.tap_starts_decel, s.tap_run_count, s.tap_reversal_count) == (4, 2, 0)
+    for _ in range(40):                 # back up to 68: a third run and one reversal
+      out = self._tap(s, t, 68)
+      t += C.DT_PLANNER
+    assert (s.tap_starts_accel, s.tap_run_count, s.tap_reversal_count) == (2, 3, 1)
+    assert (out.tap_starts_accel, out.tap_starts_decel, out.tap_run_count, out.tap_reversal_count) == (2, 4, 3, 1)
+    s.reset()                           # a reset forgets the offset, not the counters
+    assert (s.tap_starts_decel, s.tap_run_count) == (4, 3) and s.offset_units == 0
+
+  def test_block_bits_name_the_reason_no_tap_started(self):
+    from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import virtual_press as VP
+    s = VirtualTapScheduler()
+    out = s.update(t=0., target_units=72, cluster_units=70, floor_units=20, allow=True, reset=False, allow_up=False)
+    assert out.block_mask == VP.SB_ACCEL_NOT_ALLOWED and out.rate_limited
+    out = s.update(t=0.05, target_units=18, cluster_units=20, floor_units=20, allow=True, reset=False)
+    assert out.block_mask == VP.SB_FLOOR and out.floor_blocked
+    for target, bit in ((40, VP.SB_TAP_GAP), (100, VP.SB_CADENCE)):   # decel is paced by the tap gap, accel by its 2 per second
+      s = VirtualTapScheduler()
+      seen = 0
+      for i in range(60):
+        seen |= s.update(t=i * C.DT_PLANNER, target_units=target, cluster_units=70, floor_units=20, allow=True, reset=False).block_mask
+      assert seen & bit, (target, seen)

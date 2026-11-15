@@ -512,7 +512,7 @@ struct RamShadowLog {
   planSpeeds @37 :List(Float32);    # longitudinalPlan speeds at ~0, 0.5, 1, 2, 2.5 s (not actuated on Ram)
   planATarget @38 :Float32;
   planSource @39 :UInt8;            # log.LongitudinalPlan.LongitudinalPlanSource raw
-  planHasLead @40 :Bool;
+  planHasLead @40 :Bool;            # equals leadOne.present: upstream sets longitudinalPlan.hasLead from radarState.leadOne.status
 
   # sunnypilot targets and states this cycle
   slaState @41 :LongitudinalPlanSP.SpeedLimit.AssistState;
@@ -568,10 +568,75 @@ struct RamShadowLog {
   leadFar @85 :Bool;
   leadLowProb @86 :Bool;
   timeGapForcedRelease @87 :Bool;   # a virtual press was cut short because planner cycles were far apart
-  inputsClamped @88 :UInt8;         # inputs replaced or range-clamped this cycle (NaN, inf, implausible)
+  inputsClamped @88 :UInt8;         # inputs replaced or range-clamped this cycle (NaN, inf, implausible). v0.1 and v0.2 logs
+                                    # read 3 too many: the three "no opinion" SLA/SCC targets were counted (fixed in v0.3)
   triggerHeldS @89 :Float32;        # v0.2: longest accumulated presence of a raw coast condition this cycle
   closingThreshold @90 :Float32;    # v0.2: m/s, the closing threshold in force this cycle
   rawTrigger @91 :Reason;           # v0.2: first raw coast condition present this cycle (before persistence and pauses)
+
+  # ---- v0.3 logging additions (append-only; every field reads 0 / none / false on a v0.1 or v0.2 log)
+  # version
+  logicVersion @92 :UInt16;         # 0 = v0.1 or v0.2 (tell apart by initData.gitBranch); 30 = v0.3.0, 31 = v0.3.1, ...
+  constantsCrc @93 :UInt32;         # zlib.crc32 of the sorted "NAME=repr(value)" lines of the numeric constants, computed once
+
+  # episodes (an episode is one stay in trafficCap, earlyCoast or restore)
+  episodeId @94 :UInt16;            # increments on every entry to an active state; 0 before the first; wraps
+  episodeAgeS @95 :Float32;         # seconds since that entry (row time minus this is the episode start); 0 outside an episode
+  episodeEntryReason @96 :Reason;   # reason at entry, latched (reason itself changes during a coast)
+  episodePrevState @97 :State;      # policy state the episode was entered from, latched
+  lastExitCause @98 :ExitCause;     # why the most recent episode ended, latched until the next exit
+  lastExitState @99 :State;         # which state that was
+
+  # values the decision used
+  vLeadCap @100 :Float32;           # lead speed through CAP_LEAD_FILTER_TAU_S; cap enter/exit tests, and the cap target from v0.3
+  vTargetWanted @101 :Float32;      # target the active state's rule asked for this cycle, before hysteresis, dwell and reversal hold
+  leadDecelThreshold @102 :Float32; # m/s2, positive; the lead-decel threshold in force (graded by time gap from v0.3)
+  rawConditions @103 :UInt8;        # bit0 lead decel, bit1 closing, bit2 predicted drop, bit3 range collapse; before persistence
+  coastGateMask @104 :UInt16;       # which coast tests failed or held the policy this cycle, see bits below
+  capGateMask @105 :UInt8;          # what kept the cap out, or limits its target, see bits below
+  moveBlockMask @106 :UInt16;       # why the target or a tap did not move, see bits below
+  decelHeldS @107 :Float32;         # accumulated presence of each raw coast condition (triggerHeldS reports only the first)
+  closingHeldS @108 :Float32;
+  predHeldS @109 :Float32;
+
+  # driver accel press and the cap hold (v0.3)
+  capHoldActive @110 :Bool;         # cap entry is being held off after a driver accel press
+  capHoldRemainingS @111 :Float32;  # seconds until the hold times out; 0 when not active
+  driverAccelPressCount @112 :UInt16;  # cumulative: vDriver stepped up while engaged (the detection the hold uses); wraps
+
+  # cumulative chatter counters (never reset while plannerd runs; wrap at 65535)
+  tapStartsAccel @113 :UInt16;
+  tapStartsDecel @114 :UInt16;
+  tapRunCount @115 :UInt16;         # runs of same-direction tap starts less than 1.0 s apart (shadow_eval "moves")
+  tapReversalCount @116 :UInt16;    # consecutive runs in opposite directions (shadow_eval "reversals")
+
+  # lead identity
+  leadSwitchCount @117 :UInt16;     # cumulative: lead became valid, or range jumped LOG_LEAD_JUMP_M beyond what vRel explains
+  leadAgeS @118 :Float32;           # seconds since the last such event, saturates at 600
+  leadJumpM @119 :Float32;          # size of the last jump, m; negative = range jumped closer, positive = farther; 0 = lead became valid
+
+  # bookkeeping
+  tPolicyNs @120 :UInt64;           # the clock the policy ran on (modelV2 logMonoTime); the sweep cache key
+  virtualOffsetPendingMph @121 :Int16;  # landed plus in-flight taps, the offset the policy planned against
+  offsetDiscardedMph @122 :Int16;   # last non-zero virtual offset thrown away by a reset (driver button, cancel, disengage), latched
+  forcedReleaseCount @123 :UInt16;  # cumulative timeGapForcedRelease events
+
+  # range-collapse (cut-in) trigger, v0.3: what it tests
+  gapRef @124 :Float32;             # m, largest range to a valid lead over the last CUTIN_WINDOW_S (the gap being held); 0 = none
+  gapRatio @125 :Float32;           # leadOne.dRel / gapRef; the trigger needs it at or under CUTIN_GAP_RATIO; 0 = no valid lead
+  cutInHeldS @126 :Float32;         # accumulated presence of the range-collapse condition
+
+  # coastGateMask bits: 0 lead not valid, 1 time gap above COAST_TIME_GAP_MAX_S, 2 lead faster than ego plus margin,
+  #   3 lead prob below COAST_PROB_MIN, 4 lead decel under its threshold, 5 closing under its threshold,
+  #   6 predicted drop under its threshold, 7 a raw condition present but persistence not met,
+  #   8 driver pause (gas or button), 9 below V_MIN_ACTIVE_MPH or standstill, 10 far-gap threshold in force (v0.3),
+  #   11 lead-switch guard (reserved), 12 to 15 unused. Bits 2 to 6 and 10 are only evaluated when bits 0 and 1 are clear.
+  # capGateMask bits: 0 lead not valid, 1 time gap above CAP_TIME_GAP_MAX_S, 2 lead not CAP_ENTER_GAP_MPH slower,
+  #   3 lead not CAP_EXIT_GAP_MPH slower (cleared), 4 accel hold active (v0.3), 5 lost-hold timer running,
+  #   6 target limited by ego plus CAP_EGO_MARGIN_MPH (v0.3), 7 target limited by the driver's set speed
+  # moveBlockMask bits: 0 hysteresis, 1 dwell, 2 reversal dwell, 3 upward first set held at the virtual dash,
+  #   4 upward move refused inside a coast, 5 policy floor clamp, 6 yield to a lower SLA/SCC target,
+  #   8 scheduler tap gap, 9 scheduler cadence cap, 10 scheduler accel not allowed, 11 scheduler floor
 
   struct LeadSnapshot {
     present @0 :Bool;
@@ -615,12 +680,37 @@ struct RamShadowLog {
     cancel @19;
     yieldLowerSource @20;
     error @21;
+    coastCutIn @22;                 # v0.3: range collapse relative to the gap being held (a cut-in)
+    capHold @23;                    # v0.3: idle behind a slower lead because the cap is held out after a driver accel press
   }
 
   enum Press {
     none @0;
     accel @1;
     decel @2;
+  }
+
+  enum ExitCause {
+    none @0;
+    coastTriggerGoneToCap @1;       # no raw trigger for COAST_EXIT_HOLD_S, cap entry test passed
+    coastTriggerGoneToRestore @2;   # no raw trigger for COAST_EXIT_HOLD_S, no cap
+    capLeadCleared @3;              # valid lead within CAP_EXIT_GAP_MPH of the driver's set speed
+    capLeadAbsent @4;               # no lead (or a low-probability one) for LEAD_LOST_HOLD_S
+    capLeadFar @5;                  # lead beyond LEAD_MAX_DIST_M for LEAD_LOST_HOLD_S
+    capTimeGap @6;                  # time gap above CAP_TIME_GAP_MAX_S for LEAD_LOST_HOLD_S
+    capToCoast @7;                  # a gated coast trigger took over
+    restoreComplete @8;
+    restoreToCap @9;
+    restoreToCoast @10;
+    driverButton @11;
+    driverGas @12;
+    driverBrake @13;
+    cancel @14;
+    cruiseOff @15;
+    belowMinSpeed @16;
+    standstill @17;
+    shadowOff @18;                  # kill file or param
+    error @19;                      # reserved; a controller fault does not reach the policy
   }
 }
 

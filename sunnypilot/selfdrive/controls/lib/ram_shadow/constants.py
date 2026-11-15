@@ -175,6 +175,16 @@ DRIVER_PRESS_HOLDOFF_S = 1.5    # [drive 1] Jeff's own decel runs come at 4 to 5
                                 # and a 5 s holdoff kept the shadow paused through exactly the situations it is for. Still far
                                 # above ICBM's 0.4 s re-entry; the resumed target uses the new cluster speed as the driver target.
 
+# --- logging (v0.3) ------------------------------------------------------------------------
+LOGIC_VERSION = 30              # logged as logicVersion: 30 = v0.3.0, 31 = v0.3.1. 0 is what a v0.1 or v0.2 log reads, so it is
+                                # never a valid version. Bump it with every change to the logic or to a constant in this file:
+                                # tests/test_logging.py pins the pair (LOGIC_VERSION, constants CRC) and fails otherwise.
+LOG_LEAD_JUMP_M = 4.0           # [batch 3] a lead switch is logged when the range moves this much more in one cycle than the
+                                # relative speed explains (the threshold the batch 3 analysis used after the fact). Log only.
+LOG_LEAD_AGE_MAX_S = 600.0      # leadAgeS saturates here.
+LOG_TAP_RUN_GAP_S = 1.0         # tap starts in one direction less than this apart are one run (one set-speed move), the rule
+                                # tools/analysis/shadow_eval.py uses for moves and reversals per ACC minute. Log only.
+
 # --- housekeeping --------------------------------------------------------------------------
 PARAMS_UPDATE_PERIOD_S = 3.0    # [sunnypilot] sunnypilot/__init__.py PARAMS_UPDATE_PERIOD.
 MAX_ERRORS_LOGGED = 5           # [guess] first N exceptions go to cloudlog in full, then only the counter moves.

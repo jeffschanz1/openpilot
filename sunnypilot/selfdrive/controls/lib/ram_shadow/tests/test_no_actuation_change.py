@@ -9,6 +9,7 @@ sub-struct) and the ICBM outputs computed from longitudinalPlanSP are byte-ident
   B. shadow param off
   C. shadow code absent (update_and_fill replaced by a no-op), i.e. the tree before this feature
   D. shadow raising an exception every cycle (fail-safe path)
+  E. the v0.3 logging block raising every cycle (it has its own guard: the decision data of the row must survive)
 
 Native modules missing on the test machine are replaced by stubs (tests/stubs.py); on device the real ones load.
 """
@@ -81,6 +82,10 @@ def _run(config):
       def boom(sm, pl, msg, _orig=planner.ram_shadow._gather):
         raise RuntimeError("injected shadow fault")
       planner.ram_shadow._gather = boom
+    elif config == "log_faulting":
+      def log_boom(inp, d, tap, msg):
+        raise RuntimeError("injected logging fault")
+      planner.ram_shadow._fill_log_fields = log_boom
     return planner
 
   try:
@@ -96,7 +101,7 @@ def _run(config):
 
 @pytest.fixture(scope="module")
 def runs():
-  return {cfg: _run(cfg) for cfg in ("active", "param_off", "absent", "faulting")}
+  return {cfg: _run(cfg) for cfg in ("active", "param_off", "absent", "faulting", "log_faulting")}
 
 
 def test_shadow_was_actually_active(runs):
@@ -137,7 +142,27 @@ def test_faulting_shadow_is_contained(runs):
   assert sh['state'] == 'disabled' and sh['reason'] == 'error'
 
 
-@pytest.mark.parametrize("other", ["param_off", "absent", "faulting"])
+def test_faulting_logging_block_keeps_the_decision_data(runs):
+  """The v0.3 logging fields are written under their own guard: a fault there is counted with a "log: " prefix and
+  the state, reason, target and tap stream of every row are what the healthy run logged."""
+  planner, out = runs["log_faulting"]
+  assert planner.ram_shadow.error_count == N_CYCLES
+  new_fields = None
+  for i, ((_, sp_a), (_, sp_b)) in enumerate(zip(runs["active"][1], out, strict=True)):
+    _, _, _, a = _plan_sp_dict_and_bytes(sp_a)
+    _, _, _, b = _plan_sp_dict_and_bytes(sp_b)
+    assert b['lastError'].startswith("log: RuntimeError: injected logging fault") and b['errorCount'] == i + 1
+    differ = {k for k in a if a[k] != b[k]} - {'monoTime', 'computeTimeUs', 'errorCount', 'lastError'}
+    new_fields = differ if new_fields is None else new_fields | differ
+    assert b['state'] == a['state'] and b['reason'] == a['reason'], i
+  # only v0.3 logging fields may differ, and the version pair is not among them (it has its own guard)
+  ordinals = {f.name: n for n, f in enumerate(custom.RamShadowLog.schema.node.struct.fields)}
+  assert new_fields and all(ordinals[k] >= 94 for k in new_fields), sorted(new_fields)
+  _, _, _, last = _plan_sp_dict_and_bytes(out[-1][1])
+  assert last['logicVersion'] == C.LOGIC_VERSION and last['episodeId'] == 0
+
+
+@pytest.mark.parametrize("other", ["param_off", "absent", "faulting", "log_faulting"])
 def test_longitudinal_plan_identical(runs, other):
   a = runs["active"][1]
   b = runs[other][1]
@@ -146,7 +171,7 @@ def test_longitudinal_plan_identical(runs, other):
     assert _plan_dict(lp_a) == _plan_dict(lp_b), f"longitudinalPlan differs at cycle {i} (active vs {other})"
 
 
-@pytest.mark.parametrize("other", ["param_off", "absent", "faulting"])
+@pytest.mark.parametrize("other", ["param_off", "absent", "faulting", "log_faulting"])
 def test_longitudinal_plan_sp_identical_outside_shadow(runs, other):
   a = runs["active"][1]
   b = runs[other][1]
@@ -172,7 +197,7 @@ def test_vtarget_and_source_match_sp_arbitration(runs):
         assert sh.vShadowTarget < sp.vTarget - 0.1   # the shadow wanted less, and the planner ignored it
 
 
-@pytest.mark.parametrize("other", ["param_off", "absent", "faulting"])
+@pytest.mark.parametrize("other", ["param_off", "absent", "faulting", "log_faulting"])
 def test_icbm_outputs_identical(runs, other):
   ta = _icbm_trace([sp for _, sp in runs["active"][1]])
   tb = _icbm_trace([sp for _, sp in runs[other][1]])

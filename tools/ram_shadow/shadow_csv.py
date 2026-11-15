@@ -120,7 +120,39 @@ SCALARS = [
   "floorBlocked", "hysteresisSuppressed", "rateLimited", "wouldConflictSla", "wouldConflictScc",
   "yieldToLowerSource", "driverOverrideActive", "leadFar", "leadLowProb", "timeGapForcedRelease", "inputsClamped",
   "triggerHeldS", "closingThreshold", "rawTrigger",   # v0.2
+  # v0.3 logging: all of these read 0 / none / False on a v0.1 or v0.2 log (logicVersion 0 says so)
+  "logicVersion", "constantsCrc", "episodeId", "episodeAgeS", "episodeEntryReason", "episodePrevState",
+  "lastExitCause", "lastExitState", "vLeadCap", "vTargetWanted", "leadDecelThreshold", "rawConditions",
+  "coastGateMask", "capGateMask", "moveBlockMask", "decelHeldS", "closingHeldS", "predHeldS",
+  "capHoldActive", "capHoldRemainingS", "driverAccelPressCount", "tapStartsAccel", "tapStartsDecel",
+  "tapRunCount", "tapReversalCount", "leadSwitchCount", "leadAgeS", "leadJumpM", "tPolicyNs",
+  "virtualOffsetPendingMph", "offsetDiscardedMph", "forcedReleaseCount", "gapRef", "gapRatio", "cutInHeldS",
 ]
+
+# Bit names of the three v0.3 masks, lowest bit first (None = unused). See the comments in cereal/custom.capnp.
+MASK_BITS = {
+  "rawConditions": ("leadDecel", "closing", "predicted", "cutIn"),
+  "coastGateMask": ("noLead", "timeGap", "leadFaster", "lowProb", "decelUnder", "closingUnder", "predUnder",
+                    "persistence", "driverPause", "belowMinSpeed", "farThreshold"),
+  "capGateMask": ("noLead", "timeGap", "notEnterGap", "cleared", "accelHold", "lostTimer", "egoLimit", "driverLimit"),
+  "moveBlockMask": ("hysteresis", "dwell", "reversal", "firstSetHeld", "coastNoUp", "floor", "yield", None,
+                    "tapGap", "cadence", "accelNotAllowed", "schedFloor"),
+}
+
+
+def decode_masks(row: dict) -> dict:
+  """Named 0/1 columns for the v0.3 bit masks of one CSV row, e.g. {"coastGateMask_persistence": 1, ...}. The CSV
+  itself keeps the integers."""
+  out = {}
+  for col, names in MASK_BITS.items():
+    try:
+      v = int(float(row.get(col) or 0))
+    except (TypeError, ValueError):
+      v = 0
+    for bit, name in enumerate(names):
+      if name:
+        out[f"{col}_{name}"] = (v >> bit) & 1
+  return out
 LEAD_FIELDS = ["present", "dRel", "vRel", "vLead", "aLeadK", "aLeadTau", "modelProb"]
 MODEL_VEL_T = ("0", "1", "2", "4", "6")
 PLAN_T = ("0", "0p5", "1", "2", "2p5")
@@ -136,6 +168,8 @@ def _val(v):
     return int(v)
   if isinstance(v, float):
     return f"{v:.4g}"
+  if isinstance(v, int):
+    return v
   if hasattr(v, "raw") and hasattr(v, "_as_str"):
     return str(v)
   return v

@@ -50,10 +50,57 @@ class Reason(IntEnum):
   cancel = 19
   yieldLowerSource = 20
   error = 21
+  coastCutIn = 22      # v0.3: range collapse relative to the gap being held
+  capHold = 23         # v0.3: idle behind a slower lead because the cap is held out after a driver accel press
+
+
+class ExitCause(IntEnum):
+  """Why the most recent episode (a stay in trafficCap, earlyCoast or restore) ended. Log only. Values match cereal
+  custom.capnp RamShadowLog.ExitCause."""
+  none = 0
+  coastTriggerGoneToCap = 1
+  coastTriggerGoneToRestore = 2
+  capLeadCleared = 3
+  capLeadAbsent = 4
+  capLeadFar = 5
+  capTimeGap = 6
+  capToCoast = 7
+  restoreComplete = 8
+  restoreToCap = 9
+  restoreToCoast = 10
+  driverButton = 11
+  driverGas = 12
+  driverBrake = 13
+  cancel = 14
+  cruiseOff = 15
+  belowMinSpeed = 16
+  standstill = 17
+  shadowOff = 18
+  error = 19
 
 
 ACTIVE_STATES = (State.trafficCap, State.earlyCoast, State.restore)
-COAST_REASONS = (Reason.coastClosing, Reason.coastLeadDecel, Reason.coastPredicted)
+COAST_REASONS = (Reason.coastClosing, Reason.coastLeadDecel, Reason.coastPredicted, Reason.coastCutIn)
+
+# Log-only bit masks (v0.3 logging), documented with the fields in cereal/custom.capnp. No decision reads them.
+RAW_DECEL, RAW_CLOSING, RAW_PREDICTED, RAW_CUT_IN = 1 << 0, 1 << 1, 1 << 2, 1 << 3
+# coastGateMask
+CG_NO_LEAD, CG_TIME_GAP, CG_LEAD_FASTER, CG_LOW_PROB = 1 << 0, 1 << 1, 1 << 2, 1 << 3
+CG_DECEL_UNDER, CG_CLOSING_UNDER, CG_PRED_UNDER, CG_PERSISTENCE = 1 << 4, 1 << 5, 1 << 6, 1 << 7
+CG_DRIVER_PAUSE, CG_BELOW_MIN_SPEED, CG_FAR_THRESHOLD = 1 << 8, 1 << 9, 1 << 10
+# capGateMask
+KG_NO_LEAD, KG_TIME_GAP, KG_NOT_ENTER_GAP, KG_CLEARED = 1 << 0, 1 << 1, 1 << 2, 1 << 3
+KG_ACCEL_HOLD, KG_LOST_TIMER, KG_EGO_LIMIT, KG_DRIVER_LIMIT = 1 << 4, 1 << 5, 1 << 6, 1 << 7
+# moveBlockMask, policy half (the scheduler's bits 8 to 11 are in virtual_press.py)
+MB_HYSTERESIS, MB_DWELL, MB_REVERSAL, MB_FIRST_SET_HELD = 1 << 0, 1 << 1, 1 << 2, 1 << 3
+MB_COAST_NO_UP, MB_FLOOR, MB_YIELD = 1 << 4, 1 << 5, 1 << 6
+
+_EXIT_BY_REASON = {
+  Reason.notRamPlatform: ExitCause.shadowOff, Reason.paramOff: ExitCause.shadowOff, Reason.cruiseOff: ExitCause.cruiseOff,
+  Reason.brakePressed: ExitCause.driverBrake, Reason.cancel: ExitCause.cancel, Reason.driverButton: ExitCause.driverButton,
+  Reason.gasPressed: ExitCause.driverGas, Reason.standstill: ExitCause.standstill,
+  Reason.belowMinSpeed: ExitCause.belowMinSpeed, Reason.restoreComplete: ExitCause.restoreComplete,
+}
 
 
 @dataclass
@@ -126,7 +173,30 @@ class ShadowDecision:
   trigger_held_s: float = 0.     # longest accumulated presence of a raw coast condition (gaps under COAST_TRIGGER_DROPOUT_S bridged)
   raw_trigger: Reason = Reason.none   # first raw coast condition present this cycle, logged even while paused or idle (v0.2)
   gap_ref: float = 0.            # m, largest range to a valid lead over the last CUTIN_WINDOW_S (0 = none); the gap being held
-  cut_in: bool = False           # raw range-collapse condition this cycle (v0.3); not in the log schema yet
+  cut_in: bool = False           # raw range-collapse condition this cycle (v0.3)
+  # ---- log-only outputs (v0.3 logging). Written by the policy, copied to the log by shadow.py, read by nothing else.
+  lead_decel_threshold: float = 0.   # m/s2, positive: the lead-decel threshold in force (near or far)
+  raw_conditions: int = 0            # RAW_* bits: every raw coast condition present this cycle
+  coast_gate_mask: int = 0           # CG_* bits: which coast tests failed or which gate held the policy this cycle
+  cap_gate_mask: int = 0             # KG_* bits: what keeps the cap out or limits its target
+  move_block_mask: int = 0           # MB_* bits: why the target did not move
+  decel_held_s: float = 0.           # accumulated presence of each raw coast condition
+  closing_held_s: float = 0.
+  pred_held_s: float = 0.
+  cutin_held_s: float = 0.
+  v_target_wanted: float = 0.        # what the active state's rule asked for before hysteresis, dwell and reversal hold
+  episode_id: int = 0                # increments on every entry to an active state, modulo 65536
+  episode_age_s: float = 0.          # seconds since that entry; 0 outside an episode
+  episode_entry_reason: Reason = Reason.none
+  episode_prev_state: State = State.disabled
+  last_exit_cause: ExitCause = ExitCause.none
+  last_exit_state: State = State.disabled
+  cap_hold_active: bool = False
+  cap_hold_remaining_s: float = 0.
+  driver_accel_press_count: int = 0
+  lead_switch_count: int = 0
+  lead_age_s: float = 0.
+  lead_jump_m: float = 0.
 
 
 def unit_ms(is_metric: bool) -> float:
@@ -233,6 +303,32 @@ class ShadowPolicy:
     self._accel_hold = False
     self._accel_press_t = -1e9
     self._last_t = None
+    # ---- log-only bookkeeping (v0.3 logging). Written here and in _fill_log, never read by a decision. The three
+    # counters outlive a kill-switch rebuild of the policy through copy_counters().
+    self._now = 0.
+    self._episode_id = 0
+    self._episode_t = 0.
+    self._episode_entry_reason = Reason.none
+    self._episode_prev_state = State.disabled
+    self._last_exit_cause = ExitCause.none
+    self._last_exit_state = State.disabled
+    self._accel_press_count = 0
+    self._lead_switch_count = 0
+    self._lead_event_t = -1e9
+    self._lead_jump_m = 0.
+    self._lead_d_prev = None
+
+  def copy_counters(self, old: "ShadowPolicy") -> None:
+    """Log only: carry the cumulative counters over from the policy this one replaces (shadow switched off and on),
+    so a difference between two log rows stays right across the gap. An episode that was running then ended by the
+    switch-off."""
+    self._episode_id = old._episode_id
+    self._accel_press_count = old._accel_press_count
+    self._lead_switch_count = old._lead_switch_count
+    if old.state in ACTIVE_STATES:
+      self._last_exit_cause, self._last_exit_state = ExitCause.shadowOff, old.state
+    else:
+      self._last_exit_cause, self._last_exit_state = old._last_exit_cause, old._last_exit_state
 
   def _check_time(self, t: float) -> None:
     """Timers are absolute; if the clock jumps backwards (replay of joined routes, clock reset) forget them."""
@@ -256,6 +352,9 @@ class ShadowPolicy:
       self._lead_was_valid = False
       self._accel_hold = False
       self._accel_press_t = -1e9
+      self._episode_t = t
+      self._lead_event_t = -1e9
+      self._lead_d_prev = None
     self._last_t = t
 
   # ----------------------------------------------------------------------------------- helpers
@@ -285,6 +384,21 @@ class ShadowPolicy:
       else:
         d.v_lead_pred2 = d.v_lead_filt
       d.v_flow = min(inp.v_ego, d.v_lead_filt)
+      # Log only: a lead switch is the lead becoming valid, or the range moving LOG_LEAD_JUMP_M more in one cycle
+      # than the relative speed explains (negative jump: closer). The video cut-ins slid over 2 to 3 s without such
+      # a jump, so this counts track hand-overs, not every cut-in.
+      jump = None
+      if not self._lead_was_valid:
+        jump = 0.
+      elif self._lead_d_prev is not None:
+        unexplained = (inp.lead_d_rel - self._lead_d_prev) - inp.lead_v_rel * inp.dt
+        if abs(unexplained) >= C.LOG_LEAD_JUMP_M:
+          jump = unexplained
+      if jump is not None:
+        self._lead_switch_count = (self._lead_switch_count + 1) & 0xFFFF
+        self._lead_event_t = inp.t
+        self._lead_jump_m = jump
+      self._lead_d_prev = inp.lead_d_rel
     else:
       d.v_lead_filt = self._v_lead_filt.x
       d.v_lead_cap = self._v_lead_cap.x
@@ -330,6 +444,7 @@ class ShadowPolicy:
     if self._v_driver_prev > 0. and inp.v_driver >= self._v_driver_prev + 0.5 * unit_ms(inp.is_metric):
       self._accel_hold = True
       self._accel_press_t = inp.t
+      self._accel_press_count = (self._accel_press_count + 1) & 0xFFFF   # log only
     self._v_driver_prev = inp.v_driver
     if self._accel_hold:
       cleared = d.lead_valid and not self._lead_slower_than_driver(inp, d, C.CAP_EXIT_GAP_MPH)
@@ -337,11 +452,28 @@ class ShadowPolicy:
       if cleared or lost or (inp.t - self._accel_press_t) >= C.CAP_ACCEL_HOLD_S:
         self._accel_hold = False
 
+  def _cap_wanted(self, inp: ShadowInputs, d: ShadowDecision) -> bool:
+    """The cap entry test on the lead alone, before the accel hold."""
+    return (d.lead_valid and d.time_gap <= C.CAP_TIME_GAP_MAX_S
+            and self._lead_slower_than_driver(inp, d, C.CAP_ENTER_GAP_MPH))
+
   def _cap_enter(self, inp: ShadowInputs, d: ShadowDecision) -> bool:
     if self._accel_hold:
       return False
-    return (d.lead_valid and d.time_gap <= C.CAP_TIME_GAP_MAX_S
-            and self._lead_slower_than_driver(inp, d, C.CAP_ENTER_GAP_MPH))
+    return self._cap_wanted(inp, d)
+
+  def _cap_gates(self, inp: ShadowInputs, d: ShadowDecision) -> int:
+    """Log only: KG_* bits for the cap tests that fail this cycle."""
+    m = KG_ACCEL_HOLD if self._accel_hold else 0
+    if not d.lead_valid:
+      return m | KG_NO_LEAD
+    if d.time_gap > C.CAP_TIME_GAP_MAX_S:
+      m |= KG_TIME_GAP
+    if not self._lead_slower_than_driver(inp, d, C.CAP_ENTER_GAP_MPH):
+      m |= KG_NOT_ENTER_GAP
+    if not self._lead_slower_than_driver(inp, d, C.CAP_EXIT_GAP_MPH):
+      m |= KG_CLEARED
+    return m
 
   def _cap_stay(self, inp: ShadowInputs, d: ShadowDecision) -> bool:
     return (d.lead_valid and d.time_gap <= C.CAP_TIME_GAP_MAX_S
@@ -352,14 +484,17 @@ class ShadowPolicy:
     range collapse). The closing threshold grows with ego speed because the same 1 m/s of camera-measured closing
     is routine gap regulation at 70 mph and an approaching slowdown at 35 mph."""
     d.closing_threshold = max(C.COAST_CLOSING_MIN_MS, C.COAST_CLOSING_REL * max(inp.v_ego, 0.))
+    # Graded by time gap (v0.3): a lead far ahead must be braking in earnest before the truck lifts for it. Near
+    # leads keep the sensitive threshold; the closing trigger and the outer ceiling are the same at every gap.
+    far = d.time_gap > C.COAST_FAR_TIME_GAP_S
+    decel_min = C.COAST_FAR_LEAD_DECEL_MS2 if far else C.COAST_LEAD_DECEL_MS2
+    d.lead_decel_threshold = decel_min
     if not d.lead_valid or d.time_gap > C.COAST_TIME_GAP_MAX_S:
+      d.coast_gate_mask |= CG_TIME_GAP if d.lead_valid else CG_NO_LEAD
       return False, False, False, False
     # A lead that is still faster than the truck and merely easing off is not a reason to coast: the ego-minus-1
     # clamp would put the target well under the lead's speed (v0.2 review finding 3).
     not_faster = d.v_lead_filt <= inp.v_ego + C.COAST_LEAD_FASTER_MARGIN_MS
-    # Graded by time gap (v0.3): a lead far ahead must be braking in earnest before the truck lifts for it. Near
-    # leads keep the sensitive threshold; the closing trigger and the outer ceiling are the same at every gap.
-    decel_min = C.COAST_FAR_LEAD_DECEL_MS2 if d.time_gap > C.COAST_FAR_TIME_GAP_S else C.COAST_LEAD_DECEL_MS2
     decel = inp.lead_a <= -decel_min and inp.lead_prob >= C.COAST_PROB_MIN and not_faster
     closing = d.closing >= d.closing_threshold
     predicted = (d.v_lead_filt - d.v_lead_pred2) >= C.COAST_PRED_DROP_MS
@@ -371,6 +506,10 @@ class ShadowPolicy:
     cut_in = (C.CUTIN_GAP_RATIO > 0. and d.gap_ref > 0. and inp.lead_d_rel <= C.CUTIN_GAP_RATIO * d.gap_ref
               and d.time_gap <= C.CUTIN_TIME_GAP_MAX_S and d.closing >= C.CUTIN_CLOSING_MIN_MS
               and inp.lead_prob >= C.COAST_PROB_MIN)
+    # log only: which of the tests above failed
+    d.coast_gate_mask |= ((0 if not_faster else CG_LEAD_FASTER) | (CG_LOW_PROB if inp.lead_prob < C.COAST_PROB_MIN else 0)
+                          | (0 if inp.lead_a <= -decel_min else CG_DECEL_UNDER) | (0 if closing else CG_CLOSING_UNDER)
+                          | (0 if predicted else CG_PRED_UNDER) | (CG_FAR_THRESHOLD if far else 0))
     return decel, closing, predicted, cut_in
 
   def _coast_trigger(self, inp: ShadowInputs, d: ShadowDecision) -> tuple[Reason, Reason]:
@@ -391,7 +530,7 @@ class ShadowPolicy:
     for present, reason, held_s, need in ((decel, Reason.coastLeadDecel, held[0], C.COAST_PERSIST_S),
                                           (closing, Reason.coastClosing, held[1], C.COAST_CLOSING_PERSIST_S),
                                           (predicted, Reason.coastPredicted, held[2], C.COAST_PERSIST_S),
-                                          (cut_in, Reason.coastClosing, held[3], C.CUTIN_PERSIST_S)):
+                                          (cut_in, Reason.coastCutIn, held[3], C.CUTIN_PERSIST_S)):
       if present:
         if raw == Reason.none:
           raw = reason
@@ -399,6 +538,12 @@ class ShadowPolicy:
         if held_s >= need:
           gated = reason
           break
+    # log only
+    d.decel_held_s, d.closing_held_s, d.pred_held_s, d.cutin_held_s = held
+    d.raw_conditions = ((RAW_DECEL if decel else 0) | (RAW_CLOSING if closing else 0)
+                        | (RAW_PREDICTED if predicted else 0) | (RAW_CUT_IN if cut_in else 0))
+    if raw != Reason.none and gated == Reason.none:
+      d.coast_gate_mask |= CG_PERSISTENCE
     return raw, gated
 
   def _reversal_blocked(self, inp: ShadowInputs, direction: int) -> bool:
@@ -436,6 +581,7 @@ class ShadowPolicy:
         v_virtual = (to_units(inp.v_cluster, inp.is_metric) + inp.virtual_offset_units) * unit_ms(inp.is_metric)
         self.v_target = min(max(prev, v_virtual), v_new)
         d.rate_limited = True
+        d.move_block_mask |= MB_FIRST_SET_HELD
       else:
         # reference for the direction of this first move: the previous target while it is live, else the driver's
         # set speed, so a first coast or cap target below it counts as a downward move for the reversal dwell
@@ -449,14 +595,19 @@ class ShadowPolicy:
     hyst = _mph(C.CAP_HYST_MPH if hyst_mph is None else hyst_mph)
     if abs(delta) < hyst - 1e-6 and not (self.state == State.restore and v_new >= inp.v_driver - 1e-6):
       d.hysteresis_suppressed = True
+      d.move_block_mask |= MB_HYSTERESIS
       return
     if delta > 0. and not allow_up:
       d.rate_limited = True
+      d.move_block_mask |= MB_COAST_NO_UP
       return
     direction = 1 if delta > 0. else -1
     dwell = C.DWELL_UP_S if delta > 0. else C.DWELL_DOWN_S
-    if (inp.t - self._target_changed_t) < dwell or self._reversal_blocked(inp, direction):
+    in_dwell = (inp.t - self._target_changed_t) < dwell
+    in_reversal = self._reversal_blocked(inp, direction)
+    if in_dwell or in_reversal:
       d.rate_limited = True
+      d.move_block_mask |= (MB_DWELL if in_dwell else 0) | (MB_REVERSAL if in_reversal else 0)
       return
     self._record_move(inp, self.v_target, v_new)
     self.v_target = v_new
@@ -467,13 +618,21 @@ class ShadowPolicy:
     v = min(v, upper)
     if v < lo:
       d.floor_blocked = True
+      d.move_block_mask |= MB_FLOOR
       v = lo
     return v
 
-  def _enter(self, state: State, reason: Reason, t: float) -> None:
+  def _enter(self, state: State, reason: Reason, t: float, cause: ExitCause = ExitCause.none) -> None:
     if self.v_target > 0.:
       self._v_target_prev = self.v_target
       self._v_target_prev_state = self.state
+    # log only: the episode that ends here (if one was running) and the one that starts
+    if self.state in ACTIVE_STATES:
+      self._last_exit_cause, self._last_exit_state = cause, self.state
+    self._episode_id = (self._episode_id + 1) & 0xFFFF
+    self._episode_t = t
+    self._episode_entry_reason = reason
+    self._episode_prev_state = self.state
     self.state, self.reason = state, reason
     self.v_target = 0.
     self._coast_v = None
@@ -486,10 +645,12 @@ class ShadowPolicy:
     d = ShadowDecision()
     d.v_driver_target = inp.v_driver
     self._check_time(inp.t)
+    self._now = inp.t
     self._derive(inp, d)
     engaged = (inp.platform_ok and inp.param_on and inp.cruise_enabled
                and not inp.brake_pressed and not inp.cancel_pressed)   # none of the "disabled" gates below
     self._update_accel_hold(inp, d, engaged)
+    d.cap_gate_mask = self._cap_gates(inp, d)   # log only
 
     # Gates that produce "disabled": the shadow holds no opinion and forgets its offset.
     if not inp.platform_ok:
@@ -523,11 +684,14 @@ class ShadowPolicy:
     button_recent = inp.cruise_button_held or (inp.t - self._button_t) < C.DRIVER_PRESS_HOLDOFF_S
     d.driver_override_active = gas_recent or button_recent
     if button_recent:
+      d.coast_gate_mask |= CG_DRIVER_PAUSE
       return self._set(d, State.pausedOverride, Reason.driverButton, inp.v_driver, allow=False, reset=True)
     if gas_recent:
+      d.coast_gate_mask |= CG_DRIVER_PAUSE
       return self._set(d, State.pausedOverride, Reason.gasPressed, inp.v_driver, allow=False)
 
     if inp.standstill or inp.v_ego < _mph(C.V_MIN_ACTIVE_MPH):
+      d.coast_gate_mask |= CG_BELOW_MIN_SPEED
       # No set-speed authority down here. Keep any offset so the restore can finish once speed returns.
       return self._set(d, State.idle, Reason.standstill if inp.standstill else Reason.belowMinSpeed,
                        inp.v_driver, allow=False, reset=(inp.virtual_offset_units == 0))
@@ -538,25 +702,31 @@ class ShadowPolicy:
       self._closing_last_t = inp.t
     if self._cap_stay(inp, d):
       self._cap_hold_t = inp.t
+    elif self.state == State.trafficCap:
+      d.cap_gate_mask |= KG_LOST_TIMER   # log only
 
-    # ---- transitions
+    # ---- transitions (the ExitCause arguments are log only)
     if coast_reason != Reason.none and self.state != State.earlyCoast:
-      self._enter(State.earlyCoast, coast_reason, inp.t)
+      cause = (ExitCause.capToCoast if self.state == State.trafficCap
+               else ExitCause.restoreToCoast if self.state == State.restore else ExitCause.none)
+      self._enter(State.earlyCoast, coast_reason, inp.t, cause)
     elif self.state == State.earlyCoast:
       if coast_reason != Reason.none:
         self.reason = coast_reason
       elif (inp.t - self._closing_last_t) >= C.COAST_EXIT_HOLD_S:
         if self._cap_enter(inp, d):
-          self._enter(State.trafficCap, Reason.capping, inp.t)
+          self._enter(State.trafficCap, Reason.capping, inp.t, ExitCause.coastTriggerGoneToCap)
         else:
-          self._enter(State.restore, Reason.restoring, inp.t)
+          self._enter(State.restore, Reason.restoring, inp.t, ExitCause.coastTriggerGoneToRestore)
     elif self.state == State.trafficCap:
       cleared = d.lead_valid and not self._lead_slower_than_driver(inp, d, C.CAP_EXIT_GAP_MPH)
       lost = (inp.t - self._cap_hold_t) >= C.LEAD_LOST_HOLD_S
       if cleared or lost:
-        self._enter(State.restore, Reason.restoring, inp.t)
+        cause = (ExitCause.capLeadCleared if cleared else ExitCause.capLeadFar if d.lead_far
+                 else ExitCause.capTimeGap if d.lead_valid else ExitCause.capLeadAbsent)
+        self._enter(State.restore, Reason.restoring, inp.t, cause)
     elif self._cap_enter(inp, d):
-      self._enter(State.trafficCap, Reason.capping, inp.t)
+      self._enter(State.trafficCap, Reason.capping, inp.t, ExitCause.restoreToCap)
     elif self.state == State.restore:
       pass
     elif inp.virtual_offset_units != 0:
@@ -569,7 +739,8 @@ class ShadowPolicy:
       elif d.lead_low_prob:
         self.reason = Reason.leadLowProb
       elif d.lead_valid:
-        self.reason = Reason.leadNotSlower
+        # capHold (v0.3): the lead passes the cap entry test and only the accel hold keeps the cap out
+        self.reason = Reason.capHold if (self._accel_hold and self._cap_wanted(inp, d)) else Reason.leadNotSlower
       else:
         self.reason = Reason.noLead
 
@@ -580,8 +751,12 @@ class ShadowPolicy:
         # tests use; the truck's own speed is only a surge limit (set speed at most CAP_EGO_MARGIN_MPH above it).
         # v0.2 followed the lower of ego and lead: live, a truck held by its set speed never runs above it, so with
         # a hysteresis wider than the margin the target could not move up again (v0.3 recommendations section 5).
-        v_follow = min(d.v_lead_cap + _mph(C.CAP_MARGIN_MPH), inp.v_ego + _mph(C.CAP_EGO_MARGIN_MPH))
+        v_by_lead = d.v_lead_cap + _mph(C.CAP_MARGIN_MPH)
+        v_by_ego = inp.v_ego + _mph(C.CAP_EGO_MARGIN_MPH)
+        v_follow = min(v_by_lead, v_by_ego)
         v_cap = self._floor_clamp(inp, d, v_follow, inp.v_driver)
+        d.v_target_wanted = v_cap
+        d.cap_gate_mask |= (KG_EGO_LIMIT if v_by_ego < v_by_lead else 0) | (KG_DRIVER_LIMIT if v_follow > inp.v_driver else 0)
         self._apply_target(inp, d, v_cap, hyst_mph=C.CAP_TARGET_HYST_MPH)
       elif self.v_target <= 0.:
         self.v_target = self._floor_clamp(inp, d, inp.v_ego + _mph(C.CAP_MARGIN_MPH), inp.v_driver)
@@ -605,7 +780,8 @@ class ShadowPolicy:
       v_lead_floor = min(d.v_lead_filt, d.v_lead_pred2) - _mph(C.COAST_DROP_MPH)
       v_coast = max(self._coast_v, v_lead_floor)
       upper = min(inp.v_driver, inp.v_ego - _mph(C.COAST_BELOW_EGO_MIN_MPH))
-      self._apply_target(inp, d, self._floor_clamp(inp, d, v_coast, upper), allow_up=False)
+      d.v_target_wanted = self._floor_clamp(inp, d, v_coast, upper)
+      self._apply_target(inp, d, d.v_target_wanted, allow_up=False)
       # The hysteresis step must not leave the target above the slowing truck: a coast target at or above the
       # current speed gives the DASM nothing to coast toward, so it follows ego down without a dwell.
       # By design (v0.2 review finding 4): this clamp bypasses the hysteresis and both dwells, so under a hard lead
@@ -628,18 +804,24 @@ class ShadowPolicy:
       # rule (set minus ego under about 6 mph while recovering) and is better than v0.1, which tapped to the coast's
       # own target; the dash is not held where it was.
       v_restore = self._floor_clamp(inp, d, inp.v_ego + _mph(C.RESTORE_MARGIN_MPH), inp.v_driver)
+      d.v_target_wanted = v_restore
       self._apply_target(inp, d, v_restore)
     else:
       return self._set(d, State.idle, self.reason, inp.v_driver, allow=False, reset=(inp.virtual_offset_units == 0))
 
     # In an actuating build the planner's min() would hand ICBM a lower SLA/SCC target instead of ours.
     d.yield_to_lower_source = (not inp.lp_source_is_cruise) and inp.lp_v_target < self.v_target
+    if d.yield_to_lower_source:
+      d.move_block_mask |= MB_YIELD
     reason = Reason.yieldLowerSource if d.yield_to_lower_source else self.reason
     return self._set(d, self.state, reason, self.v_target, allow=not d.yield_to_lower_source)
 
   def _set(self, d: ShadowDecision, state: State, reason: Reason, v_target: float,
            allow: bool = True, reset: bool = False) -> ShadowDecision:
     if state not in ACTIVE_STATES:
+      if self.state in ACTIVE_STATES:   # log only: an episode ends here
+        self._last_exit_cause = _EXIT_BY_REASON.get(reason, ExitCause.none)
+        self._last_exit_state = self.state
       if reset:
         # offset forgotten (disengage, cancel, driver button, restore complete): the shadow's own move history goes
         # with it, so the next active state starts from the driver's set speed, not from a stale coast target
@@ -657,4 +839,21 @@ class ShadowPolicy:
     d.allow_taps = allow and state in ACTIVE_STATES
     d.allow_accel_taps = state != State.earlyCoast
     d.reset_offset = reset
+    self._fill_log(d)
     return d
+
+  def _fill_log(self, d: ShadowDecision) -> None:
+    """Log-only outputs that come from the policy's own state (v0.3 logging). Called once per update, last."""
+    t = self._now
+    d.episode_id = self._episode_id
+    d.episode_age_s = max(0., t - self._episode_t) if d.state in ACTIVE_STATES else 0.
+    d.episode_entry_reason = self._episode_entry_reason
+    d.episode_prev_state = self._episode_prev_state
+    d.last_exit_cause = self._last_exit_cause
+    d.last_exit_state = self._last_exit_state
+    d.cap_hold_active = self._accel_hold
+    d.cap_hold_remaining_s = max(0., C.CAP_ACCEL_HOLD_S - (t - self._accel_press_t)) if self._accel_hold else 0.
+    d.driver_accel_press_count = self._accel_press_count
+    d.lead_switch_count = self._lead_switch_count
+    d.lead_age_s = min(max(0., t - self._lead_event_t), C.LOG_LEAD_AGE_MAX_S)
+    d.lead_jump_m = self._lead_jump_m
