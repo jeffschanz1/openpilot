@@ -840,6 +840,55 @@ class TestCapFollowsLead:
     assert d.v_shadow_target <= first - C.CAP_HYST_MPH * MPH + 1e-6, (first / MPH, d.v_shadow_target / MPH)
 
 
+class TestGradedLeadDecel:
+  """v0.3: beyond COAST_FAR_TIME_GAP_S the lead-decel trigger needs COAST_FAR_LEAD_DECEL_MS2 (recommendations
+  section 7 item 2). The closing trigger and COAST_TIME_GAP_MAX_S are the same at every gap."""
+
+  FAR = dict(lead_d_rel=2.5 * 45 * MPH)     # 2.5 s at 45 mph, 50 m: inside LEAD_MAX_DIST_M
+  NEAR = dict(lead_d_rel=1.5 * 45 * MPH)
+
+  def test_mild_lead_decel_beyond_the_far_gap_does_not_coast(self):
+    _, step = _policy_steps()
+    step(2, 45, 45)
+    a = -(C.COAST_LEAD_DECEL_MS2 + C.COAST_FAR_LEAD_DECEL_MS2) / 2.
+    for _ in range(60):
+      d = step(C.DT_PLANNER, 45, 44, lead_a=a, **self.FAR)
+      assert d.lead_valid and d.time_gap > C.COAST_FAR_TIME_GAP_S
+      assert d.state != State.earlyCoast and d.raw_trigger == Reason.none, d
+
+  def test_the_same_decel_inside_the_far_gap_coasts(self):
+    _, step = _policy_steps()
+    step(2, 45, 45)
+    a = -(C.COAST_LEAD_DECEL_MS2 + C.COAST_FAR_LEAD_DECEL_MS2) / 2.
+    d = step(C.COAST_PERSIST_S + 1.0, 45, 44, lead_a=a, **self.NEAR)
+    assert d.state == State.earlyCoast and d.reason == Reason.coastLeadDecel, d
+
+  def test_hard_lead_decel_beyond_the_far_gap_still_coasts(self):
+    """Drive 1 at 213 s: 41.7 mph, 54 m (2.9 s), the lead braking toward a -3.99 m/s2 stock stop. A hard 2.5 s
+    ceiling on the time gap would have lost this call; the graded threshold keeps it."""
+    _, step = _policy_steps()
+    v = 41.7
+    step(2, v, 50, lead_d_rel=54.)
+    d = step(C.COAST_PERSIST_S + 1.0, v, 40, lead_a=-(C.COAST_FAR_LEAD_DECEL_MS2 + 0.1), lead_d_rel=54.)
+    assert d.time_gap > C.COAST_FAR_TIME_GAP_S
+    assert d.state == State.earlyCoast and d.reason == Reason.coastLeadDecel, d
+
+  def test_far_threshold_applies_exactly_above_the_gap_constant(self):
+    a = -(C.COAST_LEAD_DECEL_MS2 + C.COAST_FAR_LEAD_DECEL_MS2) / 2.
+    for gap_s, expect in ((C.COAST_FAR_TIME_GAP_S - 0.05, Reason.coastLeadDecel), (C.COAST_FAR_TIME_GAP_S + 0.05, Reason.none)):
+      _, step = _policy_steps()
+      step(2, 45, 45)
+      d = step(0.5, 45, 44, lead_a=a, lead_d_rel=gap_s * 45 * MPH)
+      assert d.raw_trigger == expect, (gap_s, d)
+
+  def test_closing_trigger_is_not_graded(self):
+    _, step = _policy_steps()
+    step(2, 45, 45)
+    closing = C.COAST_CLOSING_MIN_MS + 1.0
+    d = step(C.COAST_CLOSING_PERSIST_S + 1.0, 45, 45 - closing / MPH, lead_a=0., **self.FAR)
+    assert d.state == State.earlyCoast and d.reason == Reason.coastClosing, d
+
+
 def test_policy_is_deterministic_and_pure():
   """Two policies fed the same inputs produce identical decisions (no hidden global state)."""
   a, b = ShadowPolicy(), ShadowPolicy()

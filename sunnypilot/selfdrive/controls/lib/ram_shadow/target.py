@@ -307,7 +307,10 @@ class ShadowPolicy:
     # A lead that is still faster than the truck and merely easing off is not a reason to coast: the ego-minus-1
     # clamp would put the target well under the lead's speed (v0.2 review finding 3).
     not_faster = d.v_lead_filt <= inp.v_ego + C.COAST_LEAD_FASTER_MARGIN_MS
-    decel = inp.lead_a <= -C.COAST_LEAD_DECEL_MS2 and inp.lead_prob >= C.COAST_PROB_MIN and not_faster
+    # Graded by time gap (v0.3): a lead far ahead must be braking in earnest before the truck lifts for it. Near
+    # leads keep the sensitive threshold; the closing trigger and the outer ceiling are the same at every gap.
+    decel_min = C.COAST_FAR_LEAD_DECEL_MS2 if d.time_gap > C.COAST_FAR_TIME_GAP_S else C.COAST_LEAD_DECEL_MS2
+    decel = inp.lead_a <= -decel_min and inp.lead_prob >= C.COAST_PROB_MIN and not_faster
     closing = d.closing >= d.closing_threshold
     predicted = (d.v_lead_filt - d.v_lead_pred2) >= C.COAST_PRED_DROP_MS
     return decel, closing, predicted

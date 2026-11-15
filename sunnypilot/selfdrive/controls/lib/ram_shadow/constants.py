@@ -104,6 +104,15 @@ COAST_LEAD_DECEL_MS2 = 0.2      # [batch 2] primary trigger since v0.2 (checked 
                                 # the closing trigger and read -0.3 to -1.2 a second or more before the stock brake onsets.
                                 # Sweep over 79 ACC minutes (results/v0.2/coast_trigger_sweep.md): 0.2 catches 16 of 40 stock
                                 # onsets (v0.1: 15) with 19 false coasts (76); 0.3 reaches precision 0.55 but drops to 12 caught.
+COAST_FAR_TIME_GAP_S = 2.0      # [batch 3] beyond this time gap the lead-decel trigger needs COAST_FAR_LEAD_DECEL_MS2. No true coast
+                                # on batch 3 started above a 2.0 s gap and Jeff's town following gap is about 2.1 s
+                                # (results/following_gap.md), so far-gap blips of aLeadK were false coasts: 15 fewer over 228 ACC
+                                # minutes with no true coast and no catch lost. A boundary with a mechanism, not a wide plateau:
+                                # 2.25 s gives 7 fewer, 2.5 s gives 5, 1.75 s starts losing true coasts (v0.3 recommendations).
+COAST_FAR_LEAD_DECEL_MS2 = 0.5  # [batch 3] the far-gap threshold; flat from 0.5 to 0.8 in the sweep. A hard time-gap ceiling of
+                                # 2.5 s was rejected: it loses the coast ahead of the -3.99 m/s2 stop on drive 1 (41.7 mph, 54 m,
+                                # 2.9 s gap, aLeadK well past 0.5), which this graded rule keeps. COAST_TIME_GAP_MAX_S and the
+                                # closing trigger are unchanged.
 COAST_LEAD_FASTER_MARGIN_MS = 0.5  # [v0.2 review] the lead-decel trigger needs the filtered lead speed at or under ego plus this:
                                 # a faster lead that eases off is not a slowdown, and the ego-minus-1 clamp would otherwise put
                                 # the coast target well under the lead's speed (0 of 45 coast entries on the batch were affected).
