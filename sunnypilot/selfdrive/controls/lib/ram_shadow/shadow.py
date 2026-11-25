@@ -478,6 +478,7 @@ class RamShadowController:
     msg.gapRef = f32(d.gap_ref, 0., 1e4)
     msg.gapRatio = f32(inp.lead_d_rel / d.gap_ref, 0., 1e3) if (d.lead_valid and d.gap_ref > 0.) else 0.
     msg.cutInHeldS = f32(d.cutin_held_s, 0., 1e4)
+    msg.capEntryHeldS = f32(d.cap_entry_held_s, 0., 1e4)   # v0.4
 
   def _fill_log_safe(self, inp: ShadowInputs, d: ShadowDecision, tap: TapOutput, msg) -> None:
     try:

@@ -2,7 +2,7 @@
 Hard constraint 1: the shadow must not change anything that can reach the car.
 
 Runs the real LongitudinalPlanner (upstream planner + LongitudinalPlannerSP) over an identical synthetic
-Ram drive (both phases of planner_harness.Scenario, 55 s) in five configurations and asserts that longitudinalPlan, longitudinalPlanSP (minus the ramShadow
+Ram drive (every phase of planner_harness.Scenario, N_CYCLES_FULL cycles) in five configurations and asserts that longitudinalPlan, longitudinalPlanSP (minus the ramShadow
 sub-struct) and the ICBM outputs computed from longitudinalPlanSP are byte-identical:
 
   A. shadow active (Ram platform, param on)
@@ -23,6 +23,7 @@ from cereal import log, custom
 from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import constants as C
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import shadow as shadow_mod
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import target as T
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.controller import IntelligentCruiseButtonManagement
 
 N_CYCLES = H.N_CYCLES_FULL
@@ -149,6 +150,26 @@ def test_shadow_was_actually_active(runs):
     assert any(r['state'] == 'trafficCap' for r in rows[i_end:i_end + 200]), t_tap
   i2 = max(i for i in hold)
   assert rows[i2]['leadValid'] and rows[i2 + 1]['leadValid']   # phase 2: cleared with the lead still there
+  i1 = max(i for i in hold if i < int(round(20.0 / H.DT)))
+  assert not rows[i1]['leadValid'] and not rows[i1 + 1]['leadValid']   # phase 1: by the lead going away (v0.3 review nit 2)
+  # the cap entry wait (v0.4). No cap in the whole run starts before the entry test has held for CAP_ENTER_PERSIST_S;
+  # the half-second glimpse at 60.0 s passes the entry test on each of its frames (v0.3 capped on the first) and
+  # starts nothing; the lead that stays from 62.0 s is capped on the frame the wait is met.
+  need = C.CAP_ENTER_PERSIST_S - 1e-6
+  n_wait = int(round(C.CAP_ENTER_PERSIST_S / H.DT))
+  entries = [i for i in range(1, len(rows)) if rows[i]['state'] == 'trafficCap' and rows[i - 1]['state'] != 'trafficCap']
+  assert len(entries) >= 4 and all(rows[i]['capEntryHeldS'] >= need for i in entries), entries
+  entry_test = T.KG_NO_LEAD | T.KG_TIME_GAP | T.KG_NOT_ENTER_GAP | T.KG_ACCEL_HOLD
+  i_g0, i_g1, i_stay = (int(round(t / H.DT)) for t in (60.0, 60.5, 62.0))
+  glimpse = rows[i_g0:i_g1]
+  assert all(r['leadValid'] and not (r['capGateMask'] & entry_test) for r in glimpse)
+  assert [round(r['capEntryHeldS'] / H.DT) for r in glimpse] == list(range(1, len(glimpse) + 1))
+  assert rows[i_g1]['capEntryHeldS'] == 0. and not rows[i_g1]['leadValid']
+  i_gone = int(round((57.0 + C.LEAD_LOST_HOLD_S) / H.DT))        # the cap behind the cut-in car has ended by here
+  assert not any(r['state'] == 'trafficCap' for r in rows[i_gone:i_stay + n_wait - 1])
+  i_cap = i_stay + n_wait - 1
+  assert i_cap in entries and rows[i_cap - 1]['capEntryHeldS'] < need
+  assert not (rows[i_cap - 1]['capGateMask'] & entry_test)       # the frame before: the entry test passes, the wait holds
   # the cap's exits and the coast's exits that were reached, as logged
   causes = {r['lastExitCause'] for r in rows}
   assert {'capToCoast', 'driverButton', 'driverGas', 'coastTriggerGoneToRestore', 'coastTriggerGoneToCap', 'restoreToCap'} <= causes, causes

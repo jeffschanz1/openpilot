@@ -127,6 +127,8 @@ SCALARS = [
   "capHoldActive", "capHoldRemainingS", "driverAccelPressCount", "tapStartsAccel", "tapStartsDecel",
   "tapRunCount", "tapReversalCount", "leadSwitchCount", "leadAgeS", "leadJumpM", "tPolicyNs",
   "virtualOffsetPendingMph", "offsetDiscardedMph", "forcedReleaseCount", "gapRef", "gapRatio", "cutInHeldS",
+  # v0.4: read 0 on a v0.3 or older log (logicVersion below 38 says so)
+  "capEntryHeldS",
 ]
 
 # Bit names of the three v0.3 masks, lowest bit first (None = unused). See the comments in cereal/custom.capnp.

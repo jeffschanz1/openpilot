@@ -193,6 +193,7 @@ class ShadowDecision:
   last_exit_state: State = State.disabled
   cap_hold_active: bool = False
   cap_hold_remaining_s: float = 0.
+  cap_entry_held_s: float = 0.       # v0.4: consecutive seconds the cap entry test on the lead has been true
   driver_accel_press_count: int = 0
   lead_switch_count: int = 0
   lead_age_s: float = 0.
@@ -303,6 +304,7 @@ class ShadowPolicy:
     self._engaged_t = None          # start of the current engagement, for CAP_ENGAGE_SETTLE_S (v0.3 review finding 2)
     self._accel_hold = False
     self._accel_press_t = -1e9
+    self._cap_wanted_s = 0.         # consecutive seconds _cap_wanted() has been true, for CAP_ENTER_PERSIST_S (v0.4)
     self._last_t = None
     # ---- log-only bookkeeping (v0.3 logging). Written here and in _fill_log, never read by a decision. The three
     # counters outlive a kill-switch rebuild of the policy through copy_counters().
@@ -356,6 +358,7 @@ class ShadowPolicy:
       self._lead_was_valid = False
       self._accel_hold = False
       self._accel_press_t = -1e9
+      self._cap_wanted_s = 0.
       self._engaged_t = None
       self._episode_t = t
       self._lead_event_t = -1e9
@@ -475,8 +478,24 @@ class ShadowPolicy:
     return (d.lead_valid and d.time_gap <= C.CAP_TIME_GAP_MAX_S
             and self._lead_slower_than_driver(inp, d, C.CAP_ENTER_GAP_MPH))
 
+  def _update_cap_wanted(self, inp: ShadowInputs, d: ShadowDecision) -> None:
+    """Consecutive seconds the cap entry test on the lead has been true (v0.4). Runs once per cycle, engaged or not,
+    and starts over on any cycle the test fails: one frame without a valid lead is a break. Unlike the coast
+    triggers there is no dropout bridge, on purpose: the leads this is for flicker in and out at the edge of range
+    (route 3c in rain), and a real lead that flickers only delays the cap."""
+    if self._cap_wanted(inp, d):
+      self._cap_wanted_s = min(self._cap_wanted_s + inp.dt, C.CAP_ENTER_HELD_MAX_S)
+    else:
+      self._cap_wanted_s = 0.
+    d.cap_entry_held_s = self._cap_wanted_s
+
   def _cap_enter(self, inp: ShadowInputs, d: ShadowDecision) -> bool:
+    """A cap may start: no accel hold, and the entry test on the lead has held for CAP_ENTER_PERSIST_S without a
+    break (v0.4; v0.3 took one frame). Both callers use it, the entry from idle or restore and the hand-over from
+    a coast, where the test has normally been true for seconds already."""
     if self._accel_hold:
+      return False
+    if self._cap_wanted_s < C.CAP_ENTER_PERSIST_S - 1e-9:
       return False
     return self._cap_wanted(inp, d)
 
@@ -670,6 +689,7 @@ class ShadowPolicy:
                and not inp.brake_pressed and not inp.cancel_pressed)   # none of the "disabled" gates below
     self._engaged_now = engaged   # log only
     self._update_accel_hold(inp, d, engaged)
+    self._update_cap_wanted(inp, d)
     d.cap_gate_mask = self._cap_gates(inp, d)   # log only
 
     # Gates that produce "disabled": the shadow holds no opinion and forgets its offset.

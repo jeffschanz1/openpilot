@@ -98,20 +98,24 @@ def _event(service, mono_ns):
   return e
 
 
-N_CYCLES_FULL = 1140   # 57 s: both phases of the Scenario below
+N_CYCLES_FULL = 1320   # 66 s: all three phases of the Scenario below
 
 
 class Scenario:
   """Deterministic synthetic Ram drive. Call step(i) to get the message set for cycle i.
 
   Phase 1, 0 to 20 s (the first 400 cycles, what the pre-drive check and most tests run): a lead that slows and
-  pulls away, a gas dab, one "+" tap at 4 s. Short cap, the cap hold set by the tap and ended by the lead going
-  away, an early coast on lead deceleration, a restore.
+  pulls away, a gas dab, one "+" tap at 4 s. A short first episode (a cap from 2.0 s in v0.3; with the v0.4 entry
+  wait the closing trigger's persistence is met on the same frame at 2.95 s and the coast goes first), the cap hold
+  set by the tap and ended by the lead going away, an early coast on lead deceleration, a restore.
   Phase 2, 20 to 57 s (v0.3 review finding 1, run by test_no_actuation_change.py over N_CYCLES_FULL cycles): a long
   stay in trafficCap behind a lead whose speed rises 5 mph (the in-cap target rule runs and moves the target up), a
   second "+" tap at 34 s that holds the cap out, the lead running up to the set speed (the hold is cleared by
   traffic clearing, not by its time limit), the lead dropping back (the cap re-enters), and at 52 s a cut-in: the
-  range falls from 40 m to 18 m in 1.5 s behind a slower car (the range-collapse trigger starts a coast)."""
+  range falls from 40 m to 18 m in 1.5 s behind a slower car (the range-collapse trigger starts a coast).
+  Phase 3, 57 s on (v0.4, the cap entry wait): the road clears, at 60.0 s a slower car is in view at 58 m for half a
+  second (v0.3 started a cap on its first frame, v0.4 must not), and from 62 s a slower lead stays (the cap starts
+  once the entry test has held for CAP_ENTER_PERSIST_S)."""
 
   def __init__(self, n_cycles=400):
     self.n = n_cycles
@@ -123,6 +127,13 @@ class Scenario:
   def _phase2_lead(t):
     """(present, d_rel, v_lead, a_lead) for t >= 20 s. a_lead is reported as 0 while the lead drops back at 44 s and
     at the cut-in, so that the lead-deceleration trigger stays out and the cap and the range collapse are what act."""
+    if t >= 57.0:
+      # phase 3: nothing, a 0.5 s glimpse of a car 17 mph under the set speed, nothing, then a lead that stays
+      if 60.0 <= t < 60.5:
+        return True, 58., 55. * MPH, 0.
+      if t >= 62.0:
+        return True, 45., 60. * MPH, 0.
+      return False, 0., 0., 0.
     if t < 26.0:
       v = 58.
     elif t < 30.0:
@@ -172,7 +183,7 @@ class Scenario:
     self.v_ego += np.clip(target - self.v_ego, -1.5 * DT, 0.8 * DT)
     gas = 9.0 <= t < 10.0
     button_events = []
-    # driver taps "+" once at t = 4 s (it was at 13 s before v0.3). The cap has been active since about 2 s; the press
+    # driver taps "+" once at t = 4 s (it was at 13 s before v0.3). The shadow has been active since about 3 s; the press
     # pauses the shadow and starts the v0.3 cap hold, so the coast of 6 to 12 s runs during the hold and exits to
     # restore. At 13 s the hold would have kept both the cap and the restore out of the rest of the drive, and with
     # them out of the byte-identity proof.

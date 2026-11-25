@@ -83,6 +83,16 @@ CAP_ENGAGE_SETTLE_S = 0.2       # [batch 1 to 3] set-speed steps in the first 0.
                                 # later (20 more went 0 to the set speed the same way) and one took 0.10 s; the earliest real
                                 # accel tap after an engagement came at 0.25 s. Without the window a resume to 55 mph behind
                                 # a 45 mph lead read as a press and held the cap out for 60 s (v0.3 review finding 2).
+CAP_ENTER_PERSIST_S = 1.0       # [batch 4] a cap may start only after the entry test on the lead (valid, inside the time gap,
+                                # CAP_ENTER_GAP_MPH slower than the set speed) has been true on every cycle for this long. v0.3
+                                # started a cap on one 0.05 s frame of a lead hovering at LEAD_MAX_DIST_M or glimpsed in a lane
+                                # change: route 3c at 442.7 s on video (set speed 72 to 66 three seconds before Jeff signalled
+                                # to pass) and route 42 at 886.7 s (three taps down and three up). Replay over 56 routes
+                                # (docs/v0.4_recommendations.md section 3): cap episodes of 8 s or less on a mostly invalid lead
+                                # 14 to 2, all seven batch 4 events gone, moves 1.62 to 1.52 and reversals 0.67 to 0.57 per ACC
+                                # minute, cap time down 4%, no coast number changed. Flat from 1.0 to 2.0 s; 0.5 s leaves route
+                                # 3c. Staying in a cap and the cap target are unchanged. 0 switches the wait off.
+CAP_ENTER_HELD_MAX_S = 60.0     # the counter behind CAP_ENTER_PERSIST_S (logged as capEntryHeldS) stops counting here.
 DWELL_DOWN_S = 1.0              # [feasibility F.4] "minimum dwell between changes (seconds, not frames)"; drop faster than raise.
 DWELL_UP_S = 3.0                # [feasibility C] a slower restore than drop is the mechanism that reduces the surge.
 REVERSAL_DWELL_UP_S = 6.0       # [drive 2] an upward target move must wait this long after the last downward move, across
@@ -184,8 +194,9 @@ DRIVER_PRESS_HOLDOFF_S = 1.5    # [drive 1] Jeff's own decel runs come at 4 to 5
                                 # above ICBM's 0.4 s re-entry; the resumed target uses the new cluster speed as the driver target.
 
 # --- logging (v0.3) ------------------------------------------------------------------------
-LOGIC_VERSION = 31              # logged as logicVersion: 30 = v0.3.0 (the build before its review, never driven), 31 = v0.3 with
-                                # the review fixes, the first v0.3 on the truck. 0 is what a v0.1 or v0.2 log reads, so it is
+LOGIC_VERSION = 38              # logged as logicVersion: 30 = v0.3.0 (the build before its review, never driven), 31 = v0.3 with
+                                # the review fixes, the first v0.3 on the truck. 38 = v0.4 in the making (cap entry wait only,
+                                # never driven). 0 is what a v0.1 or v0.2 log reads, so it is
                                 # never a valid version. Bump it with every change to the logic or to a constant in this file:
                                 # tests/test_logging.py pins the pair (LOGIC_VERSION, constants CRC) and fails otherwise.
 LOG_LEAD_JUMP_M = 4.0           # [batch 3] a lead switch is logged when the range moves this much more in one cycle than the

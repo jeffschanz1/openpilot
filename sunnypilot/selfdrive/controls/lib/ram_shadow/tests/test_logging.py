@@ -27,8 +27,11 @@ from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.virtual_press import
 
 V02_COMMIT = "ea8bc57"          # ram-shadow-v0.2: RamShadowLog fields 0 to 91
 N_OLD_FIELDS = 92
+V03_COMMIT = "998643906"        # ram-shadow-v0.3: RamShadowLog fields 0 to 126
+N_V03_FIELDS = 127
+V04_FIELDS = ["capEntryHeldS"]  # appended by v0.4, in ordinal order from 127
 N_CYCLES = 400
-PINNED = (31, 0x0522BC68)       # (LOGIC_VERSION, constants CRC) of v0.3 with its review fixes (30, 0x698B5DB6 before them)
+PINNED = (38, 0x2FF85209)       # (LOGIC_VERSION, constants CRC). v0.3 with its review fixes was (31, 0x0522BC68)
 
 
 def _field_table(struct_schema):
@@ -65,7 +68,8 @@ S = custom.RamShadowLog
 fields = {}
 for i, f in enumerate(S.schema.node.struct.fields):
   fields[f.name] = (f.ordinal.explicit if f.ordinal.which() == "explicit" else i, str(f.slot.type.which()), int(f.slot.offset))
-enums = {n: {k: int(v) for k, v in getattr(S, n).schema.enumerants.items()} for n in ("State", "Reason", "Press")}
+enums = {n: {k: int(v) for k, v in getattr(S, n).schema.enumerants.items()}
+         for n in ("State", "Reason", "Press", "ExitCause") if hasattr(S, n)}
 new_bytes = bytes.fromhex(open(sys.argv[1]).read())
 read = []
 for chunk in new_bytes.split(b"\x00SPLIT\x00"):
@@ -79,6 +83,11 @@ for chunk in new_bytes.split(b"\x00SPLIT\x00"):
                  "frame": rs.frame, "vShadowTarget": rs.vShadowTarget, "virtualMph": rs.virtualMph,
                  "triggerHeldS": rs.triggerHeldS, "leadOne_dRel": rs.leadOne.dRel, "lastError": str(rs.lastError),
                  "modelVel": list(rs.modelVel), "enabled": bool(rs.enabled)})
+    for k in ("logicVersion", "episodeId", "rawConditions", "capGateMask", "cutInHeldS", "leadSwitchCount"):   # v0.3 fields
+      if hasattr(rs, k):
+        read[-1][k] = getattr(rs, k)
+    if hasattr(rs, "lastExitCause"):
+      read[-1]["lastExitCause_raw"] = int(rs.lastExitCause.raw)
 old = log.Event.new_message()
 old.logMonoTime = 77
 sp = old.init("longitudinalPlanSP")
@@ -96,16 +105,15 @@ print(json.dumps({"cereal": cereal.__file__, "fields": fields, "enums": enums, "
 '''
 
 
-@pytest.fixture(scope="module")
-def old_schema_run(tmp_path_factory, shadow_rows):
-  """Run OLD_READER under the v0.2 custom.capnp with two v0.3 messages to read: one from the synthetic drive and one
-  carrying the two new Reason enumerants."""
+def _old_schema_run(tmp_path_factory, shadow_rows, commit):
+  """Run OLD_READER under the custom.capnp of an older commit with two messages of this tree to read: one from the
+  synthetic drive and one carrying the two Reason enumerants v0.3 added."""
   if shutil.which("git") is None:
-    pytest.skip("needs git to fetch the v0.2 schema")
+    pytest.skip("needs git to fetch the old schema")
   repo = H.REPO_ROOT
-  old_schema = subprocess.run(["git", "-C", repo, "show", f"{V02_COMMIT}:cereal/custom.capnp"], capture_output=True, text=True)
+  old_schema = subprocess.run(["git", "-C", repo, "show", f"{commit}:cereal/custom.capnp"], capture_output=True, text=True)
   if old_schema.returncode != 0:
-    pytest.skip("v0.2 commit not in this clone")
+    pytest.skip(f"commit {commit} not in this clone")
   tmp = tmp_path_factory.mktemp("old_schema")
   cereal_copy = tmp / "cereal"
   shutil.copytree(os.path.join(repo, "cereal"), cereal_copy, symlinks=False, ignore=shutil.ignore_patterns("gen", "__pycache__"))
@@ -125,6 +133,8 @@ def old_schema_run(tmp_path_factory, shadow_rows):
   rs.tPolicyNs = 2 ** 63
   rs.lastExitCause = "capLeadCleared"
   rs.cutInHeldS = 1.25
+  rs.rawConditions = 0x3F          # v0.4 uses bits 4 and 5 of this v0.3 field
+  rs.capEntryHeldS = 0.75          # v0.4
   (tmp / "new.hex").write_text((raw[pick] + b"\x00SPLIT\x00" + new.to_bytes()).hex())
 
   env = dict(os.environ)
@@ -138,6 +148,16 @@ def old_schema_run(tmp_path_factory, shadow_rows):
   return res, rows[pick]
 
 
+@pytest.fixture(scope="module")
+def old_schema_run(tmp_path_factory, shadow_rows):
+  return _old_schema_run(tmp_path_factory, shadow_rows, V02_COMMIT)
+
+
+@pytest.fixture(scope="module")
+def v03_schema_run(tmp_path_factory, shadow_rows):
+  return _old_schema_run(tmp_path_factory, shadow_rows, V03_COMMIT)
+
+
 def test_schema_is_append_only(old_schema_run):
   """Every v0.2 field keeps its name, ordinal, type and data offset; the new ones follow with contiguous ordinals;
   enumerants are only appended."""
@@ -149,7 +169,7 @@ def test_schema_is_append_only(old_schema_run):
     assert new.get(name) == spec, (name, spec, new.get(name))
   added = sorted((v[0], k) for k, v in new.items() if k not in old)
   assert [o for o, _ in added] == list(range(N_OLD_FIELDS, len(new))), added
-  assert added[0] == (92, "logicVersion") and added[-1] == (126, "cutInHeldS"), (added[0], added[-1])
+  assert added[0] == (92, "logicVersion") and added[N_V03_FIELDS - N_OLD_FIELDS - 1] == (126, "cutInHeldS"), added
   S = custom.RamShadowLog
   for enum_name in ("State", "Reason", "Press"):
     now = _enum_table(getattr(S, enum_name).schema)
@@ -158,6 +178,53 @@ def test_schema_is_append_only(old_schema_run):
     extra = sorted(v for k, v in now.items() if k not in res["enums"][enum_name])
     assert extra == list(range(len(res["enums"][enum_name]), len(now))), (enum_name, extra)
   assert _enum_table(S.Reason.schema)["coastCutIn"] == 22 and _enum_table(S.Reason.schema)["capHold"] == 23
+
+
+def test_v04_schema_only_appends_to_v03(v03_schema_run):
+  """Every v0.3 field keeps its name, ordinal, type and data offset, the v0.4 fields follow from ordinal 127 in the
+  order listed here, and v0.4 adds no enumerant: a v0.3 reader can name every enum value a v0.4 log carries."""
+  res, _ = v03_schema_run
+  old = {k: tuple(v) for k, v in res["fields"].items()}
+  new = _field_table(custom.RamShadowLog.schema)
+  assert len(old) == N_V03_FIELDS and sorted(v[0] for v in old.values()) == list(range(N_V03_FIELDS))
+  for name, spec in old.items():
+    assert new.get(name) == spec, (name, spec, new.get(name))
+  added = sorted((v[0], k) for k, v in new.items() if k not in old)
+  assert added == list(enumerate(V04_FIELDS, N_V03_FIELDS)), added
+  S = custom.RamShadowLog
+  assert set(res["enums"]) == {"State", "Reason", "Press", "ExitCause"}
+  for enum_name, old_enum in res["enums"].items():
+    assert _enum_table(getattr(S, enum_name).schema) == old_enum, enum_name
+
+
+def test_v03_reader_reads_a_v04_message(v03_schema_run):
+  """A reader built from the v0.3 schema gets every v0.3 field of a v0.4 message back unchanged, and str() of its
+  enums works (no new enumerant). rawConditions arrives with the two v0.4 bits set, as a plain number."""
+  res, row = v03_schema_run
+  got = res["read"][0]
+  assert got["enabled"] is True and got["state"] == "earlyCoast" and got["reason"] == row["reason"]
+  for k in ("vEgo", "frame", "vShadowTarget", "virtualMph", "triggerHeldS", "logicVersion", "episodeId", "rawConditions",
+            "capGateMask", "cutInHeldS", "leadSwitchCount"):
+    assert got[k] == pytest.approx(row[k]), k
+  assert got["logicVersion"] == C.LOGIC_VERSION
+  second = res["read"][1]
+  assert second["reason"] == "capHold" and second["rawConditions"] == 0x3F and second["cutInHeldS"] == pytest.approx(1.25)
+  assert second["episodeId"] == 65535 and second["lastExitCause_raw"] == int(ExitCause.capLeadCleared)
+
+
+def test_this_reader_reads_a_v03_message(v03_schema_run):
+  """A message written with the v0.3 schema reads with this one: v0.3 fields intact, every v0.4 field 0, and the
+  extractor's row carries every v0.4 column."""
+  from openpilot.tools.ram_shadow.shadow_csv import COLUMNS, flatten
+  res, _ = v03_schema_run
+  with log.Event.from_bytes(bytes.fromhex(res["old_message_hex"])) as ev:
+    rs = ev.longitudinalPlanSP.ramShadow
+    assert rs.frame == 1234 and str(rs.reason) == "coastLeadDecel" and rs.triggerHeldS == pytest.approx(0.75)
+    d = rs.to_dict()
+    row = flatten(rs, ev.logMonoTime)
+  for name in V04_FIELDS:
+    assert d[name] in (0, 0.0, False), (name, d[name])
+    assert name in COLUMNS and name in row, name
 
 
 def test_python_enums_match_the_schema():
@@ -180,7 +247,7 @@ def test_v02_reader_reads_a_v03_message(old_schema_run):
   assert second["reason_raw"] == 23 and second["state"] == "idle" and second["vEgo"] == pytest.approx(12.5)
 
 
-def test_v03_reader_reads_a_v02_message(old_schema_run):
+def test_this_reader_reads_a_v02_message(old_schema_run):
   """A message written with the v0.2 schema reads with this one: old fields intact, new fields 0 / none / false."""
   res, _ = old_schema_run
   with log.Event.from_bytes(bytes.fromhex(res["old_message_hex"])) as ev:
@@ -247,7 +314,7 @@ def test_new_fields_are_filled_on_the_synthetic_drive(shadow_rows):
       assert b["episodeAgeS"] == 0.
   assert entries >= 3 and rows[-1]["episodeId"] == entries
   causes = {r["lastExitCause"] for r in rows}
-  assert "driverButton" in causes                          # the 4 s "+" tap ended the first cap
+  assert "driverButton" in causes                          # the 4 s "+" tap ended the first episode
   assert "coastTriggerGoneToRestore" in causes             # the coast ended inside the accel hold: no cap
   assert {r["episodeEntryReason"] for r in rows if r["state"] == "earlyCoast"} <= {"coastLeadDecel", "coastClosing",
                                                                                    "coastPredicted", "coastCutIn"}
@@ -459,7 +526,7 @@ class TestEpisodes:
                                        v_driver=sim.w.v_set, lead_present=True, lead_d_rel=sim.w.d_rel,
                                        lead_v_lead=sim.w.v_lead, lead_prob=0.95))
     assert d.episode_id == 1 and d.episode_entry_reason == Reason.capping and d.episode_prev_state in (State.idle, State.disabled)
-    assert d.episode_age_s == pytest.approx(6.0, abs=0.2)
+    assert d.episode_age_s == pytest.approx(6.0 - C.CAP_ENTER_PERSIST_S, abs=0.2)
     assert d.last_exit_cause == ExitCause.none
 
   def test_counters_wrap_instead_of_growing(self):

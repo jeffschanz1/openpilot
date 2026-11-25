@@ -54,7 +54,7 @@ class TestGates:
 class TestTrafficCap:
   def test_cap_holds_margin_above_flow(self):
     sim = steady_follow(70, 50, 35.)
-    r = sim.run_seconds(5)
+    r = sim.run_seconds(5 + C.CAP_ENTER_PERSIST_S)
     assert r["state"] == State.trafficCap and r["reason"] == Reason.capping
     # flow ~50 mph -> target 53, allow 1 unit of ego drift
     assert 52 <= r["target_units"] <= 54
@@ -132,7 +132,7 @@ class TestTrafficCap:
 
   def test_lead_pulls_away_restores_at_bounded_rate(self):
     sim = steady_follow(70, 45, 30.)
-    sim.run_seconds(6)
+    sim.run_seconds(6 + C.CAP_ENTER_PERSIST_S)
     assert sim.trace.last()["virtual"] <= 49
     n0 = len(sim.trace.rows)
     sim.run_seconds(3, lead=False)   # lead gone
@@ -246,6 +246,14 @@ class TestEarlyCoast:
     rows = [r for r in sim.trace.rows if r["state"] == State.earlyCoast]
     targets = [r["target_units"] for r in rows]
     assert targets and all(b <= a for a, b in zip(targets, targets[1:], strict=False))
+
+
+def _lead_seen_before_engaging(sim, v, v_lead):
+  """CAP_ENTER_PERSIST_S of the pinned lead with cruise off, then cruise on: the cap entry wait (v0.4) is already
+  met on the first engaged cycle, so the cap acts before the closing trigger's own persistence, as it did in v0.3."""
+  for _ in range(int(round(C.CAP_ENTER_PERSIST_S / C.DT_PLANNER))):
+    sim.step(1, v_ego=v, v_lead=v_lead, a_lead=0., d_rel=1.5 * v, cruise=False)
+  sim.w.cruise = True
 
 
 def _pinned_follow(sim, v, v_lead, a_lead, seconds):
@@ -717,6 +725,7 @@ class TestFloor:
   def test_target_clamped_at_floor_and_decel_blocked(self):
     # lead at 15 mph, ego held at 28 mph: the coast ramp wants to go under 20 mph but the dash cannot go there
     sim = Sim(World(v_set=45 * MPH, v_ego=28 * MPH, lead=True, v_lead=15 * MPH, d_rel=25.))
+    _lead_seen_before_engaging(sim, 28 * MPH, 15 * MPH)
     _pinned_follow(sim, 28 * MPH, 15 * MPH, 0., 6.0)
     r = sim.trace.last()
     assert r["state"] in (State.earlyCoast, State.trafficCap)
@@ -747,6 +756,7 @@ class TestMetric:
     # 80 km/h flow + 3 mph (4.8 km/h) margin -> about 85 km/h
     assert 83 <= r["target_units"] <= 87
     sim = Sim(World(is_metric=True, v_set=60 / 3.6, v_ego=50 / 3.6, lead=True, v_lead=20 / 3.6, d_rel=20.))
+    _lead_seen_before_engaging(sim, 50 / 3.6, 20 / 3.6)
     _pinned_follow(sim, 50 / 3.6, 20 / 3.6, 0., 8.0)
     r = sim.trace.last()
     assert r["target_units"] == C.V_FLOOR_KPH
@@ -899,6 +909,124 @@ class TestGradedLeadDecel:
     closing = C.COAST_CLOSING_MIN_MS + 1.0
     d = step(C.COAST_CLOSING_PERSIST_S + 1.0, 45, 45 - closing / MPH, lead_a=0., **self.FAR)
     assert d.state == State.earlyCoast and d.reason == Reason.coastClosing, d
+
+
+class TestCapEntryPersistence:
+  """v0.4: a cap may start only after the entry test on the lead has been true for CAP_ENTER_PERSIST_S without a
+  break (docs/v0.4_recommendations.md section 3). Route 3c at 442.7 s: one frame of a slower car at 60 m, three
+  seconds before Jeff signalled to pass it, took the virtual dash from 72 to 66."""
+
+  N = int(round(C.CAP_ENTER_PERSIST_S / C.DT_PLANNER))
+
+  def test_a_glimpse_of_a_slower_lead_does_not_start_a_cap(self):
+    _, step = _policy_steps()
+    step(2.0, 65, 0, lead_present=False)
+    for seconds in (C.DT_PLANNER, 0.5, C.CAP_ENTER_PERSIST_S - C.DT_PLANNER):
+      d = step(seconds, 65, 50)                    # a lead 20 mph under the set speed, well inside every gate
+      assert d.state == State.idle and d.reason == Reason.leadNotSlower and not d.allow_taps, seconds
+      assert abs(d.cap_entry_held_s - seconds) < 1e-6
+      d = step(2.0, 65, 0, lead_present=False)
+      assert d.state == State.idle and d.cap_entry_held_s == 0.
+
+  def test_v03_started_a_cap_on_one_frame(self, monkeypatch):
+    monkeypatch.setattr(C, "CAP_ENTER_PERSIST_S", 0.)
+    _, step = _policy_steps()
+    step(2.0, 65, 0, lead_present=False)
+    assert step(C.DT_PLANNER, 65, 50).state == State.trafficCap
+
+  def test_cap_starts_on_the_cycle_the_wait_is_met(self):
+    policy, step = _policy_steps()
+    step(2.0, 65, 0, lead_present=False)
+    states = [step(C.DT_PLANNER, 52, 50).state for _ in range(self.N + 5)]
+    assert states[:self.N - 1] == [State.idle] * (self.N - 1)
+    assert states[self.N - 1:] == [State.trafficCap] * 6
+    assert policy._cap_wanted_s >= C.CAP_ENTER_PERSIST_S - 1e-9
+
+  def test_one_cycle_without_the_lead_starts_the_wait_over(self):
+    _, step = _policy_steps()
+    step(2.0, 65, 0, lead_present=False)
+    for _ in range(4):                             # a lead that flickers at the edge of range, 0.9 s on and one frame off
+      assert step(C.CAP_ENTER_PERSIST_S - 2 * C.DT_PLANNER, 52, 50).state == State.idle
+      d = step(C.DT_PLANNER, 52, 50, lead_present=False)
+      assert d.cap_entry_held_s == 0. and d.state == State.idle
+    assert step(C.CAP_ENTER_PERSIST_S, 52, 50).state == State.trafficCap
+
+  def test_every_part_of_the_entry_test_counts_as_a_break(self):
+    for broken in (dict(lead_d_rel=C.LEAD_MAX_DIST_M + 1.), dict(lead_prob=C.LEAD_PROB_MIN - 0.1),
+                   dict(lead_d_rel=(C.CAP_TIME_GAP_MAX_S + 0.2) * 20 * MPH, v_ego=20 * MPH)):
+      policy, step = _policy_steps()
+      assert step(0.5, 65, 50).cap_entry_held_s > 0.4
+      d = step(C.DT_PLANNER, 65, 50, **broken)
+      assert d.cap_entry_held_s == 0., broken
+    # the lead's speed coming inside CAP_ENTER_GAP_MPH of the set speed is a break as well (through the 2 s filter)
+    policy, step = _policy_steps()
+    step(0.5, 65, 50)
+    assert step(8.0, 65, 68).cap_entry_held_s == 0.
+
+  def test_a_running_cap_is_not_affected(self):
+    """The wait is for entry only: a lead flicker shorter than LEAD_LOST_HOLD_S inside a cap neither ends the cap
+    nor makes it wait again."""
+    _, step = _policy_steps()
+    assert step(3.0, 50, 50).state == State.trafficCap
+    d = step(0.5, 50, 50, lead_present=False)
+    assert d.state == State.trafficCap and d.cap_entry_held_s == 0.
+    assert step(C.DT_PLANNER, 50, 50).state == State.trafficCap
+
+  def test_hand_over_from_a_coast_is_not_delayed(self):
+    """The entry test has been true for the whole coast, so the coast still exits to the cap on the cycle
+    COAST_EXIT_HOLD_S ends."""
+    _, step = _policy_steps()
+    step(3.0, 52, 50)
+    assert step(1.0, 52, 50, lead_a=-1.0).state == State.earlyCoast
+    seen = [step(C.DT_PLANNER, 52, 50).state for _ in range(int(round(C.COAST_EXIT_HOLD_S / C.DT_PLANNER)) + 2)]
+    assert State.restore not in seen and seen[-1] == State.trafficCap
+
+  def test_a_coast_behind_a_glimpsed_lead_exits_to_restore(self):
+    """The other caller of _cap_enter: a coast whose lead has been back for less than the wait does not hand over
+    to a cap."""
+    policy, step = _policy_steps()
+    step(2.0, 52, 0, lead_present=False)
+    assert step(0.5, 52, 50, lead_a=-1.5).state == State.earlyCoast
+    step(0.3, 52, 0, lead_present=False)           # gone: the wait starts over
+    d = step(C.COAST_EXIT_HOLD_S - 0.3, 52, 50, virtual_offset_units=-2)   # back, the coast trigger is not
+    assert d.state == State.earlyCoast
+    d = step(C.DT_PLANNER, 52, 50, virtual_offset_units=-2)
+    assert d.state == State.restore and d.cap_entry_held_s < C.CAP_ENTER_PERSIST_S
+
+  def test_the_wait_runs_through_a_pause_and_while_disengaged(self):
+    """The counter watches the lead, not the shadow's state: a lead that has been there through a gas dab or before
+    engaging has passed the test, so the cap starts as soon as it is allowed to."""
+    _, step = _policy_steps()
+    d = step(2.0, 52, 50, cruise_enabled=False)
+    assert d.state == State.disabled and d.cap_entry_held_s >= 2.0 - 1e-6
+    assert step(C.DT_PLANNER, 52, 50).state == State.trafficCap
+    _, step = _policy_steps()
+    d = step(2.0, 52, 50, gas_pressed=True)
+    assert d.state == State.pausedOverride
+    assert step(C.PEDAL_RESUME_DELAY_S - C.DT_PLANNER, 52, 50).state == State.pausedOverride
+    assert step(2 * C.DT_PLANNER, 52, 50).state == State.trafficCap
+
+  def test_the_accel_hold_still_keeps_the_cap_out(self):
+    """The capHold reason names the hold, not the wait: it shows from the first frame of a slower lead."""
+    policy, step = _policy_steps(66.)
+    assert step(3.0, 45, 45).state == State.trafficCap
+    new = dict(v_driver=72 * MPH, v_cluster=72 * MPH)
+    step(C.DT_PLANNER, 45, 45, cruise_button_held=True, **new)     # the press pauses the shadow and ends the cap
+    assert policy._accel_hold
+    d = step(5.0, 45, 45, **new)
+    assert d.state == State.idle and d.reason == Reason.capHold and d.cap_entry_held_s >= 5.0
+    d = step(0.5, 45, 0, lead_present=False, **new)                # a flicker shorter than LEAD_LOST_HOLD_S
+    assert policy._accel_hold and d.cap_entry_held_s == 0.
+    d = step(C.DT_PLANNER, 45, 45, **new)
+    assert d.reason == Reason.capHold and d.cap_entry_held_s == C.DT_PLANNER
+
+  def test_counter_saturates_and_is_cleared_by_a_clock_jump(self):
+    policy, step = _policy_steps()
+    d = step(C.CAP_ENTER_HELD_MAX_S + 5., 50, 50)
+    assert d.cap_entry_held_s == C.CAP_ENTER_HELD_MAX_S
+    d = policy.update(ShadowInputs(t=-1000., cruise_enabled=True, v_ego=50 * MPH, v_cluster=70 * MPH, v_driver=70 * MPH,
+                                   lead_present=True, lead_d_rel=30., lead_v_lead=50 * MPH, lead_prob=0.95))
+    assert d.cap_entry_held_s == C.DT_PLANNER and policy._cap_wanted_s == C.DT_PLANNER
 
 
 class TestCapHoldAfterAccelPress:

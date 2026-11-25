@@ -626,6 +626,10 @@ struct RamShadowLog {
   gapRatio @125 :Float32;           # leadOne.dRel / gapRef; the trigger needs it at or under CUTIN_GAP_RATIO; 0 = no valid lead
   cutInHeldS @126 :Float32;         # accumulated presence of the range-collapse condition
 
+  # ---- v0.4 additions (append-only; every field reads 0 on a v0.3 or older log)
+  capEntryHeldS @127 :Float32;      # consecutive seconds the cap entry test on the lead (capGateMask bits 0 to 2 clear) has been
+                                    # true; a cap may start at CAP_ENTER_PERSIST_S. Runs on every row, saturates at 60
+
   # coastGateMask bits: 0 lead not valid, 1 time gap above COAST_TIME_GAP_MAX_S, 2 lead faster than ego plus margin,
   #   3 lead prob below COAST_PROB_MIN, 4 lead decel under its threshold, 5 closing under its threshold,
   #   6 predicted drop under its threshold, 7 a raw condition present but persistence not met,
