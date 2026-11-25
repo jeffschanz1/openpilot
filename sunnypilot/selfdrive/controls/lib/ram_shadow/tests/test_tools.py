@@ -254,3 +254,28 @@ def test_truncated_zstd_frame_is_tolerated(tmp_path):
   # zstandard hands back the partial frame without raising, so the cut surfaces as a capnp truncation; the
   # ZstdError branch in read_log_bytes is a fallback for versions that do raise. Either way it is reported once.
   assert stats["truncated_files"] + stats["truncated_zstd_files"] == 1
+
+
+def test_predrive_check_reaches_every_path_and_reports_it(capsys):
+  """v0.4 review finding 1: the parked pre-drive check has to run the cap, the coast, the restore, a cap entry after
+  the entry wait and both log-only rawConditions bits, say so, and fail when one of them is not reached."""
+  from openpilot.tools.ram_shadow import predrive_check as P
+  assert P.main() == 0
+  out = capsys.readouterr().out
+  assert f"{H.N_CYCLES_FULL} synthetic cycles" in out and "RESULT: OK" in out
+  cov = next(line for line in out.splitlines() if line.startswith("coverage:"))
+  nums = [int(x) for x in __import__("re").findall(r"(?:=|on )(\d+)", cov)]
+  assert len(nums) == 6 and all(n > 0 for n in nums), cov            # cap, coast, restore cycles, cap entries, bit 4, bit 5
+  assert "errorCount=0" in out
+
+  # the judgement itself: everything reached is clean, each missing item is named
+  full = {'trafficCap': 5, 'earlyCoast': 5, 'restore': 5, 'idle': 5}
+  assert P.coverage_failures(full, 1, 1, 1, 1.0) == []
+  for missing in P.REQUIRED_STATES:
+    fails = P.coverage_failures({k: v for k, v in full.items() if k != missing}, 1, 1, 1, 1.0)
+    assert len(fails) == 1 and missing in fails[0]
+  assert "bit 4" in P.coverage_failures(full, 0, 1, 1, 1.0)[0]
+  assert "bit 5" in P.coverage_failures(full, 1, 0, 1, 1.0)[0]
+  assert "entry wait" in P.coverage_failures(full, 1, 1, 0, 1.0)[0]
+  # the first 400 cycles alone (what the check ran before) would now fail: no cap and neither bit in them
+  assert len(P.coverage_failures({'idle': 74, 'earlyCoast': 114, 'pausedOverride': 71, 'restore': 141}, 0, 0, 0, 1.0)) == 4

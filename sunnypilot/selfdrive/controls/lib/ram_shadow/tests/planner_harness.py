@@ -104,7 +104,7 @@ N_CYCLES_FULL = 2000   # 100 s: all three phases of the Scenario below
 class Scenario:
   """Deterministic synthetic Ram drive. Call step(i) to get the message set for cycle i.
 
-  Phase 1, 0 to 20 s (the first 400 cycles, what the pre-drive check and most tests run): a lead that slows and
+  Phase 1, 0 to 20 s (the first 400 cycles, what most tests run; the pre-drive check runs all three phases): a lead that slows and
   pulls away, a gas dab, one "+" tap at 4 s. A short first episode (a cap from 2.0 s in v0.3; with the v0.4 entry
   wait the closing trigger's persistence is met on the same frame at 2.95 s and the coast goes first), the cap hold
   set by the tap and ended by the lead going away, an early coast on lead deceleration, a restore.

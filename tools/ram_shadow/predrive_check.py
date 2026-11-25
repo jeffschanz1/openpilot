@@ -5,9 +5,15 @@ Parked, on-device pre-drive check for the Ram shadow. Run over ssh before the fi
     cd /data/openpilot && PYTHONPATH=/data/openpilot /usr/local/venv/bin/python3 tools/ram_shadow/predrive_check.py
 
 It imports the real planner stack (on the device: real msgq, Params, acados), confirms the running cereal
-schema carries ramShadow, reports the kill-file state, drives LongitudinalPlanner through a 20 s synthetic
-Ram scenario (400 cycles, no CAN, nothing published to the car) and prints the shadow's errorCount,
-computeTimeUs and state histogram. Exit code 0 means all checks passed. Nothing here touches the car.
+schema carries ramShadow, reports the kill-file state, drives LongitudinalPlanner through the 100 s synthetic
+Ram scenario of the safety test (planner_harness.Scenario, all N_CYCLES_FULL = 2000 cycles, no CAN, nothing
+published to the car) and prints the shadow's errorCount, computeTimeUs, state histogram and coverage counts.
+
+The scenario has to reach every path the shadow can take on the road: a traffic cap, an early coast, a restore,
+a cap started after the v0.4 entry wait, and both log-only candidate bits of rawConditions (bit 4 lead speed drop,
+bit 5 tight gap). Until v0.4 review finding 1 the check ran the first 400 cycles only, which under the v0.4 entry
+wait hold no cap and neither bit, so a fault in those lines on the device's Python would have gone unseen. Exit
+code 0 means all checks passed. Nothing here touches the car. About 4 s on a laptop.
 """
 import collections
 import os
@@ -17,6 +23,22 @@ import time
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, REPO_ROOT)
+
+RAW_SPEED_DROP, RAW_TIGHT_GAP = 1 << 4, 1 << 5     # rawConditions bits 4 and 5 (log only, cereal/custom.capnp @103)
+REQUIRED_STATES = ('trafficCap', 'earlyCoast', 'restore')
+
+
+def coverage_failures(states, speed_drop_rows, tight_gap_rows, cap_entries_after_wait, entry_wait_s):
+  """What the synthetic scenario failed to exercise, as a list of messages (empty when everything was reached).
+  Only meaningful with the shadow switched on (no kill file, param on)."""
+  out = [f"shadow never reached {s} on the synthetic scenario" for s in REQUIRED_STATES if not states.get(s)]
+  if not speed_drop_rows:
+    out.append("rawConditions bit 4 (lead speed drop, log only) never set on the synthetic scenario")
+  if not tight_gap_rows:
+    out.append("rawConditions bit 5 (tight gap, log only) never set on the synthetic scenario")
+  if not cap_entries_after_wait:
+    out.append(f"no traffic cap started with the {entry_wait_s:.1f} s entry wait met (capEntryHeldS)")
+  return out
 
 
 def main() -> int:
@@ -58,7 +80,10 @@ def main() -> int:
   states = collections.Counter()
   compute = []
   cycle_us = []
-  for i in range(400):
+  n_cycles = H.N_CYCLES_FULL
+  speed_drop_rows = tight_gap_rows = cap_entries = cap_entries_after_wait = 0
+  prev_state = None
+  for i in range(n_cycles):
     mono, msgs = scen.step(i)
     sm.frame = i
     for s, e in msgs.items():
@@ -75,19 +100,32 @@ def main() -> int:
       except Exception:                    # an enumerant this checkout's schema does not know (v0.3 review nit 6)
         state = str(int(sh.state.raw))
       states[state] += 1
+      raw = int(sh.rawConditions)
+      speed_drop_rows += bool(raw & RAW_SPEED_DROP)
+      tight_gap_rows += bool(raw & RAW_TIGHT_GAP)
+      if state == 'trafficCap' and prev_state != 'trafficCap':
+        cap_entries += 1
+        cap_entries_after_wait += float(sh.capEntryHeldS) >= C.CAP_ENTER_PERSIST_S - 1e-6
+      prev_state = state
       compute.append(int(sh.computeTimeUs))
       err = int(sh.errorCount)
       last = str(sh.lastError)
-  print(f"400 synthetic cycles: states={dict(states)}")
-  print(f"shadow computeTimeUs median={statistics.median(compute):.0f} p99={sorted(compute)[395]} max={max(compute)}")
+  print(f"{n_cycles} synthetic cycles: states={dict(states)}")
+  print(f"coverage: trafficCap={states.get('trafficCap', 0)} earlyCoast={states.get('earlyCoast', 0)} "
+        f"restore={states.get('restore', 0)} cycles; cap entries={cap_entries} ({cap_entries_after_wait} with the "
+        f"{C.CAP_ENTER_PERSIST_S:.1f} s entry wait met); rawConditions bit 4 (speed drop) on {speed_drop_rows} rows, "
+        f"bit 5 (tight gap) on {tight_gap_rows} rows")
+  print(f"shadow computeTimeUs median={statistics.median(compute):.0f} p99={sorted(compute)[int(0.99 * len(compute))]} max={max(compute)}")
   print(f"whole planner cycle us median={statistics.median(cycle_us):.0f} max={max(cycle_us):.0f} (budget 50000)")
   print(f"shadow errorCount={err} lastError={last!r} publish hook errors={planner.ram_shadow_publish_errors}")
   if err:
     failures.append(f"shadow raised {err} times: {last}")
   if planner.ram_shadow_publish_errors:
     failures.append(f"publish hook failed {planner.ram_shadow_publish_errors} times")
-  if planner.ram_shadow is not None and planner.ram_shadow.param_on and not ({'trafficCap', 'earlyCoast'} & set(states)):
-    failures.append("shadow never left idle on the synthetic scenario")
+  if planner.ram_shadow is not None and planner.ram_shadow.param_on:
+    failures.extend(coverage_failures(states, speed_drop_rows, tight_gap_rows, cap_entries_after_wait, C.CAP_ENTER_PERSIST_S))
+  elif planner.ram_shadow is not None:
+    print("shadow is switched off (kill file or param): coverage of the scenario not judged")
   if max(compute) > 20000:
     failures.append(f"shadow compute max {max(compute)} us is too close to the 50 ms planner budget")
 

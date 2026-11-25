@@ -44,8 +44,10 @@ On the device the interpreter with pycapnp is `/usr/local/venv/bin/python3` (wha
     cd /data/openpilot && PYTHONPATH=/data/openpilot /usr/local/venv/bin/python3 tools/ram_shadow/predrive_check.py
 
 Imports the real planner stack on the device, confirms the schema carries `ramShadow`, reports the kill-file
-state, runs the planner through 400 synthetic cycles and prints the shadow's `errorCount` (must be 0),
-`computeTimeUs` and state histogram. Exit code 0 means go. Then, with the truck running but parked, `tmux a`
+state, runs the planner through the 2000 synthetic cycles of the safety test's scenario (100 s of driving, a few
+seconds to run, no CAN) and prints the shadow's `errorCount` (must be 0), `computeTimeUs`, state histogram and a
+coverage line. With the shadow on it fails unless the run reached trafficCap, earlyCoast, restore, a cap started
+with the 1.0 s entry wait met, and both log-only `rawConditions` bits (4 and 5). Exit code 0 means go. Then, with the truck running but parked, `tmux a`
 should show plannerd with no traceback.
 
 ## Reading the log
