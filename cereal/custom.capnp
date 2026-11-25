@@ -601,7 +601,7 @@ struct RamShadowLog {
 
   # driver accel press and the cap hold (v0.3)
   capHoldActive @110 :Bool;         # cap entry is being held off after a driver accel press; false on every disengaged row
-  capHoldRemainingS @111 :Float32;  # seconds until the hold times out (60 s after the LAST press); 0 when not active
+  capHoldRemainingS @111 :Float32;  # seconds until the hold times out (CAP_ACCEL_HOLD_S after the LAST press: 60 s in v0.3, 30 s from v0.4); 0 when not active
   driverAccelPressCount @112 :UInt16;  # cumulative accel presses: vDriver steps up while engaged, steps on consecutive cycles counted once; wraps
 
   # cumulative chatter counters (never reset while plannerd runs; wrap at 65535)

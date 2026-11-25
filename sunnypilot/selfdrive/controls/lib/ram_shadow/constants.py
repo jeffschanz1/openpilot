@@ -68,15 +68,24 @@ CAP_TARGET_HYST_MPH = 4.0       # [batch 3] hysteresis for target moves inside t
                                 # keep CAP_HYST_MPH. Batch 3 (88% highway): the cap spent 40% of ACC time following traffic
                                 # waves at 3.3 moves and 1.4 reversals per ACC minute. Sweep results/v0.3_sweep: 4 gives about
                                 # 2.3 and 1.0 on that batch, 5 gives 2.0 and 0.9. Jeff chose 4 (tighter tracking).
-CAP_ACCEL_HOLD_S = 60.0         # [batch 3] after the driver raises the set speed the cap stays out until traffic has cleared once
+CAP_ACCEL_HOLD_S = 30.0         # [batch 4] 30 s since v0.4, was 60. On v0.3 the hold was mostly started by Jeff engaging at the
+                                # truck's speed and tapping up to his number (12 of 14 holds within 3 s of engaging, 88 of 105
+                                # presses within 5 s), which kept the cap out for a minute behind slower traffic. Replay over
+                                # 56 routes with the entry wait (docs/v0.4_recommendations.md section 4, option B, Jeff's
+                                # choice 2026-11-25): surge coverage 0.78 to 0.82, cap wanted but held out 626 to 395 s, no
+                                # added pull-down right after a press, moves 1.52 to 1.59 and reversals 0.57 to 0.61 per ACC
+                                # minute, coast lines unchanged. The cost: 6 cap entries with a first drop of 10 mph or more
+                                # against 4, and on route 25 (event 24) the cap returns 30 s after the press with a 6 mph
+                                # drop where the 60 s limit gave none. 15 s was rejected (13 mph drop there).
+                                # [batch 3] after the driver raises the set speed the cap stays out until traffic has cleared once
                                 # (lead within CAP_EXIT_GAP_MPH of the set speed, or no lead for LEAD_LOST_HOLD_S) or this long
                                 # has passed. Route 25 at 288 s (video event 24): 1.5 s after Jeff pressed accel 66 to 72 behind
                                 # a 45 mph lead in a releasing jam, the cap tapped the virtual dash 20 mph back down. 21 such
-                                # drops of 5 mph or more in 206 presses over 228 ACC minutes. Jeff chose the latch with a 60 s
-                                # limit over a plain 10 s hold-off (recommendations section 6, option C). Early coast is not
+                                # drops of 5 mph or more in 206 presses over 228 ACC minutes. Jeff chose the latch with a time
+                                # limit (60 s in v0.3) over a plain 10 s hold-off (v0.3 recommendations section 6, option C). Early coast is not
                                 # held. 0 switches the hold off. The limit runs from the LAST press: each further press is a
-                                # new request and re-arms it (replay over 40 routes: 80 holds, median 4.6 s, 9 ran to the
-                                # limit, longest 78.8 s).
+                                # new request and re-arms it (replay over 40 routes at 60 s: 80 holds, median 4.6 s, 9 ran to
+                                # the limit, longest 78.8 s).
 CAP_ENGAGE_SETTLE_S = 0.2       # [batch 1 to 3] set-speed steps in the first 0.2 s of an engagement are not accel presses. On
                                 # the truck the set speed can reach carState after the engaged flag: of 161 engagements on the
                                 # 40 routes, 15 showed the previous value on the first engaged cycle and the new one 0.05 s
@@ -194,9 +203,9 @@ DRIVER_PRESS_HOLDOFF_S = 1.5    # [drive 1] Jeff's own decel runs come at 4 to 5
                                 # above ICBM's 0.4 s re-entry; the resumed target uses the new cluster speed as the driver target.
 
 # --- logging (v0.3) ------------------------------------------------------------------------
-LOGIC_VERSION = 38              # logged as logicVersion: 30 = v0.3.0 (the build before its review, never driven), 31 = v0.3 with
-                                # the review fixes, the first v0.3 on the truck. 38 = v0.4 in the making (cap entry wait only,
-                                # never driven). 0 is what a v0.1 or v0.2 log reads, so it is
+LOGIC_VERSION = 39              # logged as logicVersion: 30 = v0.3.0 (the build before its review, never driven), 31 = v0.3 with
+                                # the review fixes, the first v0.3 on the truck. 38 and 39 = v0.4 in the making (38 the cap entry
+                                # wait, 39 with the 30 s hold limit; never driven). 0 is what a v0.1 or v0.2 log reads, so it is
                                 # never a valid version. Bump it with every change to the logic or to a constant in this file:
                                 # tests/test_logging.py pins the pair (LOGIC_VERSION, constants CRC) and fails otherwise.
 LOG_LEAD_JUMP_M = 4.0           # [batch 3] a lead switch is logged when the range moves this much more in one cycle than the

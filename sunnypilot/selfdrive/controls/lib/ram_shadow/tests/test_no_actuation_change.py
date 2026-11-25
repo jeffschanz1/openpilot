@@ -132,13 +132,13 @@ def test_shadow_was_actually_active(runs):
     if a['state'] == b['state'] == 'trafficCap' and a['episodeId'] == b['episodeId'] and b['vShadowTarget'] > a['vShadowTarget'] + 0.1:
       ups += 1
   assert ups >= 1
-  # the cap hold: set by both "+" taps, the reason logged while it keeps the cap out
-  assert rows[-1]['driverAccelPressCount'] == 2
+  # the cap hold: set by all three "+" taps, the reason logged while it keeps the cap out
+  assert rows[-1]['driverAccelPressCount'] == 3
   hold = [i for i, r in enumerate(rows) if r['capHoldActive']]
   assert len(hold) >= 200 and n_reason['capHold'] >= 20, (len(hold), n_reason)
-  # ... and cleared twice by its two traffic-cleared paths, never by the time limit: after each tap the hold has
-  # ended well inside CAP_ACCEL_HOLD_S and the cap is back afterwards (phase 1 ends it through the lead going away,
-  # phase 2 through the lead coming up to the set speed while still valid)
+  # ... cleared twice by its two traffic-cleared paths: after each of the first two taps the hold has ended well
+  # inside CAP_ACCEL_HOLD_S and the cap is back afterwards (phase 1 ends it through the lead going away, phase 2
+  # through the lead coming up to the set speed while still valid)
   for t_tap in (4.0, 34.0):
     i_tap = int(round(t_tap / H.DT))
     seg = [i for i in hold if i >= i_tap and (i == i_tap or i < i_tap + int(C.CAP_ACCEL_HOLD_S / H.DT))]
@@ -148,8 +148,9 @@ def test_shadow_was_actually_active(runs):
     assert (i_end - i_tap) * H.DT < C.CAP_ACCEL_HOLD_S - 10., (t_tap, i_end)
     assert not rows[i_end]['capHoldActive']
     assert any(r['state'] == 'trafficCap' for r in rows[i_end:i_end + 200]), t_tap
-  i2 = max(i for i in hold)
+  i2 = max(i for i in hold if i < int(round(66.0 / H.DT)))
   assert rows[i2]['leadValid'] and rows[i2 + 1]['leadValid']   # phase 2: cleared with the lead still there
+  hold = [i for i in hold if i < int(round(66.0 / H.DT))]
   i1 = max(i for i in hold if i < int(round(20.0 / H.DT)))
   assert not rows[i1]['leadValid'] and not rows[i1 + 1]['leadValid']   # phase 1: by the lead going away (v0.3 review nit 2)
   # the cap entry wait (v0.4). No cap in the whole run starts before the entry test has held for CAP_ENTER_PERSIST_S;
@@ -170,6 +171,23 @@ def test_shadow_was_actually_active(runs):
   i_cap = i_stay + n_wait - 1
   assert i_cap in entries and rows[i_cap - 1]['capEntryHeldS'] < need
   assert not (rows[i_cap - 1]['capGateMask'] & entry_test)       # the frame before: the entry test passes, the wait holds
+  # ... and once by the time limit (v0.4: 30 s). After the 66 s tap the lead stays valid and more than
+  # CAP_EXIT_GAP_MPH under the set speed on every row, so neither traffic-cleared path can end the hold: it is
+  # active without a break until CAP_ACCEL_HOLD_S after the press (the set speed steps at 66.1 s), the capHold
+  # reason is logged while it keeps the cap out, and the cap is back on the first row after it.
+  i_press = int(round(66.1 / H.DT))
+  i_limit = i_press + int(round(C.CAP_ACCEL_HOLD_S / H.DT))
+  assert i_limit + 20 < len(rows)
+  h3 = [i for i, r in enumerate(rows) if r['capHoldActive'] and i >= i_press]
+  assert h3[0] == i_press and h3 == list(range(i_press, h3[-1] + 1)), (h3[0], h3[-1], len(h3))
+  assert abs(h3[-1] + 1 - i_limit) <= 1, (h3[-1], i_limit)
+  assert all(rows[i]['leadValid'] and not (rows[i]['capGateMask'] & T.KG_CLEARED) for i in range(i_press, i_limit + 2))
+  assert rows[h3[0]]['capHoldRemainingS'] == pytest.approx(C.CAP_ACCEL_HOLD_S, abs=H.DT + 1e-3)
+  assert rows[h3[-1]]['capHoldRemainingS'] <= 2 * H.DT and rows[h3[-1] + 1]['capHoldRemainingS'] == 0.
+  n_held_out = sum(1 for i in h3 if rows[i]['state'] == 'idle' and rows[i]['reason'] == 'capHold')
+  assert n_held_out >= int((C.CAP_ACCEL_HOLD_S - C.DRIVER_PRESS_HOLDOFF_S - 0.5) / H.DT), n_held_out
+  assert rows[h3[-1]]['state'] == 'idle' and rows[h3[-1] + 1]['state'] == 'trafficCap'
+  assert rows[h3[-1] + 1]['capEntryHeldS'] >= C.CAP_ACCEL_HOLD_S - 1.   # the entry wait was met long before: no second wait
   # the cap's exits and the coast's exits that were reached, as logged
   causes = {r['lastExitCause'] for r in rows}
   assert {'capToCoast', 'driverButton', 'driverGas', 'coastTriggerGoneToRestore', 'coastTriggerGoneToCap', 'restoreToCap'} <= causes, causes

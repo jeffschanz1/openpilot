@@ -31,7 +31,7 @@ V03_COMMIT = "998643906"        # ram-shadow-v0.3: RamShadowLog fields 0 to 126
 N_V03_FIELDS = 127
 V04_FIELDS = ["capEntryHeldS"]  # appended by v0.4, in ordinal order from 127
 N_CYCLES = 400
-PINNED = (38, 0x2FF85209)       # (LOGIC_VERSION, constants CRC). v0.3 with its review fixes was (31, 0x0522BC68)
+PINNED = (39, 0x87C3AF3F)       # (LOGIC_VERSION, constants CRC). v0.3 with its review fixes was (31, 0x0522BC68)
 
 
 def _field_table(struct_schema):

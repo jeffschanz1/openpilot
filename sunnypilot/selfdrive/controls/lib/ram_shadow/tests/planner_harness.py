@@ -98,7 +98,7 @@ def _event(service, mono_ns):
   return e
 
 
-N_CYCLES_FULL = 1320   # 66 s: all three phases of the Scenario below
+N_CYCLES_FULL = 2000   # 100 s: all three phases of the Scenario below
 
 
 class Scenario:
@@ -115,7 +115,9 @@ class Scenario:
   range falls from 40 m to 18 m in 1.5 s behind a slower car (the range-collapse trigger starts a coast).
   Phase 3, 57 s on (v0.4, the cap entry wait): the road clears, at 60.0 s a slower car is in view at 58 m for half a
   second (v0.3 started a cap on its first frame, v0.4 must not), and from 62 s a slower lead stays (the cap starts
-  once the entry test has held for CAP_ENTER_PERSIST_S)."""
+  once the entry test has held for CAP_ENTER_PERSIST_S). A third "+" tap at 66 s holds the cap out behind that lead,
+  which neither speeds up nor goes away, so this hold ends by its time limit (CAP_ACCEL_HOLD_S after the press, v0.3
+  review nit 3 of the fix-up review) and the cap comes back at once."""
 
   def __init__(self, n_cycles=400):
     self.n = n_cycles
@@ -189,7 +191,9 @@ class Scenario:
     # them out of the byte-identity proof.
     # second "+" tap at 34 s, inside the long cap of phase 2: pause, then the hold keeps the cap out until the lead
     # has come up to the set speed
-    for t_tap in (4.0, 34.0):
+    # third "+" tap at 66 s, inside the cap of phase 3: the lead stays 13 mph under the set speed, so only the time
+    # limit can end this hold
+    for t_tap in (4.0, 34.0, 66.0):
       if abs(t - t_tap) < DT / 2:
         button_events.append(("accelCruise", True))
       if abs(t - (t_tap + 0.1)) < DT / 2:

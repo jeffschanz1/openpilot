@@ -1071,6 +1071,20 @@ class TestCapHoldAfterAccelPress:
     first = next(x for x in sim.trace.rows[n:] if x["state"] == State.trafficCap)
     assert abs(first["t"] - t_press - 8.0) <= 0.11, first["t"] - t_press
 
+  def test_the_limit_is_thirty_seconds_from_the_press(self):
+    """v0.4 (docs/v0.4_recommendations.md section 4, option B): the limit as shipped, not a patched one. Behind a
+    lead that stays slower the cap is back 30 s after the press, where v0.3 waited 60 s."""
+    assert C.CAP_ACCEL_HOLD_S == 30.0
+    sim, n = self._capped_then_pressed()
+    t_press = sim.policy._accel_press_t
+    sim.run_seconds(C.CAP_ACCEL_HOLD_S - 1.0)
+    assert sim.policy._accel_hold and State.trafficCap not in {r["state"] for r in sim.trace.rows[n:]}
+    assert sim.trace.last()["state"] == State.idle and sim.trace.last()["reason"] == Reason.capHold
+    sim.run_seconds(1.5)
+    first = next(x for x in sim.trace.rows[n:] if x["state"] == State.trafficCap)
+    assert abs(first["t"] - t_press - C.CAP_ACCEL_HOLD_S) <= 0.11, first["t"] - t_press
+    assert not sim.policy._accel_hold
+
   def test_hold_ends_once_the_lead_has_come_up_to_the_set_speed(self):
     sim, n = self._capped_then_pressed()
     sim.run_seconds(3)
@@ -1080,7 +1094,7 @@ class TestCapHoldAfterAccelPress:
     sim.run_seconds(10, a_lead=0., v_lead=72 * MPH)
     assert not sim.policy._accel_hold
     assert State.trafficCap not in {r["state"] for r in sim.trace.rows[n:]}
-    # a new, much slower lead well inside the 60 s limit: the cap is free to act again
+    # a new, much slower lead well inside the time limit: the cap is free to act again
     sim.run_seconds(C.LEAD_LOST_HOLD_S + 0.1, lead=False)
     sim.run_seconds(12, lead=True, v_lead=55 * MPH, d_rel=40., v_ego=57 * MPH)
     assert State.trafficCap in {r["state"] for r in sim.trace.rows[n:]}
