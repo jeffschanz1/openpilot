@@ -79,6 +79,9 @@ log without trouble; it only lacks the two columns. Reading the v0.4 columns:
 - `rawConditions` bits 4 (16, lead speed drop) and 5 (32, tight gap) are candidate triggers that are logged only.
   `rawTrigger`, `triggerHeldS` and every decision follow bits 0 to 3. Use `rawConditions & 15` where a v0.3 script
   tested the field for "any raw trigger". `shadow_csv.decode_masks` names them `speedDropCand` and `tightGapCand`.
+- During the cap entry wait the row reads `state` idle, `reason` `leadNotSlower`, although the lead is slower and the
+  cap is only waiting. `capEntryHeldS` above 0 and under 1.0 marks those rows (v0.4 review nit 5). The counter also
+  runs while ACC is off, against whatever set speed the dash holds, so it can already be 1.0 on the first engaged row.
 - `capHoldActive` is the latch: it stays 1 from the accel press until the hold ends, whether or not a cap was due.
   The time the hold actually kept a cap out is the rows with `reason` `capHold` (batch 4: latch 392 s, effect 185 s).
 - `leadSwitchCount`, `leadAgeS` and `leadJumpM` changed their rule in v0.4 (medians over two 0.5 s windows, and a
