@@ -9,7 +9,7 @@ sub-struct) and the ICBM outputs computed from longitudinalPlanSP are byte-ident
   B. shadow param off
   C. shadow code absent (update_and_fill replaced by a no-op), i.e. the tree before this feature
   D. shadow raising an exception every cycle (fail-safe path)
-  E. the v0.3 logging block raising every cycle (it has its own guard: the decision data of the row must survive)
+  E. the v0.3 and v0.4 logging block raising every cycle (it has its own guard: the decision data of the row must survive)
 
 Native modules missing on the test machine are replaced by stubs (tests/stubs.py); on device the real ones load.
 """
@@ -188,6 +188,21 @@ def test_shadow_was_actually_active(runs):
   assert n_held_out >= int((C.CAP_ACCEL_HOLD_S - C.DRIVER_PRESS_HOLDOFF_S - 0.5) / H.DT), n_held_out
   assert rows[h3[-1]]['state'] == 'idle' and rows[h3[-1] + 1]['state'] == 'trafficCap'
   assert rows[h3[-1] + 1]['capEntryHeldS'] >= C.CAP_ACCEL_HOLD_S - 1.   # the entry wait was met long before: no second wait
+  # the two candidate triggers of v0.4 (rawConditions bits 4 and 5) are computed inside the proof and are log only:
+  # rawTrigger, the persistence it reports and the state only ever follow bits 0 to 3. The lead dropping back at
+  # 44 s sets the speed-drop bit alone for two seconds with the shadow idle; the cut-in at 52 s sets both.
+  n_drop = sum(1 for r in rows if r['rawConditions'] & T.RAW_SPEED_DROP)
+  n_tight = sum(1 for r in rows if r['rawConditions'] & T.RAW_TIGHT_GAP)
+  assert n_drop >= 40 and n_tight >= 8, (n_drop, n_tight)
+  for r in rows:
+    assert (r['rawTrigger'] != 'none') == bool(r['rawConditions'] & T.RAW_TRIGGER_BITS)
+    assert r['rawConditions'] < 64
+  only = [r for r in rows if r['rawConditions'] and not (r['rawConditions'] & T.RAW_TRIGGER_BITS)]
+  assert len(only) >= 30 and all(r['rawTrigger'] == 'none' and r['triggerHeldS'] == 0. for r in only)
+  assert sum(1 for r in only if r['state'] == 'idle' and r['plannedTaps'] == 0 and r['intendedPress'] == 'none') >= 30
+  assert not any(r['state'] == 'earlyCoast' and r['episodeAgeS'] == 0. for r in only)   # none of them starts a coast
+  # the other v0.4 log fields moved: offsets were thrown away and counted, the brake relabel has nothing to do here
+  assert rows[-1]['offsetDiscardCount'] >= 3 and 'driverBrake' not in {r['lastExitCause'] for r in rows}
   # the cap's exits and the coast's exits that were reached, as logged
   causes = {r['lastExitCause'] for r in rows}
   assert {'capToCoast', 'driverButton', 'driverGas', 'coastTriggerGoneToRestore', 'coastTriggerGoneToCap', 'restoreToCap'} <= causes, causes
@@ -225,7 +240,7 @@ def test_faulting_logging_block_keeps_the_decision_data(runs):
     differ = {k for k in a if a[k] != b[k]} - {'monoTime', 'computeTimeUs', 'errorCount', 'lastError'}
     new_fields = differ if new_fields is None else new_fields | differ
     assert b['state'] == a['state'] and b['reason'] == a['reason'], i
-  # only v0.3 logging fields may differ, and the version pair is not among them (it has its own guard)
+  # only v0.3 and v0.4 logging fields may differ, and the version pair is not among them (it has its own guard)
   ordinals = {f.name: n for n, f in enumerate(custom.RamShadowLog.schema.node.struct.fields)}
   assert new_fields and all(ordinals[k] >= 94 for k in new_fields), sorted(new_fields)
   _, _, _, last = _plan_sp_dict_and_bytes(out[-1][1])

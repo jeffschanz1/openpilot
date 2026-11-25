@@ -576,7 +576,8 @@ struct RamShadowLog {
 
   # ---- v0.3 logging additions (append-only; every field reads 0 / none / false on a v0.1 or v0.2 log)
   # version
-  logicVersion @92 :UInt16;         # 0 = v0.1 or v0.2 (tell apart by initData.gitBranch); 30 = v0.3 before its review (never driven), 31 = v0.3
+  logicVersion @92 :UInt16;         # 0 = v0.1 or v0.2 (tell apart by initData.gitBranch); 30 = v0.3 before its review (never driven), 31 = v0.3;
+                                    # 38, 39 = v0.4 in the making (never driven), 40 = v0.4
   constantsCrc @93 :UInt32;         # zlib.crc32 of the sorted "NAME=repr(value)" lines of the numeric constants, computed once
 
   # episodes (an episode is one stay in trafficCap, earlyCoast or restore)
@@ -584,14 +585,19 @@ struct RamShadowLog {
   episodeAgeS @95 :Float32;         # seconds since that entry (row time minus this is the episode start); 0 outside an episode
   episodeEntryReason @96 :Reason;   # reason at entry, latched (reason itself changes during a coast)
   episodePrevState @97 :State;      # policy state the episode was entered from, latched
-  lastExitCause @98 :ExitCause;     # why the most recent episode ended, latched until the next exit
+  lastExitCause @98 :ExitCause;     # why the most recent episode ended, latched until the next exit. From v0.4 a brake press on the
+                                    # exit cycle, or within 0.5 s after an exit logged as cruiseOff or cancel, makes it driverBrake
   lastExitState @99 :State;         # which state that was
 
   # values the decision used
   vLeadCap @100 :Float32;           # lead speed through CAP_LEAD_FILTER_TAU_S; cap enter/exit tests, and the cap target from v0.3
   vTargetWanted @101 :Float32;      # target the active state's rule asked for this cycle, before hysteresis, dwell and reversal hold
   leadDecelThreshold @102 :Float32; # m/s2, positive; the lead-decel threshold in force (graded by time gap from v0.3)
-  rawConditions @103 :UInt8;        # bit0 lead decel, bit1 closing, bit2 predicted drop, bit3 range collapse; before persistence
+  rawConditions @103 :UInt8;        # bit0 lead decel, bit1 closing, bit2 predicted drop, bit3 range collapse; before persistence.
+                                    # v0.4 adds two candidate triggers that are LOGGED ONLY and start nothing: bit4 lead speed drop
+                                    # (filtered lead speed 2.0 m/s under its highest value of the last 1.5 s, same lead, time gap
+                                    # at most 1.5 s), bit5 tight gap (time gap at most 0.9 s with closing at least 1.5 m/s).
+                                    # rawTrigger and triggerHeldS only ever name bits 0 to 3
   coastGateMask @104 :UInt16;       # which coast tests failed or held the policy this cycle, see bits below
   capGateMask @105 :UInt8;          # what kept the cap out, or limits its target, see bits below
   moveBlockMask @106 :UInt16;       # why the target or a tap did not move, see bits below
@@ -611,9 +617,12 @@ struct RamShadowLog {
   tapReversalCount @116 :UInt16;    # consecutive runs in opposite directions (shadow_eval "reversals")
 
   # lead identity
-  leadSwitchCount @117 :UInt16;     # cumulative: lead became valid, or range jumped LOG_LEAD_JUMP_M beyond what vRel explains
-  leadAgeS @118 :Float32;           # seconds since the last such event, saturates at 600
-  leadJumpM @119 :Float32;          # size of the last jump, m; negative = range jumped closer, positive = farther; 0 = lead became valid
+  leadSwitchCount @117 :UInt16;     # cumulative lead switches. v0.3: lead became valid, or the range jumped 4 m in ONE cycle beyond what
+                                    # vRel explains (counts range flicker; 351 in 4 min on route 3c in rain). v0.4: lead came back
+                                    # after 1.5 s without one, or the median range of the last 0.5 s differs from the median of the
+                                    # 0.5 s before by more than max(4 m, 15% of range) beyond what vRel explains
+  leadAgeS @118 :Float32;           # seconds since the last such event, saturates at 600 (v0.4: a range step is seen about 0.3 s late)
+  leadJumpM @119 :Float32;          # size of the last jump, m; negative = range jumped closer, positive = farther; 0 = lead came back
 
   # bookkeeping
   tPolicyNs @120 :UInt64;           # the clock the policy ran on (modelV2 logMonoTime); the sweep cache key
@@ -629,6 +638,8 @@ struct RamShadowLog {
   # ---- v0.4 additions (append-only; every field reads 0 on a v0.3 or older log)
   capEntryHeldS @127 :Float32;      # consecutive seconds the cap entry test on the lead (capGateMask bits 0 to 2 clear) has been
                                     # true; a cap may start at CAP_ENTER_PERSIST_S. Runs on every row, saturates at 60
+  offsetDiscardCount @128 :UInt16;  # cumulative count of non-zero virtual offsets thrown away by a reset (driver button, cancel,
+                                    # disengage, restore complete, shadow switched off); offsetDiscardedMph holds the last one; wraps
 
   # coastGateMask bits: 0 lead not valid, 1 time gap above COAST_TIME_GAP_MAX_S, 2 lead faster than ego plus margin,
   #   3 lead prob below COAST_PROB_MIN, 4 lead decel under its threshold, 5 closing under its threshold,
@@ -636,7 +647,7 @@ struct RamShadowLog {
   #   8 driver pause (gas or button), 9 below V_MIN_ACTIVE_MPH or standstill, 10 far-gap threshold in force (v0.3),
   #   11 lead-switch guard (reserved), 12 to 15 unused. Bits 2 to 6 and 10 are only evaluated when bits 0 and 1 are clear.
   # capGateMask bits: 0 lead not valid, 1 time gap above CAP_TIME_GAP_MAX_S, 2 lead not CAP_ENTER_GAP_MPH slower,
-  #   3 lead not CAP_EXIT_GAP_MPH slower (cleared), 4 accel hold active (v0.3), 5 lost-hold timer running,
+  #   3 lead not CAP_EXIT_GAP_MPH slower (cleared), 4 accel hold active (v0.3; from v0.4 clear on disengaged rows), 5 lost-hold timer running,
   #   6 target limited by ego plus CAP_EGO_MARGIN_MPH (v0.3), 7 target limited by the driver's set speed
   # moveBlockMask bits: 0 hysteresis, 1 dwell, 2 reversal dwell, 3 upward first set held at the virtual dash,
   #   4 upward move refused inside a coast, 5 policy floor clamp, 6 yield to a lower SLA/SCC target,

@@ -10,7 +10,7 @@ to anything that can reach CAN. Every exception is caught, counted and reported 
 Inputs are sanitized before use: non-finite or implausible values are replaced and counted in
 inputsClamped, and every integer written to the message is range-clamped to its capnp type.
 
-The v0.3 logging fields (custom.capnp ordinals 92 and up) are written by their own guarded calls: a fault there is
+The v0.3 and v0.4 logging fields (custom.capnp ordinals 92 and up) are written by their own guarded calls: a fault there is
 counted in errorCount with a "log: " prefix on lastError and leaves the row's decision data as it is.
 """
 import math
@@ -197,6 +197,7 @@ class RamShadowController:
     # v0.3 logging
     self._t_policy_ns = 0
     self._offset_discarded = 0
+    self._offset_discard_count = 0
     try:
       self._constants_crc = constants_crc()
     except Exception:
@@ -220,6 +221,7 @@ class RamShadowController:
   def _reset_runtime_state(self) -> None:
     """Called when the shadow is switched off so a later switch-on starts clean. The cumulative log counters are
     kept (the policy's are copied over, the scheduler's are not touched by reset())."""
+    self._note_discard(self.scheduler.offset_units_pending)   # log only: the switch-off throws the offset away too
     old = self.policy
     self.policy = ShadowPolicy()
     self.policy.copy_counters(old)
@@ -440,11 +442,21 @@ class RamShadowController:
     except Exception as e:
       self._count_error(e, "log: ")
 
+  def _note_discard(self, offset_units) -> None:
+    """Log only: a non-zero virtual offset is being thrown away. The last one is kept for offsetDiscardedMph and
+    counted in offsetDiscardCount (v0.4: the latched value alone could not say when, or whether again)."""
+    try:
+      if offset_units:
+        self._offset_discarded = offset_units
+        self._offset_discard_count = (self._offset_discard_count + 1) & 0xFFFF
+    except Exception:
+      pass
+
   def _fill_log_fields(self, inp: ShadowInputs, d: ShadowDecision, tap: TapOutput, msg) -> None:
-    """The v0.3 logging fields: copies of what the policy and the scheduler already computed, plus two values kept
-    here. Counters are written modulo 65536 so a difference between two rows survives one wrap."""
-    if d.reset_offset and inp.virtual_offset_units != 0:
-      self._offset_discarded = inp.virtual_offset_units
+    """The v0.3 and v0.4 logging fields: copies of what the policy and the scheduler already computed, plus three
+    values kept here. Counters are written modulo 65536 so a difference between two rows survives one wrap."""
+    if d.reset_offset:
+      self._note_discard(inp.virtual_offset_units)
     msg.episodeId = clamp_int(d.episode_id, U16)
     msg.episodeAgeS = f32(d.episode_age_s, 0., 1e6)
     msg.episodeEntryReason = int(d.episode_entry_reason)
@@ -479,6 +491,7 @@ class RamShadowController:
     msg.gapRatio = f32(inp.lead_d_rel / d.gap_ref, 0., 1e3) if (d.lead_valid and d.gap_ref > 0.) else 0.
     msg.cutInHeldS = f32(d.cutin_held_s, 0., 1e4)
     msg.capEntryHeldS = f32(d.cap_entry_held_s, 0., 1e4)   # v0.4
+    msg.offsetDiscardCount = clamp_int(self._offset_discard_count, U16)
 
   def _fill_log_safe(self, inp: ShadowInputs, d: ShadowDecision, tap: TapOutput, msg) -> None:
     try:

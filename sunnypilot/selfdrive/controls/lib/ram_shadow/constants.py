@@ -202,19 +202,48 @@ DRIVER_PRESS_HOLDOFF_S = 1.5    # [drive 1] Jeff's own decel runs come at 4 to 5
                                 # and a 5 s holdoff kept the shadow paused through exactly the situations it is for. Still far
                                 # above ICBM's 0.4 s re-entry; the resumed target uses the new cluster speed as the driver target.
 
-# --- logging (v0.3) ------------------------------------------------------------------------
-LOGIC_VERSION = 39              # logged as logicVersion: 30 = v0.3.0 (the build before its review, never driven), 31 = v0.3 with
+# --- logging (v0.3, v0.4) ------------------------------------------------------------------
+LOGIC_VERSION = 40              # logged as logicVersion: 30 = v0.3.0 (the build before its review, never driven), 31 = v0.3 with
                                 # the review fixes, the first v0.3 on the truck. 38 and 39 = v0.4 in the making (38 the cap entry
-                                # wait, 39 with the 30 s hold limit; never driven). 0 is what a v0.1 or v0.2 log reads, so it is
+                                # wait, 39 with the 30 s hold limit; never driven). 40 = v0.4: both, plus the logging fixes. 0 is what a v0.1 or v0.2 log reads, so it is
                                 # never a valid version. Bump it with every change to the logic or to a constant in this file:
                                 # tests/test_logging.py pins the pair (LOGIC_VERSION, constants CRC) and fails otherwise.
-LOG_LEAD_JUMP_M = 4.0           # [batch 3] a lead switch is logged when the range moves this much more in one cycle than the
-                                # relative speed explains (the threshold the batch 3 analysis used after the fact). Log only.
+LOG_LEAD_JUMP_M = 4.0           # [batch 3, batch 4] smallest range step that is logged as a lead switch, and the one-cycle step
+                                # that starts the speed-drop candidate's window over. v0.3 counted every single cycle whose
+                                # range moved this much more than the relative speed explains: 15.9 per minute of lead time on
+                                # batch 4 and 351 in 4 minutes on route 3c in rain, where the range flickers frame to frame.
+                                # From v0.4 the test is on medians, see LOG_LEAD_WINDOW_S. Log only.
+LOG_LEAD_WINDOW_S = 0.5         # [batch 4] lead switch, v0.4 rule: the median range of the last LOG_LEAD_WINDOW_S against the
+                                # median of the window before it, less what the mean relative speed explains over one window,
+                                # differs by more than max(LOG_LEAD_JUMP_M, LOG_LEAD_JUMP_REL of the range); or the lead comes
+                                # back after LEAD_LOST_HOLD_S without one. One-frame range flicker does not move a median.
+                                # Checked in replay over 56 routes before it was built (results/v0.4_sweep/v0.4_final.md).
+                                # The step is seen about half a window after it happens. Log only.
+LOG_LEAD_JUMP_REL = 0.15        # [batch 4] see LOG_LEAD_WINDOW_S.
+LOG_LEAD_MIN_SAMPLES = 5        # both windows need this many valid-lead samples (half a window at 20 Hz).
+LOG_LEAD_HISTORY_MAX = 64       # hard bound on the two-window buffer (20 samples at 20 Hz) whatever dt is.
 LOG_LEAD_AGE_MAX_S = 600.0      # leadAgeS saturates here.
 LOG_PRESS_MERGE_S = 0.075       # driverAccelPressCount: a set-speed step up on the cycle after another one is the same press
                                 # (vCruise is whole km/h, so a 1 mph press is 1 or 2 km/h and now and then lands over two
                                 # cycles). With this the counter gave 741 on the 40 routes, the number of accel button
                                 # presses in the same logs; the fastest real taps are 0.10 s apart or more. Log only.
+LOG_BRAKE_EXIT_S = 0.5          # [batch 4] lastExitCause: a brake press on the cycle an episode ends, or within this long after an
+                                # exit logged as cruiseOff or cancel, makes the cause driverBrake. On the truck a brake that ends
+                                # a coast arrives as cruise off, the brake switch or cancel, whichever is first. Log only: the
+                                # gates keep their order.
+# Candidate coast triggers, v0.4: computed and logged as rawConditions bits 4 and 5, read by no decision. They are the
+# two settings of docs/v0.4_recommendations.md section 5 that came closest to free in replay; neither is acted on
+# until the truck has logged them at 20 Hz for about 30 scoreable onsets.
+LOG_VDROP_MS = 2.0              # bit 4, lead speed drop: the lead's filtered speed is this far under its highest value of the
+LOG_VDROP_WINDOW_S = 1.5        # last LOG_VDROP_WINDOW_S, the same lead for the whole window (it starts over on a one-cycle
+LOG_VDROP_TIME_GAP_S = 1.5      # range step of LOG_LEAD_JUMP_M or when the lead was gone for more than LOG_VDROP_LEAD_GAP_S),
+LOG_VDROP_LEAD_GAP_S = 0.15     # at a time gap of at most LOG_VDROP_TIME_GAP_S, with at least LOG_VDROP_MIN_SAMPLES samples,
+LOG_VDROP_MIN_SAMPLES = 5       # lead probability at least COAST_PROB_MIN and the lead not faster than the truck (the
+LOG_VDROP_HISTORY_MAX = 64      # lead-decel trigger's own margin). The buffer holds 31 samples at 20 Hz; this bounds it.
+LOG_TIGHT_TIME_GAP_S = 0.9      # bit 5, tight gap: time gap at or under this with the filtered closing speed at or above
+LOG_TIGHT_CLOSING_MS = 1.5      # LOG_TIGHT_CLOSING_MS, lead probability at least COAST_PROB_MIN. Route 36 at 304 s (the hardest
+                                # stock brake of batch 4, -2.47 m/s2 at a 0.8 s gap, lead decel never under -0.12) is the event
+                                # both are for.
 LOG_TAP_RUN_GAP_S = 1.0         # tap starts in one direction less than this apart are one run (one set-speed move), the rule
                                 # tools/analysis/shadow_eval.py uses for moves and reversals per ACC minute. Log only.
 

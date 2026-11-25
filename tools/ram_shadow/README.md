@@ -1,11 +1,15 @@
 # Ram 1500 passive longitudinal shadow (v0, log only)
 
-Branch `ram-shadow-v0.3` (local only until Jeff approves a push to `github.com/jeffschanz1/openpilot`; v0.2 and v0.1
-are the pushed `ram-shadow-v0.2` and `ram-shadow-v0.1`) on top of sunnypilot release-mici v2026.002.002. Install on
-the comma with `installer.comma.ai/jeffschanz1/ram-shadow-v0.3` once pushed (v0.2: `.../ram-shadow-v0.2`). v0.3 makes
-the cap target follow the lead's 2 s filtered speed with its own 4 mph hysteresis, grades the lead-deceleration
-threshold by time gap, keeps the cap out after a driver accel press until traffic clears (60 s after the last press
-at most), adds a range-collapse (cut-in) coast trigger, and appends 35 log fields (`logicVersion` 31).
+Branch `ram-shadow-v0.4` (local only until Jeff approves a push to `github.com/jeffschanz1/openpilot`; v0.3, v0.2 and
+v0.1 are the pushed `ram-shadow-v0.3`, `ram-shadow-v0.2` and `ram-shadow-v0.1`) on top of sunnypilot release-mici
+v2026.002.002. Install on the comma with `installer.comma.ai/jeffschanz1/ram-shadow-v0.4` once pushed (v0.3:
+`.../ram-shadow-v0.3`). v0.3 made the cap target follow the lead's 2 s filtered speed with its own 4 mph hysteresis,
+graded the lead-deceleration threshold by time gap, kept the cap out after a driver accel press until traffic clears,
+added a range-collapse (cut-in) coast trigger, and appended 35 log fields. v0.4 (`logicVersion` 40) starts a cap only
+after its entry test on the lead has held for 1.0 s without a break (`capEntryHeldS`), shortens the cap hold's time
+limit from 60 s to 30 s after the last press, and fixes the log: two candidate coast triggers are logged and act on
+nothing (`rawConditions` bits 4 and 5), `leadSwitchCount` no longer counts range flicker, a brake that ends an episode
+is logged as `driverBrake`, and discarded offsets are counted (`offsetDiscardCount`).
 The shadow computes what a
 cruise-button traffic cap and early coast would do and writes it to `longitudinalPlanSP.ramShadow`
 every planner cycle (20 Hz in rlog, 2 Hz in qlog). It sends nothing to the truck.
@@ -65,7 +69,21 @@ or `rawTrigger` is one of the two new values, so its extractor and every `tools/
 first such row. Nothing on the comma is affected (the device loads the branch's own `custom.capnp`). From v0.3 on
 `shadow_csv.flatten` writes the raw number of an enum value its schema does not know instead of raising, so a v0.3
 checkout reading a later log keeps every row; a number in the `state`, `reason`, `rawTrigger` or `lastExitCause`
-column means "newer than this checkout". `logicVersion` is 0 on v0.1 and v0.2 logs and 31 on v0.3.
+column means "newer than this checkout". `logicVersion` is 0 on v0.1 and v0.2 logs, 31 on v0.3 and 40 on v0.4.
+
+v0.4 appends two fields (`capEntryHeldS`, `offsetDiscardCount`) and no enum value, so a v0.3 checkout reads a v0.4
+log without trouble; it only lacks the two columns. Reading the v0.4 columns:
+
+- `rawConditions` bits 4 (16, lead speed drop) and 5 (32, tight gap) are candidate triggers that are logged only.
+  `rawTrigger`, `triggerHeldS` and every decision follow bits 0 to 3. Use `rawConditions & 15` where a v0.3 script
+  tested the field for "any raw trigger". `shadow_csv.decode_masks` names them `speedDropCand` and `tightGapCand`.
+- `capHoldActive` is the latch: it stays 1 from the accel press until the hold ends, whether or not a cap was due.
+  The time the hold actually kept a cap out is the rows with `reason` `capHold` (batch 4: latch 392 s, effect 185 s).
+- `leadSwitchCount`, `leadAgeS` and `leadJumpM` changed their rule in v0.4 (medians over two 0.5 s windows, and a
+  lead counts as new only after 1.5 s without one). Do not compare the counts across `logicVersion` 31 and 40.
+- `lastExitCause` is `driverBrake` from v0.4 when the brake is pressed on the exit cycle or within 0.5 s after an
+  exit logged as `cruiseOff` or `cancel`; v0.3 logged whichever signal arrived first.
+- `capGateMask` bit 4 (accel hold) is clear on disengaged rows from v0.4, like `capHoldActive`.
 
 Schema caveat: `ramShadow` is field `@8` of this fork's `LongitudinalPlanSP`. If upstream sunnypilot later
 adds its own `@8`, logs from that branch would decode here as nonsense and this fork's logs would decode

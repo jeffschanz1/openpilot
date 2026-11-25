@@ -23,7 +23,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.tests import stubs
 STUBS = stubs.install_if_needed(REPO_ROOT)
 
 from cereal import log, custom
-from openpilot.tools.ram_shadow.shadow_csv import iter_events, flatten, COLUMNS
+from openpilot.tools.ram_shadow.shadow_csv import iter_events, flatten, COLUMNS, _enum
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.shadow import RamShadowController
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import constants as C
 
@@ -138,9 +138,9 @@ def replay(paths, force_platform: bool, out_csv: str, fingerprint_override: str 
             if out_csv:
               w.writerow(flatten(rs, ev.logMonoTime, t0))
             n_rows += 1
-            stats["state:" + str(rs.state)] += 1
+            stats["state:" + _enum(rs.state)] += 1
             if rs.intendedPress != "none":
-              stats["press:" + str(rs.intendedPress)] += 1
+              stats["press:" + _enum(rs.intendedPress)] += 1
             if rs.errorCount and stats["errors"] != rs.errorCount:
               stats["errors"] = rs.errorCount
         elif which == "longitudinalPlan":

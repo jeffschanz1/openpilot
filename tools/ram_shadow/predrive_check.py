@@ -70,7 +70,11 @@ def main() -> int:
     cycle_us.append((time.perf_counter() - c0) * 1e6)
     with log.Event.from_bytes(dict(pm.sent)['longitudinalPlanSP']) as ev:
       sh = ev.longitudinalPlanSP.ramShadow
-      states[str(sh.state)] += 1
+      try:
+        state = str(sh.state)
+      except Exception:                    # an enumerant this checkout's schema does not know (v0.3 review nit 6)
+        state = str(int(sh.state.raw))
+      states[state] += 1
       compute.append(int(sh.computeTimeUs))
       err = int(sh.errorCount)
       last = str(sh.lastError)

@@ -1,5 +1,5 @@
 """
-v0.3 logging fields (custom.capnp RamShadowLog ordinals 92 and up).
+v0.3 and v0.4 logging fields (custom.capnp RamShadowLog ordinals 92 and up).
 
 Three things are checked: the schema change is append-only and both directions of old/new reading work (a
 subprocess loads the v0.2 schema, the check the v0.2 review made by hand); the new fields are filled with what the
@@ -29,9 +29,9 @@ V02_COMMIT = "ea8bc57"          # ram-shadow-v0.2: RamShadowLog fields 0 to 91
 N_OLD_FIELDS = 92
 V03_COMMIT = "998643906"        # ram-shadow-v0.3: RamShadowLog fields 0 to 126
 N_V03_FIELDS = 127
-V04_FIELDS = ["capEntryHeldS"]  # appended by v0.4, in ordinal order from 127
+V04_FIELDS = ["capEntryHeldS", "offsetDiscardCount"]  # appended by v0.4, in ordinal order from 127
 N_CYCLES = 400
-PINNED = (39, 0x87C3AF3F)       # (LOGIC_VERSION, constants CRC). v0.3 with its review fixes was (31, 0x0522BC68)
+PINNED = (40, 0x2342F4FD)       # (LOGIC_VERSION, constants CRC) of v0.4. v0.3 with its review fixes was (31, 0x0522BC68)
 
 
 def _field_table(struct_schema):
@@ -271,6 +271,9 @@ def test_this_reader_reads_a_v02_message(old_schema_run):
       assert name in COLUMNS and name in row, name
   assert row["logicVersion"] == 0 and row["lastExitCause"] == "none" and row["episodeEntryReason"] == "none"
   assert set(decode_masks(row).values()) == {0}
+  assert {"rawConditions_speedDropCand", "rawConditions_tightGapCand"} <= set(decode_masks(row))
+  assert decode_masks({"rawConditions": "48"})["rawConditions_speedDropCand"] == 1
+  assert decode_masks({"rawConditions": "32"})["rawConditions_tightGapCand"] == 1
 
 
 # ------------------------------------------------------------------------------------------ version
@@ -325,7 +328,16 @@ def test_new_fields_are_filled_on_the_synthetic_drive(shadow_rows):
   assert held and held[0]["capHoldRemainingS"] == pytest.approx(C.CAP_ACCEL_HOLD_S, abs=0.11)
   assert all(r["capGateMask"] & T.KG_ACCEL_HOLD for r in held) and not any(r["state"] == "trafficCap" for r in held)
   assert any(r["reason"] == "capHold" for r in held)
-  assert any(r["offsetDiscardedMph"] < 0 for r in rows)    # the press threw the cap's negative offset away
+  assert any(r["offsetDiscardedMph"] < 0 for r in rows)    # the press threw the shadow's negative offset away
+  # ... and every such discard is counted once, on the row that carries it (v0.4)
+  steps = [i for i in range(1, len(rows)) if rows[i]["offsetDiscardCount"] != rows[i - 1]["offsetDiscardCount"]]
+  assert steps and rows[0]["offsetDiscardCount"] == 0 and rows[-1]["offsetDiscardCount"] == len(steps)
+  for i in steps:
+    assert rows[i]["offsetDiscardCount"] == rows[i - 1]["offsetDiscardCount"] + 1
+    assert rows[i]["virtualOffsetPendingMph"] != 0 and rows[i]["offsetDiscardedMph"] == rows[i]["virtualOffsetPendingMph"]
+    assert rows[i]["virtualOffsetMph"] == 0
+  # the cap entry counter runs on every row and no cap starts before it reaches the wait (v0.4)
+  assert all(0. <= r["capEntryHeldS"] <= C.CAP_ENTER_HELD_MAX_S for r in rows) and max(r["capEntryHeldS"] for r in rows) > 5.
 
   # values the decision used
   for r in rows:
@@ -335,7 +347,7 @@ def test_new_fields_are_filled_on_the_synthetic_drive(shadow_rows):
       assert r["vTargetWanted"] > 0.
     assert r["leadDecelThreshold"] in (pytest.approx(C.COAST_LEAD_DECEL_MS2), pytest.approx(C.COAST_FAR_LEAD_DECEL_MS2))
     assert r["decelHeldS"] >= 0. and r["closingHeldS"] >= 0. and r["predHeldS"] >= 0. and r["cutInHeldS"] >= 0.
-    assert bool(r["rawConditions"]) == (r["rawTrigger"] != "none")
+    assert bool(r["rawConditions"] & T.RAW_TRIGGER_BITS) == (r["rawTrigger"] != "none")   # bits 4, 5: v0.4 candidates
   assert any(r["rawConditions"] & T.RAW_DECEL for r in rows)
   assert any(r["coastGateMask"] & T.CG_DRIVER_PAUSE for r in rows if r["state"] == "pausedOverride")
   assert all(r["coastGateMask"] & T.CG_NO_LEAD for r in rows if not r["leadValid"] and r["state"] != "disabled")
@@ -399,7 +411,12 @@ def test_counters_survive_the_kill_switch(tmp_path):
   assert sim.policy.state == State.trafficCap
   eid, taps, switches = sim.policy._episode_id, sim.sched.tap_starts_decel, sim.policy._lead_switch_count
   assert eid >= 1 and taps > 5 and switches >= 1
+  offset = sim.sched.offset_units_pending
+  assert offset < 0 and ctrl._offset_discard_count == 0
   ctrl._reset_runtime_state()
+  assert ctrl._offset_discard_count == 1 and ctrl._offset_discarded == offset   # the switch-off threw the offset away (v0.4)
+  ctrl._reset_runtime_state()
+  assert ctrl._offset_discard_count == 1                                         # nothing left to throw away
   assert ctrl.policy is not sim.policy
   assert ctrl.policy._episode_id == eid and ctrl.policy._lead_switch_count == switches
   assert (ctrl.policy._last_exit_cause, ctrl.policy._last_exit_state) == (ExitCause.shadowOff, State.trafficCap)
@@ -537,17 +554,134 @@ class TestEpisodes:
 
 
 class TestLeadIdentity:
-  def test_jump_and_revalidation_are_counted(self):
+  """leadSwitchCount, leadAgeS, leadJumpM under the v0.4 rule (medians over two 0.5 s windows). Log only."""
+
+  @staticmethod
+  def _steady():
     sim = Sim(World(v_set=70 * MPH, v_ego=60 * MPH, lead=True, v_lead=60 * MPH, d_rel=40.))
-    sim.run_seconds(3)
-    assert sim.policy._lead_switch_count == 1 and sim.policy._lead_jump_m == 0.     # the lead became valid
-    sim.step(1, d_rel=28.)                                                           # 12 m closer in one cycle
-    assert sim.policy._lead_switch_count == 2 and -16. < sim.policy._lead_jump_m < -10.
-    sim.run_seconds(2)
-    assert sim.policy._lead_switch_count == 2                                        # ordinary gap changes do not count
-    sim.run_seconds(0.2, lead=False)
-    sim.step(1, lead=True)
-    assert sim.policy._lead_switch_count == 3 and sim.policy._lead_jump_m == 0.
+    for _ in range(60):
+      sim.step(1, v_ego=60 * MPH, d_rel=40.)
+    assert sim.policy._lead_switch_count == 1 and sim.policy._lead_jump_m == 0.     # the first lead "came back"
+    return sim
+
+  def test_a_range_step_is_counted_once_about_half_a_window_later(self):
+    sim = self._steady()
+    counts = []
+    for _ in range(40):                                                              # 12 m closer and staying there
+      sim.step(1, v_ego=60 * MPH, d_rel=28.)
+      counts.append(sim.policy._lead_switch_count)
+    assert counts[0] == 1 and counts[-1] == 2                                        # not on the frame, and once
+    assert 4 <= counts.index(2) <= 7                                                 # when the recent median has moved
+    assert -13. < sim.policy._lead_jump_m < -11.
+
+  def test_frame_to_frame_range_flicker_is_not_a_switch(self):
+    """Route 3c in rain: the range of one lead flickers by several metres from frame to frame. v0.3 counted 351
+    switches in 4 minutes there."""
+    sim = self._steady()
+    for i in range(200):
+      sim.step(1, v_ego=60 * MPH, d_rel=40. + (9. if i % 4 == 0 else 0.))            # every fourth frame 9 m off
+    assert sim.policy._lead_switch_count == 1
+
+  def test_a_steady_approach_is_explained_by_the_relative_speed(self):
+    policy = ShadowPolicy()
+    v, vl = 30., 24.                                                                 # closing at 6 m/s: 3 m per window
+    for i in range(100):
+      policy.update(ShadowInputs(t=i * C.DT_PLANNER, cruise_enabled=True, v_ego=v, v_cluster=31., v_driver=31., lead_present=True,
+                                 lead_d_rel=59. - 6. * i * C.DT_PLANNER, lead_v_lead=vl, lead_v_rel=vl - v, lead_prob=0.95))
+    assert policy._lead_switch_count == 1
+
+  def test_only_a_lead_gone_for_the_lost_hold_comes_back_as_a_new_one(self):
+    sim = self._steady()
+    sim.run_seconds(0.2, lead=False, v_ego=60 * MPH)
+    sim.run_seconds(2.0, lead=True, v_ego=60 * MPH, d_rel=40.)
+    assert sim.policy._lead_switch_count == 1                                        # v0.3 counted every revalidation
+    sim.run_seconds(C.LEAD_LOST_HOLD_S + 0.1, lead=False, v_ego=60 * MPH)
+    sim.step(1, lead=True, v_ego=60 * MPH, d_rel=40.)
+    assert sim.policy._lead_switch_count == 2 and sim.policy._lead_jump_m == 0.
+    d = sim.policy.update(ShadowInputs(t=sim.w.t, cruise_enabled=True, v_ego=sim.w.v_ego, v_cluster=sim.w.v_set, v_driver=sim.w.v_set,
+                                       lead_present=True, lead_d_rel=40., lead_v_lead=sim.w.v_lead, lead_prob=0.95))
+    assert d.lead_switch_count == 2 and 0. <= d.lead_age_s <= 0.11
+
+  def test_buffer_is_bounded_and_cleared_by_a_clock_jump(self):
+    sim = self._steady()
+    assert 0 < len(sim.policy._lead_hist) <= 2 * int(C.LOG_LEAD_WINDOW_S / C.DT_PLANNER) + 1 <= C.LOG_LEAD_HISTORY_MAX
+    sim.w.t -= 100.
+    sim.step(1, v_ego=60 * MPH, d_rel=40.)
+    assert len(sim.policy._lead_hist) == 1
+
+
+class TestBrakeExitCause:
+  """v0.4, log only: a brake press that ends an episode is logged as driverBrake whichever signal arrives first. The
+  gates keep their order, so the row's state and reason are what v0.3 logged."""
+
+  def test_brake_on_the_exit_cycle(self):
+    for kw, reason in ((dict(cruise=False, brake=True), Reason.cruiseOff), (dict(brake=True), Reason.brakePressed),
+                       (dict(cancel=True, brake=True), Reason.brakePressed)):
+      sim = _follow()
+      r = sim.step(1, **kw)
+      assert _last_exit(sim) == (ExitCause.driverBrake, State.trafficCap), kw
+      assert r["state"] == State.disabled and r["reason"] == reason and r["reset"], kw
+
+  def test_brake_shortly_after_a_cruise_off_or_cancel_exit(self):
+    n = int(round(C.LOG_BRAKE_EXIT_S / C.DT_PLANNER))
+    for first in (dict(cruise=False), dict(cancel=True)):
+      sim = _follow()
+      sim.step(1, **first)
+      assert _last_exit(sim)[0] in (ExitCause.cruiseOff, ExitCause.cancel)
+      sim.step(n - 2, cancel=False)
+      assert _last_exit(sim)[0] in (ExitCause.cruiseOff, ExitCause.cancel)
+      sim.step(1, brake=True)
+      assert _last_exit(sim) == (ExitCause.driverBrake, State.trafficCap), first
+
+  def test_a_later_brake_and_other_causes_are_left_alone(self):
+    n = int(round(C.LOG_BRAKE_EXIT_S / C.DT_PLANNER))
+    sim = _follow()
+    sim.step(1, cruise=False)
+    sim.step(n + 2)
+    sim.step(5, brake=True)
+    assert _last_exit(sim) == (ExitCause.cruiseOff, State.trafficCap)
+    for kw, cause in ((dict(gas=True), ExitCause.driverGas), (dict(button_held=True), ExitCause.driverButton),
+                      (dict(param_on=False), ExitCause.shadowOff), (dict(standstill=True), ExitCause.standstill)):
+      sim = _follow()
+      sim.step(1, **kw)
+      sim.step(2, brake=True, **kw)
+      assert _last_exit(sim) == (cause, State.trafficCap), kw
+
+  def test_clock_jump_forgets_the_exit_time(self):
+    sim = _follow()
+    sim.step(1, cruise=False)
+    sim.w.t -= 100.
+    sim.step(1, brake=True)
+    assert _last_exit(sim)[0] == ExitCause.cruiseOff
+
+
+def test_candidate_bits_change_nothing_but_their_own_bits(monkeypatch):
+  """rawConditions bits 4 and 5 (v0.4) are logged only. The whole synthetic drive through the real planner, once
+  with the candidates as shipped and once with both forced on whenever a lead is usable: every ramShadow field of
+  every row is the same except rawConditions (and the wall-clock and constants-CRC fields)."""
+  CP, CP_SP = H.make_cp(), H.make_cp_sp()
+
+  def run():
+    planner, out = H.run_planner(lambda: LongitudinalPlanner(CP, CP_SP), H.Scenario, 1300)
+    rows = []
+    for _, lpsp in out:
+      with log.Event.from_bytes(lpsp) as ev:
+        rows.append(ev.longitudinalPlanSP.ramShadow.to_dict())
+    assert planner.ram_shadow.error_count == 0
+    return rows
+
+  base = run()
+  for name, value in (("LOG_VDROP_MS", -1.), ("LOG_VDROP_TIME_GAP_S", 99.), ("LOG_VDROP_MIN_SAMPLES", 1),
+                      ("LOG_TIGHT_TIME_GAP_S", 99.), ("LOG_TIGHT_CLOSING_MS", -99.)):
+    monkeypatch.setattr(C, name, value)
+  forced = run()
+  skip = {"rawConditions", "monoTime", "computeTimeUs", "constantsCrc"}
+  n_base = sum(1 for r in base if r["rawConditions"] & (T.RAW_SPEED_DROP | T.RAW_TIGHT_GAP))
+  n_forced = sum(1 for r in forced if r["rawConditions"] & T.RAW_TIGHT_GAP)
+  assert 20 <= n_base < n_forced and n_forced >= 500, (n_base, n_forced)
+  for i, (a, b) in enumerate(zip(base, forced, strict=True)):
+    assert {k: v for k, v in a.items() if k not in skip} == {k: v for k, v in b.items() if k not in skip}, i
+    assert (a["rawConditions"] & T.RAW_TRIGGER_BITS) == (b["rawConditions"] & T.RAW_TRIGGER_BITS), i
 
 
 class TestSchedulerCounters:

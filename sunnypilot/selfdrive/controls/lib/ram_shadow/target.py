@@ -84,6 +84,9 @@ COAST_REASONS = (Reason.coastClosing, Reason.coastLeadDecel, Reason.coastPredict
 
 # Log-only bit masks (v0.3 logging), documented with the fields in cereal/custom.capnp. No decision reads them.
 RAW_DECEL, RAW_CLOSING, RAW_PREDICTED, RAW_CUT_IN = 1 << 0, 1 << 1, 1 << 2, 1 << 3
+RAW_TRIGGER_BITS = RAW_DECEL | RAW_CLOSING | RAW_PREDICTED | RAW_CUT_IN   # the four conditions that can start a coast
+# v0.4: two candidate triggers that are computed and logged only (_log_candidates). Nothing but the log reads them.
+RAW_SPEED_DROP, RAW_TIGHT_GAP = 1 << 4, 1 << 5
 # coastGateMask
 CG_NO_LEAD, CG_TIME_GAP, CG_LEAD_FASTER, CG_LOW_PROB = 1 << 0, 1 << 1, 1 << 2, 1 << 3
 CG_DECEL_UNDER, CG_CLOSING_UNDER, CG_PRED_UNDER, CG_PERSISTENCE = 1 << 4, 1 << 5, 1 << 6, 1 << 7
@@ -94,6 +97,8 @@ KG_ACCEL_HOLD, KG_LOST_TIMER, KG_EGO_LIMIT, KG_DRIVER_LIMIT = 1 << 4, 1 << 5, 1 
 # moveBlockMask, policy half (the scheduler's bits 8 to 11 are in virtual_press.py)
 MB_HYSTERESIS, MB_DWELL, MB_REVERSAL, MB_FIRST_SET_HELD = 1 << 0, 1 << 1, 1 << 2, 1 << 3
 MB_COAST_NO_UP, MB_FLOOR, MB_YIELD = 1 << 4, 1 << 5, 1 << 6
+
+_BRAKE_RELABELS = (ExitCause.cruiseOff, ExitCause.cancel)   # log only: exits a brake press turns into driverBrake (v0.4)
 
 _EXIT_BY_REASON = {
   Reason.notRamPlatform: ExitCause.shadowOff, Reason.paramOff: ExitCause.shadowOff, Reason.cruiseOff: ExitCause.cruiseOff,
@@ -176,7 +181,7 @@ class ShadowDecision:
   cut_in: bool = False           # raw range-collapse condition this cycle (v0.3)
   # ---- log-only outputs (v0.3 logging). Written by the policy, copied to the log by shadow.py, read by nothing else.
   lead_decel_threshold: float = 0.   # m/s2, positive: the lead-decel threshold in force (near or far)
-  raw_conditions: int = 0            # RAW_* bits: every raw coast condition present this cycle
+  raw_conditions: int = 0            # RAW_* bits: every raw coast condition present this cycle, plus the two v0.4 candidates
   coast_gate_mask: int = 0           # CG_* bits: which coast tests failed or which gate held the policy this cycle
   cap_gate_mask: int = 0             # KG_* bits: what keeps the cap out or limits its target
   move_block_mask: int = 0           # MB_* bits: why the target did not move
@@ -319,10 +324,14 @@ class ShadowPolicy:
     self._lead_switch_count = 0
     self._lead_event_t = -1e9
     self._lead_jump_m = 0.
-    self._lead_d_prev = None
+    self._lead_hist = deque(maxlen=C.LOG_LEAD_HISTORY_MAX)     # (t, range, v_rel) of valid-lead cycles, two windows long
     self._engaged_now = False
     self._accel_step_t = -1e9
     self._cap_lost_cause = ExitCause.none
+    self._brake_now = False
+    self._last_exit_t = -1e9
+    self._vdrop_hist = deque(maxlen=C.LOG_VDROP_HISTORY_MAX)   # (t, filtered lead speed) for the speed-drop candidate
+    self._vdrop_d_prev = None
 
   def copy_counters(self, old: "ShadowPolicy") -> None:
     """Log only: carry the cumulative counters over from the policy this one replaces (shadow switched off and on),
@@ -362,9 +371,12 @@ class ShadowPolicy:
       self._engaged_t = None
       self._episode_t = t
       self._lead_event_t = -1e9
-      self._lead_d_prev = None
+      self._lead_hist.clear()
       self._accel_step_t = -1e9
       self._cap_lost_cause = ExitCause.none
+      self._last_exit_t = -1e9
+      self._vdrop_hist.clear()
+      self._vdrop_d_prev = None
     self._last_t = t
 
   # ----------------------------------------------------------------------------------- helpers
@@ -379,7 +391,8 @@ class ShadowPolicy:
       # same hold after which the cap calls traffic clear. A one or two frame flicker (133 of them while engaged on
       # the second drive batch) keeps the filter state, or the 2 s cap filter would be undone by every flicker and the
       # cap's enter and clear tests would see one raw sample (v0.2 review finding 1).
-      if not self._lead_was_valid and (inp.t - self._lead_invalid_t) >= C.LEAD_LOST_HOLD_S:
+      came_back = not self._lead_was_valid and (inp.t - self._lead_invalid_t) >= C.LEAD_LOST_HOLD_S
+      if came_back:
         self._v_lead_filt.reset(inp.lead_v_lead)
         self._v_lead_cap.reset(inp.lead_v_lead)
         self._closing_filt.reset(-inp.lead_v_rel)
@@ -394,21 +407,7 @@ class ShadowPolicy:
       else:
         d.v_lead_pred2 = d.v_lead_filt
       d.v_flow = min(inp.v_ego, d.v_lead_filt)
-      # Log only: a lead switch is the lead becoming valid, or the range moving LOG_LEAD_JUMP_M more in one cycle
-      # than the relative speed explains (negative jump: closer). The video cut-ins slid over 2 to 3 s without such
-      # a jump, so this counts track hand-overs, not every cut-in.
-      jump = None
-      if not self._lead_was_valid:
-        jump = 0.
-      elif self._lead_d_prev is not None:
-        unexplained = (inp.lead_d_rel - self._lead_d_prev) - inp.lead_v_rel * inp.dt
-        if abs(unexplained) >= C.LOG_LEAD_JUMP_M:
-          jump = unexplained
-      if jump is not None:
-        self._lead_switch_count = (self._lead_switch_count + 1) & 0xFFFF
-        self._lead_event_t = inp.t
-        self._lead_jump_m = jump
-      self._lead_d_prev = inp.lead_d_rel
+      self._log_lead_switch(inp, came_back)   # log only
     else:
       d.v_lead_filt = self._v_lead_filt.x
       d.v_lead_cap = self._v_lead_cap.x
@@ -432,6 +431,67 @@ class ShadowPolicy:
 
     d.would_conflict_sla = inp.sla_engaged
     d.would_conflict_scc = inp.scc_active
+
+  def _log_lead_switch(self, inp: ShadowInputs, came_back: bool) -> None:
+    """Log only (v0.4 rule), called on every valid-lead cycle. A lead switch is the lead coming back after
+    LEAD_LOST_HOLD_S without one (the event that restarts the filters), or a step in the range: the median of the
+    last LOG_LEAD_WINDOW_S against the median of the window before it, less what the mean relative speed explains
+    over one window, by more than max(LOG_LEAD_JUMP_M, LOG_LEAD_JUMP_REL of the range). Negative: closer. A flicker
+    shorter than the hold keeps the buffer, so the windows straddle it. After a step the buffer starts over, which
+    counts one step once. v0.3 tested single cycles and counted the frame-to-frame range flicker of a lead in
+    spray. The video cut-ins slid over 2 to 3 s, so this still counts track hand-overs, not every cut-in."""
+    h = self._lead_hist
+    w = C.LOG_LEAD_WINDOW_S
+    jump = None
+    if came_back:
+      h.clear()
+      jump = 0.
+    while h and (inp.t - h[0][0]) > 2. * w:
+      h.popleft()
+    h.append((inp.t, inp.lead_d_rel, inp.lead_v_rel))
+    if jump is None:
+      recent = sorted(x[1] for x in h if (inp.t - x[0]) < w)
+      before = sorted(x[1] for x in h if (inp.t - x[0]) >= w)
+      if len(recent) >= C.LOG_LEAD_MIN_SAMPLES and len(before) >= C.LOG_LEAD_MIN_SAMPLES:
+        d_now = recent[len(recent) // 2]
+        v_rel = sum(x[2] for x in h) / len(h)
+        unexplained = (d_now - before[len(before) // 2]) - v_rel * w
+        if abs(unexplained) > max(C.LOG_LEAD_JUMP_M, C.LOG_LEAD_JUMP_REL * d_now):
+          jump = unexplained
+          h.clear()
+    if jump is not None:
+      self._lead_switch_count = (self._lead_switch_count + 1) & 0xFFFF
+      self._lead_event_t = inp.t
+      self._lead_jump_m = jump
+
+  def _log_candidates(self, inp: ShadowInputs, d: ShadowDecision) -> int:
+    """Log only (v0.4): RAW_SPEED_DROP and RAW_TIGHT_GAP, the two candidate coast triggers of
+    docs/v0.4_recommendations.md section 5, as defined by the LOG_VDROP_* and LOG_TIGHT_* constants. Called once per
+    engaged cycle from _coast_conditions. The result goes into rawConditions and nowhere else: no trigger, gate,
+    persistence or target reads these bits or the two attributes kept here."""
+    usable = d.lead_valid and d.time_gap <= C.COAST_TIME_GAP_MAX_S and inp.lead_prob >= C.COAST_PROB_MIN
+    h = self._vdrop_hist
+    if d.lead_valid:
+      if self._vdrop_d_prev is not None:
+        if abs((inp.lead_d_rel - self._vdrop_d_prev) - inp.lead_v_rel * inp.dt) >= C.LOG_LEAD_JUMP_M:
+          h.clear()                                # another car: the window starts over
+      if h and (inp.t - h[-1][0]) > C.LOG_VDROP_LEAD_GAP_S:
+        h.clear()                                  # the lead was gone, or the policy was not engaged
+      h.append((inp.t, d.v_lead_filt))
+      self._vdrop_d_prev = inp.lead_d_rel
+    else:
+      self._vdrop_d_prev = None
+    while h and (inp.t - h[0][0]) > C.LOG_VDROP_WINDOW_S:
+      h.popleft()
+    bits = 0
+    if usable:
+      not_faster = d.v_lead_filt <= inp.v_ego + C.COAST_LEAD_FASTER_MARGIN_MS
+      if (not_faster and len(h) >= C.LOG_VDROP_MIN_SAMPLES and d.time_gap <= C.LOG_VDROP_TIME_GAP_S
+          and (max(x[1] for x in h) - d.v_lead_filt) >= C.LOG_VDROP_MS):
+        bits |= RAW_SPEED_DROP
+      if d.time_gap <= C.LOG_TIGHT_TIME_GAP_S and d.closing >= C.LOG_TIGHT_CLOSING_MS:
+        bits |= RAW_TIGHT_GAP
+    return bits
 
   def _lead_slower_than_driver(self, inp: ShadowInputs, d: ShadowDecision, gap_mph: float) -> bool:
     """Cap enter and exit test on the slower-filtered lead speed (CAP_LEAD_FILTER_TAU_S). Route 1b at 445 to 456 s:
@@ -500,8 +560,9 @@ class ShadowPolicy:
     return self._cap_wanted(inp, d)
 
   def _cap_gates(self, inp: ShadowInputs, d: ShadowDecision) -> int:
-    """Log only: KG_* bits for the cap tests that fail this cycle."""
-    m = KG_ACCEL_HOLD if self._accel_hold else 0
+    """Log only: KG_* bits for the cap tests that fail this cycle. The hold bit is masked while disengaged, like
+    capHoldActive (v0.3 fix-up review nit 4)."""
+    m = KG_ACCEL_HOLD if (self._accel_hold and self._engaged_now) else 0
     if not d.lead_valid:
       return m | KG_NO_LEAD
     if d.time_gap > C.CAP_TIME_GAP_MAX_S:
@@ -521,6 +582,7 @@ class ShadowPolicy:
     range collapse). The closing threshold grows with ego speed because the same 1 m/s of camera-measured closing
     is routine gap regulation at 70 mph and an approaching slowdown at 35 mph."""
     d.closing_threshold = max(C.COAST_CLOSING_MIN_MS, C.COAST_CLOSING_REL * max(inp.v_ego, 0.))
+    d.raw_conditions = self._log_candidates(inp, d)   # log only (v0.4): bits 4 and 5, never returned from here
     # Graded by time gap (v0.3): a lead far ahead must be braking in earnest before the truck lifts for it. Near
     # leads keep the sensitive threshold; the closing trigger and the outer ceiling are the same at every gap.
     far = d.time_gap > C.COAST_FAR_TIME_GAP_S
@@ -577,8 +639,8 @@ class ShadowPolicy:
           break
     # log only
     d.decel_held_s, d.closing_held_s, d.pred_held_s, d.cutin_held_s = held
-    d.raw_conditions = ((RAW_DECEL if decel else 0) | (RAW_CLOSING if closing else 0)
-                        | (RAW_PREDICTED if predicted else 0) | (RAW_CUT_IN if cut_in else 0))
+    d.raw_conditions |= ((RAW_DECEL if decel else 0) | (RAW_CLOSING if closing else 0)
+                         | (RAW_PREDICTED if predicted else 0) | (RAW_CUT_IN if cut_in else 0))
     if raw != Reason.none and gated == Reason.none:
       d.coast_gate_mask |= CG_PERSISTENCE
     return raw, gated
@@ -666,6 +728,7 @@ class ShadowPolicy:
     # log only: the episode that ends here (if one was running) and the one that starts
     if self.state in ACTIVE_STATES:
       self._last_exit_cause, self._last_exit_state = cause, self.state
+      self._last_exit_t = t
     self._episode_id = (self._episode_id + 1) & 0xFFFF
     self._episode_t = t
     self._episode_entry_reason = reason
@@ -688,6 +751,7 @@ class ShadowPolicy:
     engaged = (inp.platform_ok and inp.param_on and inp.cruise_enabled
                and not inp.brake_pressed and not inp.cancel_pressed)   # none of the "disabled" gates below
     self._engaged_now = engaged   # log only
+    self._brake_now = bool(inp.brake_pressed)   # log only
     self._update_accel_hold(inp, d, engaged)
     self._update_cap_wanted(inp, d)
     d.cap_gate_mask = self._cap_gates(inp, d)   # log only
@@ -868,8 +932,12 @@ class ShadowPolicy:
            allow: bool = True, reset: bool = False) -> ShadowDecision:
     if state not in ACTIVE_STATES:
       if self.state in ACTIVE_STATES:   # log only: an episode ends here
-        self._last_exit_cause = _EXIT_BY_REASON.get(reason, ExitCause.none)
+        cause = _EXIT_BY_REASON.get(reason, ExitCause.none)
+        if self._brake_now and cause in _BRAKE_RELABELS:
+          cause = ExitCause.driverBrake   # the brake came with cruise off or cancel on the same cycle (v0.4)
+        self._last_exit_cause = cause
         self._last_exit_state = self.state
+        self._last_exit_t = self._now
       if reset:
         # offset forgotten (disengage, cancel, driver button, restore complete): the shadow's own move history goes
         # with it, so the next active state starts from the driver's set speed, not from a stale coast target
@@ -897,13 +965,19 @@ class ShadowPolicy:
     d.episode_age_s = max(0., t - self._episode_t) if d.state in ACTIVE_STATES else 0.
     d.episode_entry_reason = self._episode_entry_reason
     d.episode_prev_state = self._episode_prev_state
+    # v0.4: on the truck a brake press that ends an episode shows up as cruise off, the brake switch or cancel,
+    # whichever signal is first. A brake inside LOG_BRAKE_EXIT_S of an exit logged as cruiseOff or cancel names it.
+    if (self._brake_now and self._last_exit_cause in _BRAKE_RELABELS
+        and 0. <= (t - self._last_exit_t) <= C.LOG_BRAKE_EXIT_S):
+      self._last_exit_cause = ExitCause.driverBrake
     d.last_exit_cause = self._last_exit_cause
     d.last_exit_state = self._last_exit_state
     # The latch itself outlives a disengagement on purpose (only its time limit runs there, and clearing it would
     # change what the cap does after a re-engagement), so the two log fields are masked instead: a row logged while
     # disengaged never shows a hold (v0.3 review finding 8).
     d.cap_hold_active = self._accel_hold and self._engaged_now
-    d.cap_hold_remaining_s = max(0., C.CAP_ACCEL_HOLD_S - (t - self._accel_press_t)) if d.cap_hold_active else 0.
+    d.cap_hold_remaining_s = (min(C.CAP_ACCEL_HOLD_S, max(0., C.CAP_ACCEL_HOLD_S - (t - self._accel_press_t)))
+                              if d.cap_hold_active else 0.)
     d.driver_accel_press_count = self._accel_press_count
     d.lead_switch_count = self._lead_switch_count
     d.lead_age_s = min(max(0., t - self._lead_event_t), C.LOG_LEAD_AGE_MAX_S)

@@ -112,7 +112,8 @@ class Scenario:
   stay in trafficCap behind a lead whose speed rises 5 mph (the in-cap target rule runs and moves the target up), a
   second "+" tap at 34 s that holds the cap out, the lead running up to the set speed (the hold is cleared by
   traffic clearing, not by its time limit), the lead dropping back (the cap re-enters), and at 52 s a cut-in: the
-  range falls from 40 m to 18 m in 1.5 s behind a slower car (the range-collapse trigger starts a coast).
+  range falls from 40 m to 18 m in 1.5 s behind a slower car (the range-collapse trigger starts a coast; the two
+  log-only candidate bits of v0.4, lead speed drop and tight gap, are set here too and start nothing).
   Phase 3, 57 s on (v0.4, the cap entry wait): the road clears, at 60.0 s a slower car is in view at 58 m for half a
   second (v0.3 started a cap on its first frame, v0.4 must not), and from 62 s a slower lead stays (the cap starts
   once the entry test has held for CAP_ENTER_PERSIST_S). A third "+" tap at 66 s holds the cap out behind that lead,
@@ -151,7 +152,8 @@ class Scenario:
     elif t < 52.0:
       v = 59.
     else:
-      v = 53.                                  # the car that cuts in is slower
+      v = 50.5                                 # the car that cuts in is slower: its closing speed stays under the closing
+                                               # trigger's 2.5 m/s and, for 0.7 s, over the tight-gap candidate's 1.5 m/s
     d_rel = 40.
     if t >= 52.0:
       d_rel = max(18., 40. - 22. * (t - 52.0) / 1.5)

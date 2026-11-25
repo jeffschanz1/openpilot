@@ -1,6 +1,7 @@
 """Scenario tests for the pure shadow policy (target.py) with the virtual tap scheduler in the loop."""
 
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import constants as C
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import target as T
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.target import State, Reason, ShadowPolicy, ShadowInputs
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.tests.sim import Sim, World, MPH
 
@@ -1029,6 +1030,102 @@ class TestCapEntryPersistence:
     assert d.cap_entry_held_s == C.DT_PLANNER and policy._cap_wanted_s == C.DT_PLANNER
 
 
+class TestCandidateBitsAreLogOnly:
+  """v0.4: the lead-speed-drop and tight-gap candidates (docs/v0.4_recommendations.md section 5) are computed into
+  ShadowDecision.raw_conditions bits 4 and 5 and act on nothing."""
+
+  DROP, TIGHT = T.RAW_SPEED_DROP, T.RAW_TIGHT_GAP
+
+  @staticmethod
+  def _drop_run(gap_s=1.2, v_ego=60, prob=0.95, **kw):
+    """Lead and truck at v_ego for 3 s, then the lead's speed steps down 5 mph (2.2 m/s) with no reported
+    deceleration and no closing speed, so no acting trigger and (set speed 5 over the lead) no cap. Returns the
+    decisions of the 3 s after the step."""
+    policy, step = _policy_steps(60.)
+    v = v_ego * MPH
+    base = dict(lead_d_rel=gap_s * v, lead_v_rel=0., lead_prob=prob)
+    step(3.0, v_ego, 60, **base)
+    base.update(kw)
+    return [step(C.DT_PLANNER, v_ego, 55, **base) for _ in range(60)]
+
+  def test_speed_drop_bit_is_set_and_nothing_acts(self):
+    out = self._drop_run()
+    on = [i for i, d in enumerate(out) if d.raw_conditions & self.DROP]
+    assert on and on == list(range(on[0], on[-1] + 1))
+    # the filtered lead speed is 2.0 m/s under its 1.5 s maximum from about 1.1 s after the step, for about a second
+    assert 18 <= on[0] <= 26 and 5 <= len(on) <= 30, (on[0], len(on))
+    for d in out:
+      assert d.state == State.idle and d.reason == Reason.leadNotSlower and not d.allow_taps
+      assert d.raw_trigger == Reason.none and d.trigger_held_s == 0. and not (d.raw_conditions & T.RAW_TRIGGER_BITS)
+
+  def test_speed_drop_gates(self):
+    assert not any(d.raw_conditions & self.DROP for d in self._drop_run(gap_s=C.LOG_VDROP_TIME_GAP_S + 0.1))
+    assert not any(d.raw_conditions & self.DROP for d in self._drop_run(prob=C.COAST_PROB_MIN - 0.05))
+    assert not any(d.raw_conditions & self.DROP for d in self._drop_run(v_ego=50))        # the lead is faster than the truck
+    # a smaller drop than LOG_VDROP_MS never sets it
+    policy, step = _policy_steps(60.)
+    step(3.0, 60, 60, lead_d_rel=32., lead_v_rel=0.)
+    assert not any(step(C.DT_PLANNER, 60, 56.5, lead_d_rel=32., lead_v_rel=0.).raw_conditions & self.DROP for _ in range(60))
+
+  def test_speed_drop_window_starts_over_on_another_car_or_a_lost_lead(self):
+    # a 6 m range step 0.5 s after the speed step: another car, its speed is not a drop
+    policy, step = _policy_steps(60.)
+    step(3.0, 60, 60, lead_d_rel=32., lead_v_rel=0.)
+    step(0.5, 60, 55, lead_d_rel=32., lead_v_rel=0.)
+    seen = [step(C.DT_PLANNER, 60, 55, lead_d_rel=26., lead_v_rel=0.).raw_conditions & self.DROP for _ in range(60)]
+    assert not any(seen)
+    # the lead gone for 0.2 s 0.5 s after the step: the window starts over as well
+    policy, step = _policy_steps(60.)
+    step(3.0, 60, 60, lead_d_rel=32., lead_v_rel=0.)
+    step(0.5, 60, 55, lead_d_rel=32., lead_v_rel=0.)
+    step(0.2, 60, 55, lead_present=False)
+    seen = [step(C.DT_PLANNER, 60, 55, lead_d_rel=32., lead_v_rel=0.).raw_conditions & self.DROP for _ in range(60)]
+    assert not any(seen)
+    assert len(policy._vdrop_hist) <= int(C.LOG_VDROP_WINDOW_S / C.DT_PLANNER) + 2 <= C.LOG_VDROP_HISTORY_MAX
+
+  def test_tight_gap_bit_is_set_and_nothing_acts(self):
+    policy, step = _policy_steps(62.)
+    v = 60 * MPH
+    out = [step(C.DT_PLANNER, 60, 60, lead_d_rel=0.85 * v, lead_v_rel=-(C.LOG_TIGHT_CLOSING_MS + 0.1)) for _ in range(60)]
+    assert all(d.raw_conditions & self.TIGHT for d in out)
+    for d in out:
+      assert d.state == State.idle and not d.allow_taps and d.raw_trigger == Reason.none
+      assert not (d.raw_conditions & T.RAW_TRIGGER_BITS)
+
+  def test_tight_gap_gates(self):
+    v = 60 * MPH
+    for kw in (dict(lead_d_rel=(C.LOG_TIGHT_TIME_GAP_S + 0.05) * v, lead_v_rel=-2.0),
+               dict(lead_d_rel=0.85 * v, lead_v_rel=-(C.LOG_TIGHT_CLOSING_MS - 0.1)),
+               dict(lead_d_rel=0.85 * v, lead_v_rel=-2.0, lead_prob=C.COAST_PROB_MIN - 0.05)):
+      policy, step = _policy_steps(62.)
+      assert not any(step(C.DT_PLANNER, 60, 60, **kw).raw_conditions & self.TIGHT for _ in range(40)), kw
+
+  def test_bits_are_not_computed_while_disengaged_and_survive_a_clock_jump(self):
+    policy, step = _policy_steps(62.)
+    v = 60 * MPH
+    kw = dict(lead_d_rel=0.85 * v, lead_v_rel=-2.0)
+    assert step(1.0, 60, 60, cruise_enabled=False, **kw).raw_conditions == 0
+    assert step(1.0, 60, 60, **kw).raw_conditions & self.TIGHT
+    d = policy.update(ShadowInputs(t=-500., cruise_enabled=True, v_ego=v, v_cluster=62 * MPH, v_driver=62 * MPH, lead_present=True,
+                                   lead_d_rel=0.85 * v, lead_v_lead=v, lead_v_rel=-2.0, lead_prob=0.95))
+    assert len(policy._vdrop_hist) == 1 and d.raw_conditions & self.TIGHT
+
+  def test_a_coast_starts_at_the_same_cycle_with_the_candidates_forced_on(self, monkeypatch):
+    """The same approach twice, the second time with both candidate bits forced on from the first frame: the
+    decisions are identical cycle for cycle."""
+    def run():
+      sim = Sim(World(v_set=70 * MPH, v_ego=65 * MPH, lead=True, v_lead=65 * MPH, d_rel=30.))
+      sim.run_seconds(3)
+      sim.run_seconds(6, a_lead=-1.0)
+      sim.run_seconds(6, a_lead=0.5)
+      return [(r["state"], r["reason"], r["target_units"], r["allow"], r["press"], r["offset"]) for r in sim.trace.rows]
+    base = run()
+    for name, value in (("LOG_VDROP_MS", -1.), ("LOG_VDROP_TIME_GAP_S", 99.), ("LOG_VDROP_MIN_SAMPLES", 1),
+                        ("LOG_TIGHT_TIME_GAP_S", 99.), ("LOG_TIGHT_CLOSING_MS", -99.)):
+      monkeypatch.setattr(C, name, value)
+    assert run() == base and State.earlyCoast in {x[0] for x in base}
+
+
 class TestCapHoldAfterAccelPress:
   """v0.3: after the driver raises the set speed the cap stays out until traffic has cleared once or
   CAP_ACCEL_HOLD_S has passed (recommendations section 6, option C). Route 25 at 288 s: 1.5 s after an accel press
@@ -1218,10 +1315,21 @@ class TestCapHoldAfterAccelPress:
     assert policy._accel_hold and d.cap_hold_active and d.cap_hold_remaining_s > C.CAP_ACCEL_HOLD_S - 1.
     d = step(1.0, 45, 45, v_driver=72 * MPH, cruise_enabled=False)
     assert policy._accel_hold and not d.cap_hold_active and d.cap_hold_remaining_s == 0.
+    assert not (d.cap_gate_mask & T.KG_ACCEL_HOLD)            # the gate bit is masked the same way (v0.4, fix-up nit 4)
     d = step(1.0, 45, 45, v_driver=72 * MPH, brake_pressed=True)
     assert policy._accel_hold and not d.cap_hold_active
     d = step(C.DT_PLANNER, 45, 45, v_driver=72 * MPH)
-    assert d.cap_hold_active and d.reason == Reason.capHold
+    assert d.cap_hold_active and d.reason == Reason.capHold and d.cap_gate_mask & T.KG_ACCEL_HOLD
+
+  def test_remaining_time_never_reads_above_the_limit(self):
+    """v0.3 fix-up review nit 5: after a backward clock step under 1 s the press time is in the future."""
+    policy, step = _policy_steps(66.)
+    step(3.0, 45, 45)
+    step(C.DT_PLANNER, 45, 45, v_driver=72 * MPH)
+    assert policy._accel_hold
+    d = policy.update(ShadowInputs(t=policy._accel_press_t - 0.5, cruise_enabled=True, v_ego=45 * MPH, v_cluster=72 * MPH,
+                                   v_driver=72 * MPH, lead_present=True, lead_d_rel=30., lead_v_lead=45 * MPH, lead_prob=0.95))
+    assert d.cap_hold_active and d.cap_hold_remaining_s == C.CAP_ACCEL_HOLD_S
 
   def test_hold_survives_a_disengagement_but_not_its_time_limit(self, monkeypatch):
     monkeypatch.setattr(C, "CAP_ACCEL_HOLD_S", 10.)

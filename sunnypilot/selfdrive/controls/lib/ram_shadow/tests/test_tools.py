@@ -80,6 +80,10 @@ def test_extract_and_replay_roundtrip(tmp_path):
               "coastGateMask", "tPolicyNs", "gapRef", "cutInHeldS"):
     assert col in COLUMNS and col in rows[0], col
   assert {r["logicVersion"] for r in rows} == {str(C.LOGIC_VERSION)}
+  # v0.4 columns
+  for col in ("capEntryHeldS", "offsetDiscardCount"):
+    assert col in COLUMNS and col in rows[0], col
+  assert max(float(r["capEntryHeldS"]) for r in rows) >= C.CAP_ENTER_PERSIST_S and int(rows[-1]["offsetDiscardCount"]) >= 1
   assert "driverButton" in {r["lastExitCause"] for r in rows} and int(rows[-1]["tapRunCount"]) >= 1
   assert int(rows[-1]["episodeId"]) >= 2 and {r["inputsClamped"] for r in rows} == {"0"}
   assert health[f"logicVersion:{C.LOGIC_VERSION}"] == 200 and health["inputsClamped_max"] == 0
