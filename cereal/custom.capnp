@@ -345,6 +345,7 @@ struct OnroadEventSP @0xda96579883444c35 {
     speedLimitChanged @21;
     speedLimitPending @22;
     e2eChime @23;
+    ramLiveCapOff @24;   # Ram live traffic cap stopped with the set speed possibly below the driver's (permanent type)
   }
 }
 
@@ -438,6 +439,34 @@ struct BackupManagerSP @0xf98d843bfd7004a3 {
 
 struct CarStateSP @0xb86e6369214c01c8 {
   speedLimit @0 :Float32;
+  ramLiveCapBridge @1 :RamLiveCapBridge;   # written by card only when the live cap bridge was armed at start; one step old
+
+  # State of the Ram live traffic cap tap bridge in card (docs/live_cap_design.md sections 7 and 15). Log only.
+  struct RamLiveCapBridge {
+    armed @0 :Bool;
+    armWord @1 :UInt8;              # 0 none, 1 test, 2 once, 3 keep
+    alive @2 :Bool;                 # false after an exception in either half: the hook is skipped for the drive
+    rMph @3 :Int16;                 # R, the bridge's own reference; 0 while unknown
+    dashMph @4 :Int16;
+    sessionId @5 :UInt32;           # last session and sequence number acted on
+    seqActed @6 :UInt32;
+    tapId @7 :UInt32;               # own taps started
+    tapDir @8 :Int8;                # direction of the open tap, 0 when none
+    tapSteps @9 :UInt8;             # steps of the open tap in which the level was raised (first half's count)
+    gateFrames @10 :UInt8;          # frames of the current tap the frame gate let through (second half's count)
+    framesTotal @11 :UInt32;        # accel and decel frames let through
+    removedFrames @12 :UInt16;      # frames the gate removed
+    refusals @13 :UInt16;           # requests refused, counted apart from the controller's missed taps
+    refusalMask @14 :UInt32;        # one bit per row of section 7.1 that has refused (live_bridge.BR_ROW_*)
+    lastRefusal @15 :UInt8;         # row of the last refusal
+    timingEnded @16 :UInt16;        # taps ended by timing
+    seqFaults @17 :UInt16;
+    unknownChanges @18 :UInt16;
+    stopped @19 :Bool;              # stopped for this engagement by an unknown dash change
+    latchCause @20 :UInt8;          # live_bridge.BL_*, 0 while not latched
+    gateLatchCause @21 :UInt8;      # live_frame_gate.GATE_*
+    stepGapMaxMs @22 :UInt16;       # longest gap between two card steps seen by the bridge
+  }
 }
 
 struct LiveMapDataSP @0xf416ec09499d9d19 {
@@ -651,6 +680,51 @@ struct RamShadowLog {
 
   # ---- v0.5 additions (append-only; every field reads 0 / false on a v0.4 or older log)
   blinkerOn @129 :Bool;             # carState.leftBlinker or rightBlinker this cycle, the policy input behind the blinker rules
+
+  # ---- live traffic cap, stage 0 (append-only; every field reads 0 / false on a v0.5 or older log and on every row of a
+  # drive that was not armed when plannerd started). docs/live_cap_design.md sections 7.2 and 15. Written by plannerd.
+  # The tap bridge in card reads liveArmed, liveSessionId, liveTapSeq, liveTapDir, liveTapPurpose and liveTapDashMph
+  # and nothing else of this struct; no limit is carried here (the bridge has its own).
+  liveLogicVersion @130 :UInt16;    # live_constants.LIVE_LOGIC_VERSION on armed rows
+  liveArmed @131 :Bool;             # armed at start and not disarmed since
+  liveArmWord @132 :UInt8;          # 0 none, 1 test, 2 once, 3 keep (latched at start)
+  liveSessionId @133 :UInt32;       # random, drawn when plannerd started; never 0 when armed
+  liveTapSeq @134 :UInt32;          # rises by exactly one for each tap asked for
+  liveTapDir @135 :Int8;            # direction of the tap liveTapSeq last rose for: 1 accel, -1 decel
+  liveTapPurpose @136 :UInt8;       # 1 cap, 2 restore, 3 watchdog (section 6), 4 tap test, 5 cap watchdog (section 9.1)
+  liveTapDashMph @137 :Int16;       # the dash set speed that request was computed against
+  liveState @138 :UInt8;            # 0 off, 1 disarmed, 2 waiting, 3 capping, 4 restoring, 5 cap out, 6 paused, 7 lockout,
+                                    # 8 engagement stopped, 9 hard latched, 10 tap test, 11 tap test done
+  liveStopKind @139 :UInt8;         # 0 none, 1 pause, 2 cap out, 3 engagement, 4 hard latch, 5 disarmed
+  liveStopCause @140 :UInt8;        # live_controller.SC_*: 1 two missed taps, 2 misread tap, 3 dash above D, 4 unknown change
+                                    # twice, 5 unknown change, 6 ACC drop after a tap, 7 ACC drop, 8 ACC fault after a tap,
+                                    # 9 ICBM on, 10 exception, 11 budget, 12 budget off for the drive, 13 planner gap,
+                                    # 14 disarm, 15 to 17 tap test (driver, missed, ended wrong), 18 metric
+  liveCapEnvMask @141 :UInt16;      # one bit per FAILING row of the cap envelope (live_controller.CE_*)
+  liveRestoreEnvMask @142 :UInt16;  # one bit per FAILING row of the restore envelope (live_controller.RE_*)
+  liveDashMph @143 :Int16;          # the real dash set speed, whole mph
+  liveDMph @144 :Int16;             # D, the driver's target; 0 while unknown
+  liveChosenMph @145 :Int16;        # the last number the driver chose, kept across the stops that forget D (the message)
+  liveTMph @146 :Int16;             # live cap target T; 0 outside a cap. The shadow instance's is shadowTargetMph
+  livePolicyState @147 :UInt8;      # State of the live policy instance (coast entry off)
+  livePolicyTargetMph @148 :Int16;
+  liveTapsRequested @149 :UInt16;   # cumulative, wrap
+  liveTapsConfirmed @150 :UInt16;
+  liveTapsLate @151 :UInt16;        # confirmed after the tap's own window, inside 2.0 s
+  liveTapsMissed @152 :UInt16;
+  liveLastLatencyMs @153 :UInt16;   # request to classified dash change, last confirmed tap (includes the 0.1 s settle)
+  liveUnknownChanges @154 :UInt16;
+  liveBudgetUsed @155 :UInt8;       # cap taps in the last 60 s
+  liveReversals @156 :UInt8;        # reversals among them
+  liveBudgetStops @157 :UInt8;
+  liveLockoutLeftS @158 :Float32;
+  liveLowNoCapS @159 :Float32;      # cumulative seconds with the dash below D and no cap active
+  liveWatchdogNear @160 :UInt16;    # section 6 watchdog taps with the dash within 3 mph of the truck (must stay 0)
+  liveWatchdogLead @161 :UInt16;    # ... with the truck held back (expected)
+  liveWatchdogCap @162 :UInt16;     # section 9.1 moves
+  liveMessage @163 :Bool;           # the screen event is being published on this row
+  liveErrorCount @164 :UInt16;      # exceptions in the live controller (each is a hard latch)
+  liveTestStep @165 :UInt8;         # taps of the tap test asked for so far
 
   # coastGateMask bits: 0 lead not valid, 1 time gap above COAST_TIME_GAP_MAX_S, 2 lead faster than ego plus margin,
   #   3 lead prob below COAST_PROB_MIN, 4 lead decel under its threshold, 5 closing under its threshold,

@@ -131,6 +131,13 @@ SCALARS = [
   "capEntryHeldS", "offsetDiscardCount",
   # v0.5: reads 0 on a v0.4 or older log (logicVersion below 47 says so)
   "blinkerOn",
+  # live traffic cap, stage 0: all 0 / False on a v0.5 or older log and on every drive that was not armed at start
+  "liveLogicVersion", "liveArmed", "liveArmWord", "liveSessionId", "liveTapSeq", "liveTapDir", "liveTapPurpose",
+  "liveTapDashMph", "liveState", "liveStopKind", "liveStopCause", "liveCapEnvMask", "liveRestoreEnvMask",
+  "liveDashMph", "liveDMph", "liveChosenMph", "liveTMph", "livePolicyState", "livePolicyTargetMph",
+  "liveTapsRequested", "liveTapsConfirmed", "liveTapsLate", "liveTapsMissed", "liveLastLatencyMs",
+  "liveUnknownChanges", "liveBudgetUsed", "liveReversals", "liveBudgetStops", "liveLockoutLeftS", "liveLowNoCapS",
+  "liveWatchdogNear", "liveWatchdogLead", "liveWatchdogCap", "liveMessage", "liveErrorCount", "liveTestStep",
 ]
 
 # Bit names of the three v0.3 masks, lowest bit first (None = unused). See the comments in cereal/custom.capnp.

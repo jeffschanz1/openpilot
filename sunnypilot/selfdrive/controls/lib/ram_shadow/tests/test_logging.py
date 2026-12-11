@@ -33,6 +33,15 @@ V04_FIELDS = ["capEntryHeldS", "offsetDiscardCount"]  # appended by v0.4, in ord
 V04_COMMIT = "f3abc32dc"        # ram-shadow-v0.4: RamShadowLog fields 0 to 128
 N_V04_FIELDS = 129
 V05_FIELDS = ["blinkerOn"]      # appended by v0.5, in ordinal order from 129
+# appended by the live traffic cap (stage 0), in ordinal order from 130. No enumerant: every one is a number or a Bool
+LIVE_FIELDS = [
+  "liveLogicVersion", "liveArmed", "liveArmWord", "liveSessionId", "liveTapSeq", "liveTapDir", "liveTapPurpose",
+  "liveTapDashMph", "liveState", "liveStopKind", "liveStopCause", "liveCapEnvMask", "liveRestoreEnvMask",
+  "liveDashMph", "liveDMph", "liveChosenMph", "liveTMph", "livePolicyState", "livePolicyTargetMph",
+  "liveTapsRequested", "liveTapsConfirmed", "liveTapsLate", "liveTapsMissed", "liveLastLatencyMs",
+  "liveUnknownChanges", "liveBudgetUsed", "liveReversals", "liveBudgetStops", "liveLockoutLeftS", "liveLowNoCapS",
+  "liveWatchdogNear", "liveWatchdogLead", "liveWatchdogCap", "liveMessage", "liveErrorCount", "liveTestStep",
+]
 N_CYCLES = 400
 PINNED = (50, 0x4AF3F349)       # (LOGIC_VERSION, constants CRC). v0.4 was (40, 0x2342F4FD), v0.3 with its review fixes (31, 0x0522BC68)
 
@@ -199,7 +208,7 @@ def test_v04_schema_only_appends_to_v03(v03_schema_run):
   for name, spec in old.items():
     assert new.get(name) == spec, (name, spec, new.get(name))
   added = sorted((v[0], k) for k, v in new.items() if k not in old)
-  assert added == list(enumerate(V04_FIELDS + V05_FIELDS, N_V03_FIELDS)), added
+  assert added == list(enumerate(V04_FIELDS + V05_FIELDS + LIVE_FIELDS, N_V03_FIELDS)), added
   S = custom.RamShadowLog
   assert set(res["enums"]) == {"State", "Reason", "Press", "ExitCause"}
   for enum_name, old_enum in res["enums"].items():
@@ -216,7 +225,7 @@ def test_v05_schema_only_appends_to_v04(v04_schema_run):
   for name, spec in old.items():
     assert new.get(name) == spec, (name, spec, new.get(name))
   added = sorted((v[0], k) for k, v in new.items() if k not in old)
-  assert added == list(enumerate(V05_FIELDS, N_V04_FIELDS)), added
+  assert added == list(enumerate(V05_FIELDS + LIVE_FIELDS, N_V04_FIELDS)), added
   S = custom.RamShadowLog
   assert set(res["enums"]) == {"State", "Reason", "Press", "ExitCause"}
   for enum_name, old_enum in res["enums"].items():
