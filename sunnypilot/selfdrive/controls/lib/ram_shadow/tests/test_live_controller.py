@@ -624,6 +624,77 @@ def test_his_press_ends_no_other_stop():
   assert w.out.state == LC.LS_HARD_LATCHED and w.core.eng_stopped
 
 
+def unanswered_round(w):
+  """Capped, the road clears, the unit ignores one accel tap of the restore, and the dash is left 1 mph under D.
+  Returns the index of the first planner cycle of the round."""
+  assert w.out.state == LC.LS_CAPPING and w.dash < w.out.d - 1
+  i0 = len(w.outs)
+  w.lead = None
+  while w.dash < w.out.d - 2 or any(p.dir > 0 for p in w.core.pending):
+    w.step()
+    assert w.t < 5000.
+  w.drop_taps = 1                                                  # the accel tap sent 2 mph under D is ignored
+  w.run(60.)
+  assert w.dash == w.out.d - 1 and w.drop_taps == 0
+  return i0
+
+
+def test_the_third_stop_for_an_unanswered_accel_tap_turns_the_cap_off_for_the_drive():
+  """Review N7. Stop 21 had no limit on repeats: each one waits for Jeff's press, and a unit that ignores one accel
+  tap per restore gave a stop and a message every cycle for the whole drive. The third one of a drive now also turns
+  the cap off for the drive, with its own stop cause."""
+  assert L.LIVE_UP_UNANSWERED_STOPS_DRIVE == 3 == L.LIVE_BUDGET_STOPS_DRIVE and LC.SC_UP_UNANSWERED_DRIVE == 23
+  w = World(v_mph=65., dash=70, lead=Lead(d_rel=40., v_mph=62.))
+  w.run(75.)
+  for k in (1, 2):
+    i0 = unanswered_round(w)
+    assert w.out.state == LC.LS_ENG_STOPPED and w.out.stop_cause == LC.SC_UP_UNANSWERED and any_message(w, i0)
+    assert w.core.up_unanswered_stops == k and not w.core.cap_off_drive
+    w.press("accel")
+    w.run(3.)
+    assert w.out.stop_cause == LC.SC_NONE and not w.core.eng_stopped
+    w.lead = Lead(d_rel=40., v_mph=62.)
+    w.run(130.)
+    assert w.out.state == LC.LS_CAPPING and w.dash < w.out.d       # the first two leave the cap working
+  i0 = unanswered_round(w)
+  assert w.out.state == LC.LS_ENG_STOPPED and w.out.stop_kind == LC.SK_ENGAGEMENT and any_message(w, i0)
+  assert w.out.stop_cause == LC.SC_UP_UNANSWERED_DRIVE and w.core.cap_off_drive and w.core.up_unanswered_stops == 3
+  assert w.core.hard_latch == LC.SC_NONE and w.bridge.latch == BL_NONE and w.bridge.refusals == 0
+  n = len(w.frames)
+  w.run(60.)
+  assert len(w.frames) == n                                        # stopped: nothing more in this engagement
+  w.press("accel")                                                 # his press ends the stop of the engagement as ever ...
+  w.run(3.)
+  d = w.dash
+  assert not w.core.eng_stopped and w.out.d == d == w.bridge.R and w.out.stop_cause == LC.SC_UP_UNANSWERED_DRIVE
+  assert w.out.state == LC.LS_CAP_OUT and w.out.stop_kind == LC.SK_CAP_OUT
+  w.lead = Lead(d_rel=40., v_mph=62.)
+  w.run(200.)
+  assert len(w.frames) == n and w.dash == d                        # ... and the cap stays off for the drive
+  i1 = len(w.outs)
+  w.press("cancel")                                                # also in the next engagement, where the message
+  w.run(1.)                                                        # is shown the second time
+  w.run(200., enabled=True)
+  assert len(w.frames) == n and w.dash == d and w.core.cap_off_drive and any_message(w, i1)
+  assert w.out.stop_cause == LC.SC_UP_UNANSWERED_DRIVE and w.out.state == LC.LS_CAP_OUT
+  assert w.core.hard_latch == LC.SC_NONE and w.bridge.latch == BL_NONE and w.bridge.refusals == 0
+
+
+def test_the_third_stop_without_a_press_ends_at_the_next_engagement_and_the_cap_stays_off():
+  w = World(v_mph=65., dash=70, lead=Lead(d_rel=40., v_mph=62.))
+  w.run(75.)
+  w.core.up_unanswered_stops = 2
+  unanswered_round(w)
+  assert w.out.stop_cause == LC.SC_UP_UNANSWERED_DRIVE and w.core.eng_stopped and w.core.cap_off_drive
+  n = len(w.frames)
+  w.press("cancel")
+  w.run(1.)
+  w.lead = Lead(d_rel=40., v_mph=62.)
+  w.run(200., enabled=True)
+  assert not w.core.eng_stopped and w.out.stop_cause == LC.SC_UP_UNANSWERED_DRIVE and w.out.state == LC.LS_CAP_OUT
+  assert len(w.frames) == n and w.out.d == w.dash
+
+
 def test_an_accel_tap_that_lands_late_inside_its_window_costs_nothing():
   w = capped()
   w.lead = None

@@ -39,7 +39,7 @@ SK_NONE, SK_PAUSE, SK_CAP_OUT, SK_ENGAGEMENT, SK_HARD_LATCH, SK_DISARMED = range
 (SC_NONE, SC_TWO_MISSED, SC_MISREAD, SC_DASH_ABOVE_D, SC_UNKNOWN_TWICE, SC_UNKNOWN_CHANGE, SC_ACC_DROP_AFTER_TAP,
  SC_ACC_DROP, SC_ACC_FAULT_AFTER_TAP, SC_ICBM_ON, SC_EXCEPTION, SC_BUDGET, SC_BUDGET_DRIVE, SC_PLANNER_GAP, SC_DISARM,
  SC_TEST_DRIVER, SC_TEST_MISSED, SC_TEST_END_WRONG, SC_METRIC, SC_BUTTON, SC_GAS, SC_UP_UNANSWERED,
- SC_DOWN_IGNORED_DRIVE) = range(23)
+ SC_DOWN_IGNORED_DRIVE, SC_UP_UNANSWERED_DRIVE) = range(24)
 # liveTapPurpose
 TP_NONE, TP_CAP, TP_RESTORE, TP_WATCHDOG, TP_TEST, TP_CAP_WATCHDOG = range(6)
 
@@ -149,6 +149,7 @@ class LiveCore:
                                     # first. A landing takes the OLDEST entry off (the bridge keeps its list the same
                                     # way), so len() is always the count _unconfirmed_down() gives. For review S1
     self.down_released = 0          # written-off decel taps released from the count in this drive (review S1)
+    self.up_unanswered_stops = 0    # stops for an unanswered accel tap in this drive (review N7)
     # dash reading
     self._dash_raw = None
     self._dash_same = 0
@@ -415,15 +416,20 @@ class LiveCore:
         if self._retake_d and not btn_recent:
           # 1.5 s after his last press: D is what the dash shows now (the same rule the bridge keeps R by)
           self._retake_d = False
-          if self.eng_stopped and self.stop_cause == SC_UP_UNANSWERED and self.hard_latch == SC_NONE:
+          if (self.eng_stopped and self.stop_cause in (SC_UP_UNANSWERED, SC_UP_UNANSWERED_DRIVE)
+              and self.hard_latch == SC_NONE):
             # Review F2: his own press ends this one kind of stop (design section 6, exit table: "Jeff's press or the
             # next engagement starts clean"). The number on the dash is his now, so there is nothing left to restore
             # and no unanswered tap left to count; the bridge takes R and empties its own counts at the same press and
             # was never stopped by this. Every other stop of an engagement, and every hard latch, stays as it is. The
             # second showing of the message at the next engagement is dropped with it: it would say the cap is off.
+            # Review N7: after the third such stop of the drive the press still ends the stop of the engagement, but
+            # the cap stays off for the drive (cap_off_drive), the cause stays in the log, and so does the second
+            # showing, which is then true.
             self.eng_stopped = False
-            self.stop_cause = SC_NONE
-            self._msg_next_eng = False
+            if self.stop_cause == SC_UP_UNANSWERED:
+              self.stop_cause = SC_NONE
+              self._msg_next_eng = False
           if self.hard_latch == SC_NONE and not self.eng_stopped:
             self.D = dash
             self.chosen = dash
@@ -602,6 +608,13 @@ class LiveCore:
         and self.hard_latch == SC_NONE and not self.eng_stopped and li.armed):
       self.eng_stopped = True
       self.stop_cause = SC_UP_UNANSWERED
+      self.up_unanswered_stops += 1
+      if self.up_unanswered_stops >= L.LIVE_UP_UNANSWERED_STOPS_DRIVE:
+        # Review N7: the third time in one drive. Each of these stops waits for Jeff's press, and a unit that goes on
+        # ignoring one accel tap per restore would give a stop and a message every cycle for the whole drive. The cap
+        # is off for the rest of the drive, as after the third budget stop; nothing here taps down again.
+        self.cap_off_drive = True
+        self.stop_cause = SC_UP_UNANSWERED_DRIVE
       self._message(t)
       want = 0
 

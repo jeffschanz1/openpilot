@@ -80,6 +80,9 @@ LIVE_UNKNOWN_LATCH_N = 2        # a second unknown dash change in one drive is a
 # Review S2: an accel tap that was never seen to land counts against D for the rest of the engagement (the bridge
 # counts it against R the same way). When that leaves the dash under D with no tap up left to ask for, the engagement
 # is stopped with the message. There is no constant for it: the count has no time limit.
+LIVE_UP_UNANSWERED_STOPS_DRIVE = 3   # review N7: the third such stop in one drive also turns the cap off for the drive
+                                # (stop cause 23), as the third budget stop does. Each stop needs Jeff's press, so a unit
+                                # that keeps ignoring an accel tap would otherwise give a stop and a message every cycle
 # Review F1: a decel tap that was never seen to land counts against the offset and the floor the same way. Review S1
 # (2026-12-11, v2.4): that count is released again, one tap at a time, when the tap is old and the dash is settled
 # back at D, so a camera unit that ignores a tap now and then does not make the cap fade out over a long engagement:
