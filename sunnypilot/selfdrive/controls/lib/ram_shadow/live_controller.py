@@ -400,6 +400,15 @@ class LiveCore:
         if self._retake_d and not btn_recent:
           # 1.5 s after his last press: D is what the dash shows now (the same rule the bridge keeps R by)
           self._retake_d = False
+          if self.eng_stopped and self.stop_cause == SC_UP_UNANSWERED and self.hard_latch == SC_NONE:
+            # Review F2: his own press ends this one kind of stop (design section 6, exit table: "Jeff's press or the
+            # next engagement starts clean"). The number on the dash is his now, so there is nothing left to restore
+            # and no unanswered tap left to count; the bridge takes R and empties its own counts at the same press and
+            # was never stopped by this. Every other stop of an engagement, and every hard latch, stays as it is. The
+            # second showing of the message at the next engagement is dropped with it: it would say the cap is off.
+            self.eng_stopped = False
+            self.stop_cause = SC_NONE
+            self._msg_next_eng = False
           if self.hard_latch == SC_NONE and not self.eng_stopped:
             self.D = dash
             self.chosen = dash
@@ -547,7 +556,8 @@ class LiveCore:
 
     # ---- review S2: accel taps that were never answered have used up the room under D. No tap up can be asked for
     # any more (the bridge would refuse it), so this is the "stopped with a message" state of section 6 and not a
-    # dash left low in silence. A press of the driver, or the next engagement, starts the count again.
+    # dash left low in silence. A speed-button press of the driver (review F2, at the retake of D above) or the next
+    # engagement ends the stop and starts the count again.
     if (eng and D is not None and dash < D and self._up_unanswered > 0 and dash + self._up_unanswered >= D
         and not any(p.dir > 0 for p in self.pending) and not (cap_active and Tu < D)
         and self.hard_latch == SC_NONE and not self.eng_stopped and li.armed):

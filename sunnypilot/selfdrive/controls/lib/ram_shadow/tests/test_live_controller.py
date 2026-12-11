@@ -545,7 +545,7 @@ def test_an_unanswered_accel_tap_is_never_topped_up_and_the_stop_shows_the_messa
   assert len(w.frames) == n                                        # nothing more in this engagement
 
 
-def test_after_that_stop_his_press_or_a_new_engagement_starts_clean():
+def test_after_that_stop_a_new_engagement_starts_clean():
   w = restoring(66)
   w.run(60.)
   assert w.out.state == LC.LS_ENG_STOPPED
@@ -561,6 +561,61 @@ def test_after_that_stop_his_press_or_a_new_engagement_starts_clean():
   w.lead = None
   w.run(60.)
   assert w.dash == 69 and w.bridge.refusals == 0 and w.core.hard_latch == LC.SC_NONE
+
+
+@pytest.mark.parametrize("button", ["accel", "decel", "resume"])
+def test_after_that_stop_his_own_press_ends_it_in_the_same_engagement(button):
+  """Review F2, design section 6 (exit table): after the stop for an unanswered accel tap, Jeff's own speed-button
+  press makes the dash his number and ends the stop. 1.5 s after the press the controller is back, the cap works
+  again after the lockout, and the message is not shown a second time."""
+  w = restoring(66)
+  w.run(60.)
+  assert w.out.state == LC.LS_ENG_STOPPED and w.out.stop_cause == LC.SC_UP_UNANSWERED and w.dash == 69
+  i0 = len(w.outs)
+  w.press(button)
+  w.run(1.0)
+  assert w.out.state == LC.LS_ENG_STOPPED                          # not before he has stopped pressing for 1.5 s
+  w.run(1.0)
+  d = {"accel": 70, "decel": 68, "resume": 69}[button]
+  assert w.dash == d == w.out.d == w.bridge.R and w.out.stop_cause == LC.SC_NONE
+  assert w.out.state not in (LC.LS_ENG_STOPPED, LC.LS_HARD_LATCHED) and w.core._up_unanswered == 0
+  n = len(w.frames)
+  w.lead = Lead(40., 60.)
+  w.run(L.LIVE_LOCKOUT_S - 10.)
+  assert len(w.frames) == n                                        # the lockout after a press is what it always is
+  w.run(50.)
+  assert w.out.state == LC.LS_CAPPING and w.dash < d               # the cap works again in the same engagement
+  w.lead = None
+  w.run(60.)
+  assert w.dash == d and w.bridge.refusals == 0 and w.core.hard_latch == LC.SC_NONE and w.bridge.latch == BL_NONE
+  assert not any_message(w, i0)
+  w.press("cancel")                                                # and no second showing at the next engagement
+  w.run(1.)
+  w.run(8., enabled=True)
+  assert not any_message(w, i0)
+
+
+def test_his_press_ends_no_other_stop():
+  """Only the unanswered-tap stop is ended by a press. The stop for a dash change nobody asked for stays for the
+  engagement, and a hard latch for the drive."""
+  w = capped()
+  w.dash -= 1                                                      # nobody's change: stop for this engagement
+  w.run(30.)
+  assert w.out.state == LC.LS_ENG_STOPPED and w.out.stop_cause == LC.SC_UNKNOWN_CHANGE
+  n = len(w.frames)
+  w.press("accel")
+  w.run(5.)
+  assert w.out.state == LC.LS_ENG_STOPPED and w.out.stop_cause == LC.SC_UNKNOWN_CHANGE and w.core.eng_stopped
+  w.lead = None
+  w.run(60.)
+  assert len(w.frames) == n
+  w = restoring(66)
+  w.run(60.)
+  assert w.out.stop_cause == LC.SC_UP_UNANSWERED
+  w.core.latch_exception(w.t)
+  w.press("accel")
+  w.run(5.)
+  assert w.out.state == LC.LS_HARD_LATCHED and w.core.eng_stopped
 
 
 def test_an_accel_tap_that_lands_late_inside_its_window_costs_nothing():
