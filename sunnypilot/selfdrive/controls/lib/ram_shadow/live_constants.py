@@ -48,8 +48,13 @@ LIVE_LEAD_CONT_S = 2.0          # the lead must have been valid without a break 
 LIVE_BLINKER_HOLD_S = 3.0       # no tap down with the blinker on or within this long of it
 LIVE_BUTTON_QUIET_S = 1.5       # no tap within this long of a physical cruise button
 LIVE_GAS_QUIET_S = 2.0          # no tap down within this long of the gas pedal
-LIVE_TAPS_UP_UNDER_GAS = True   # revision 2026-12-10 (question 15): taps up toward D continue under the gas pedal.
-                                # False restores the stricter rule (no tap at all until LIVE_GAS_QUIET_S after release)
+LIVE_TAPS_UP_UNDER_GAS = False  # OFF since the fix-up of 2026-12-11 (review S4): no tap at all under the gas pedal, and
+                                # none until LIVE_GAS_QUIET_S after release. The revision of 2026-12-10 had it on (Jeff's
+                                # answer to question 15: taps up toward D continue under the pedal). Nobody knows what the
+                                # camera module does with an accel press while the pedal holds the truck above the set
+                                # speed. On several makes that press stores the current speed, which would put the dash
+                                # above D in one step. Jeff's hand test (docs/jeff_backlog.md) decides. Turning it back
+                                # on is its own reviewed commit, together with BR_ACCEL_UNDER_GAS
 LIVE_INPUT_MAX_AGE_S = 0.2      # carState, radarState and modelV2 must each be younger than this
 LIVE_INPUT_BAD_CAP_OUT_S = 1.0  # stale or invalid radarState or modelV2 for longer than this ends the cap
 LIVE_PLANNER_GAP_S = 0.15       # a planner cycle longer than this: no request, cap taps out for LIVE_BUDGET_OUT_S
@@ -108,7 +113,8 @@ BR_ACCEL_MIN_MPH = 40           # review S3: no accel tap with the truck under t
                                 # lowered by a tap is at BR_FLOOR_MPH or more, and the controller's restore and watchdog
                                 # keep the dash at most 8 mph above the truck, so the real controller never asks for an
                                 # accel tap under 42 mph (LIVE_UP_MIN_MPH). 2 mph of room for the two clocks
-BR_ACCEL_UNDER_GAS = True       # revision 2026-12-10: the gas pedal blocks decel taps only. False: it blocks every tap
+BR_ACCEL_UNDER_GAS = False      # OFF since the fix-up of 2026-12-11 (review S4, see LIVE_TAPS_UP_UNDER_GAS): the gas
+                                # pedal blocks every tap and ends an open one. True: it blocks decel taps only
 BR_MIN_GAP_S = 0.30             # between the start of two taps
 BR_MAX_DOWN_PER_S = 2
 BR_MAX_UP_PER_S = 1

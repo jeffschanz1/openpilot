@@ -163,8 +163,12 @@ def test_stale_model_ends_the_cap_and_restores():
   clean(w)
 
 
-def test_gas_pauses_taps_down_and_the_number_comes_back_under_the_pedal():
-  """Revision 2026-12-10 (question 15, route 19 at 706 s): the driver passes on the gas with the number held down."""
+def test_with_the_switch_on_the_number_comes_back_under_the_pedal(monkeypatch):
+  """Revision 2026-12-10 (question 15, route 19 at 706 s): the driver passes on the gas with the number held down.
+  Switched OFF by the fix-up of 2026-12-11 (review S4) until the hand test; this is the behaviour behind the two
+  constants, kept tested for the commit that turns it back on."""
+  monkeypatch.setattr(L, "LIVE_TAPS_UP_UNDER_GAS", True)
+  monkeypatch.setattr(L, "BR_ACCEL_UNDER_GAS", True)
   w = capped()
   assert w.dash == 63
   w.run(12., gas=True)
@@ -176,14 +180,39 @@ def test_gas_pauses_taps_down_and_the_number_comes_back_under_the_pedal():
   clean(w)
 
 
-def test_gas_blocks_every_tap_with_the_switch_off(monkeypatch):
-  monkeypatch.setattr(L, "LIVE_TAPS_UP_UNDER_GAS", False)
-  monkeypatch.setattr(L, "BR_ACCEL_UNDER_GAS", False)
+def test_gas_blocks_every_tap_as_built():
+  """Review S4: as built, no tap in either direction under the gas pedal, on both sides, and the restore starts
+  2 s after he lifts."""
+  assert L.LIVE_TAPS_UP_UNDER_GAS is False and L.BR_ACCEL_UNDER_GAS is False
   w = capped()
   n = len(w.frames)
   w.run(12., gas=True)
   assert len(w.frames) == n and w.dash == 63
+  w.lead = None
+  w.run(12.)                                    # the road clears while he is still on the pedal: nothing
+  assert len(w.frames) == n and w.dash == 63 and w.out.restore_env_mask & LC.RE_GAS
+  w.run(1.9, gas=False)
+  assert len(w.frames) == n                     # 2 s after the pedal
+  w.run(40.)
+  assert w.dash == 70 and not any(r["frame"] and r["gas"] for r in w.trace)
   clean(w)
+
+
+def test_the_bridge_alone_refuses_an_accel_tap_under_the_gas_pedal():
+  """The controller says it is off; the bridge does not take its word for it."""
+  from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.tests.test_live_bridge import engaged
+  from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import live_bridge as B
+  b = engaged(below=2)
+  n = len(b.raised())
+  b.run(1., gas=True)
+  assert not b.tap(+1) and not b.tap(-1) and len(b.raised()) == n and b.core.refusal_mask == 1 << B.BR_ROW_DRIVER
+  b.run(0.1, gas=False)
+  n = len(b.raised()) + 2
+  b.step(ask=+1)
+  while len(b.raised()) < n:
+    b.step()
+  b.run(1., gas=True)                           # the pedal comes down two frames into an accel tap: the tap ends
+  assert len(b.raised()) == n and b.core.timing_ended == 0
 
 
 def test_driver_plus_press_while_capped_makes_the_dash_his_number():

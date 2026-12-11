@@ -154,6 +154,12 @@ class BridgeCore:
       return not s.gas and not s.blinker
     return L.BR_ACCEL_UNDER_GAS or not s.gas
 
+  def _driver_ends_tap(self, s: BridgeStep, direction: int) -> bool:
+    """The pedal or the blinker coming on in the middle of a tap (a physical button is checked apart)."""
+    if direction < 0:
+      return bool(s.gas or s.blinker)
+    return bool(s.gas and not L.BR_ACCEL_UNDER_GAS)
+
   def _low_speed(self, s: BridgeStep, direction: int) -> bool:
     """Review S3. No tap in either direction while the truck stands or is held at a stop, and no accel tap with the
     truck under BR_ACCEL_MIN_MPH (the decel floor of 50 mph is its own row). Nobody knows what the module does with
@@ -308,7 +314,7 @@ class BridgeCore:
       elif gap > L.BR_STEP_GAP_MAX_S or (adv is not None and adv > 1) or (now - t0) > L.BR_TAP_MAX_S:
         self._end_tap(timing=True)
       elif (s.button or self.latch != BL_NONE or not self.armed or self.stopped or not self._acc_ok(s) or s.standstill
-            or (direction < 0 and (s.gas or s.blinker))):
+            or self._driver_ends_tap(s, direction)):
         self._end_tap(timing=False)
       elif adv == 1:
         self._tap[2] = steps + 1
