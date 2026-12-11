@@ -1544,6 +1544,98 @@ class TestBlinkerHoldsCutIn:
     assert ShadowInputs(t=0.).blinker_on is False
 
 
+class TestBlinkerHoldsCapStart:
+  """v0.5: no cap starts while the blinker is on or for CAP_BLINKER_HOLD_S after it goes off. A running cap is left
+  alone. Set speed 72, truck and lead at 60 mph, 1.5 s gap: the cap entry test passes from the first cycle."""
+
+  N_WAIT = int(round(C.CAP_ENTER_PERSIST_S / C.DT_PLANNER))
+  N_HOLD = int(round(C.CAP_BLINKER_HOLD_S / C.DT_PLANNER))
+  # index of the first cap row in a run that starts one cycle after the last blinker cycle: the hold ends N_HOLD
+  # cycles after that cycle; the test clock adds 0.05 s steps, so the difference can read just under 3.0 there
+  FIRST = (N_HOLD - 1, N_HOLD)
+
+  @staticmethod
+  def _run(step, seconds, **kw):
+    return [step(C.DT_PLANNER, 60, 60, **kw) for _ in range(int(round(seconds / C.DT_PLANNER)))]
+
+  def test_cap_waits_for_the_blinker_and_three_seconds_more(self):
+    _, step = _policy_steps(v_set_mph=72)
+    on = self._run(step, 4.0, blinker_on=True)
+    assert not any(x.state == State.trafficCap for x in on)
+    # idle behind a slower lead, the same row as during the entry wait, with bit 7 once the wait itself is met
+    assert all(x.state == State.idle and x.reason == Reason.leadNotSlower for x in on)
+    assert [bool(x.raw_conditions & T.RAW_CAP_BLINKER) for x in on] == [i >= self.N_WAIT - 1 for i in range(len(on))]
+    off = self._run(step, C.CAP_BLINKER_HOLD_S + 0.5)
+    first = next(i for i, x in enumerate(off) if x.state == State.trafficCap)
+    assert first in self.FIRST
+    assert all(x.raw_conditions & T.RAW_CAP_BLINKER for x in off[:first])
+    assert not any(x.raw_conditions & T.RAW_CAP_BLINKER for x in off[first:])
+    assert off[first].reason == Reason.capping and off[first].v_shadow_target < 72 * MPH
+
+  def test_without_a_blinker_the_cap_starts_when_the_wait_is_met(self):
+    _, step = _policy_steps(v_set_mph=72)
+    ds = self._run(step, 2.0)
+    assert next(i for i, x in enumerate(ds) if x.state == State.trafficCap) == self.N_WAIT - 1
+    assert not any(x.raw_conditions & T.RAW_CAP_BLINKER for x in ds)
+
+  def test_a_running_cap_is_left_alone(self):
+    _, step = _policy_steps(v_set_mph=72)
+    before = self._run(step, 3.0)[-1]
+    assert before.state == State.trafficCap
+    ds = self._run(step, 5.0, blinker_on=True) + self._run(step, 4.0)
+    assert all(x.state == State.trafficCap and x.v_shadow_target == before.v_shadow_target for x in ds)
+    assert not any(x.raw_conditions & T.RAW_CAP_BLINKER for x in ds)
+
+  def test_no_cap_if_traffic_has_cleared_when_the_hold_ends(self):
+    _, step = _policy_steps(v_set_mph=72)
+    self._run(step, 2.0, blinker_on=True)
+    ds = self._run(step, C.CAP_BLINKER_HOLD_S + 2.0, lead_present=False)     # the lane he moved into is open
+    assert not any(x.state == State.trafficCap or x.raw_conditions & T.RAW_CAP_BLINKER for x in ds)
+
+  def test_the_entry_wait_runs_during_the_hold(self):
+    """A lead first seen while the blinker is on is capped when the hold ends, without a second wait."""
+    _, step = _policy_steps(v_set_mph=72)
+    step(2.0, 60, 60, lead_present=False, blinker_on=True)
+    ds = self._run(step, C.CAP_BLINKER_HOLD_S + 0.5)
+    assert next(i for i, x in enumerate(ds) if x.state == State.trafficCap) in self.FIRST
+
+  def test_a_coast_that_ends_under_the_blinker_hands_over_to_restore_then_cap(self):
+    _, step = _policy_steps(v_set_mph=72)
+    self._run(step, 1.0)
+    d = step(1.0, 60, 56, lead_a=-1.5)
+    assert d.state == State.earlyCoast
+    ds = self._run(step, C.COAST_EXIT_HOLD_S + 1.0, blinker_on=True, virtual_offset_units=-3)
+    assert ds[-1].state == State.restore and not any(x.state == State.trafficCap for x in ds)
+    assert ds[-1].raw_conditions & T.RAW_CAP_BLINKER
+    ds = self._run(step, C.CAP_BLINKER_HOLD_S + 0.5, virtual_offset_units=-3)
+    assert next(i for i, x in enumerate(ds) if x.state == State.trafficCap) in self.FIRST
+
+  def test_the_early_coast_is_not_held(self):
+    _, step = _policy_steps(v_set_mph=72)
+    self._run(step, 2.0, blinker_on=True)
+    d = step(1.0, 60, 56, lead_a=-1.5, blinker_on=True)
+    assert d.state == State.earlyCoast and d.reason == Reason.coastLeadDecel
+
+  def test_bit_is_the_blinker_alone(self):
+    """Not set when the accel hold or the entry wait is what keeps the cap out, and not while disengaged."""
+    policy, step = _policy_steps(v_set_mph=72)
+    self._run(step, 2.0, blinker_on=True, cruise_enabled=False)
+    d = step(C.DT_PLANNER, 60, 60, blinker_on=True, cruise_enabled=False)
+    assert not d.raw_conditions and d.cap_entry_held_s >= C.CAP_ENTER_PERSIST_S
+    d = step(C.DT_PLANNER, 60, 60, blinker_on=True)
+    assert d.raw_conditions & T.RAW_CAP_BLINKER
+    policy._accel_hold, policy._accel_press_t = True, policy._now
+    d = step(C.DT_PLANNER, 60, 60, blinker_on=True)
+    assert not (d.raw_conditions & T.RAW_CAP_BLINKER) and d.reason == Reason.capHold
+
+  def test_negative_hold_switches_the_rule_off(self, monkeypatch):
+    monkeypatch.setattr(C, "CAP_BLINKER_HOLD_S", -1.)
+    _, step = _policy_steps(v_set_mph=72)
+    ds = self._run(step, 2.0, blinker_on=True)
+    assert next(i for i, x in enumerate(ds) if x.state == State.trafficCap) == self.N_WAIT - 1
+    assert not any(x.raw_conditions & T.RAW_CAP_BLINKER for x in ds)
+
+
 def test_policy_is_deterministic_and_pure():
   """Two policies fed the same inputs produce identical decisions (no hidden global state)."""
   a, b = ShadowPolicy(), ShadowPolicy()

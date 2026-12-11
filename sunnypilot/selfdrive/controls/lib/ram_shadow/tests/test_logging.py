@@ -34,7 +34,7 @@ V04_COMMIT = "f3abc32dc"        # ram-shadow-v0.4: RamShadowLog fields 0 to 128
 N_V04_FIELDS = 129
 V05_FIELDS = ["blinkerOn"]      # appended by v0.5, in ordinal order from 129
 N_CYCLES = 400
-PINNED = (48, 0xC2893B25)       # (LOGIC_VERSION, constants CRC). v0.4 was (40, 0x2342F4FD), v0.3 with its review fixes (31, 0x0522BC68)
+PINNED = (49, 0xAE70D73A)       # (LOGIC_VERSION, constants CRC). v0.4 was (40, 0x2342F4FD), v0.3 with its review fixes (31, 0x0522BC68)
 
 
 def _field_table(struct_schema):
@@ -245,6 +245,7 @@ def test_v04_reader_reads_a_v05_message_and_this_reader_a_v04_one(v04_schema_run
     assert name in COLUMNS and name in old_row, name
   assert decode_masks({"rawConditions": "64"})["rawConditions_cutInBlinkerHeld"] == 1
   assert decode_masks({"rawConditions": "63"})["rawConditions_cutInBlinkerHeld"] == 0
+  assert decode_masks({"rawConditions": "128"})["rawConditions_capBlinkerHeld"] == 1
 
 
 def test_v03_reader_reads_a_v04_message(v03_schema_run):

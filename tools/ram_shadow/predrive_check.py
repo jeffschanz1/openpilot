@@ -25,13 +25,17 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, REPO_ROOT)
 
 RAW_SPEED_DROP, RAW_TIGHT_GAP = 1 << 4, 1 << 5     # rawConditions bits 4 and 5 (log only, cereal/custom.capnp @103)
-RAW_CUTIN_BLINKER = 1 << 6                         # rawConditions bit 6 (v0.5, log only)
+RAW_CUTIN_BLINKER, RAW_CAP_BLINKER = 1 << 6, 1 << 7   # rawConditions bits 6 and 7 (v0.5, log only)
 REQUIRED_STATES = ('trafficCap', 'earlyCoast', 'restore')
 # v0.5 paths the scenario must reach: (key of the counts dict, what it counts, message when it was never reached)
 V05_PATHS = (
   ("blinker_rows", "blinkerOn rows", "blinkerOn never set on the synthetic scenario (the blinker input is not read)"),
   ("cutin_blinker_rows", "rawConditions bit 6 rows",
    "rawConditions bit 6 (range collapse held back by the blinker, v0.5) never set on the synthetic scenario"),
+  ("cap_blinker_rows", "rawConditions bit 7 rows",
+   "rawConditions bit 7 (cap start held back by the blinker, v0.5) never set on the synthetic scenario"),
+  ("cap_entries_after_blinker", "cap entries on the row after bit 7",
+   "no traffic cap started on the cycle the blinker hold ended (v0.5)"),
 )
 
 
@@ -92,6 +96,7 @@ def main() -> int:
   speed_drop_rows = tight_gap_rows = cap_entries = cap_entries_after_wait = 0
   v05 = collections.Counter()
   prev_state = None
+  prev_raw = 0
   for i in range(n_cycles):
     mono, msgs = scen.step(i)
     sm.frame = i
@@ -114,6 +119,9 @@ def main() -> int:
       tight_gap_rows += bool(raw & RAW_TIGHT_GAP)
       v05["blinker_rows"] += bool(sh.blinkerOn)
       v05["cutin_blinker_rows"] += bool(raw & RAW_CUTIN_BLINKER)
+      v05["cap_blinker_rows"] += bool(raw & RAW_CAP_BLINKER)
+      v05["cap_entries_after_blinker"] += bool(state == 'trafficCap' and prev_state != 'trafficCap' and prev_raw & RAW_CAP_BLINKER)
+      prev_raw = raw
       if state == 'trafficCap' and prev_state != 'trafficCap':
         cap_entries += 1
         cap_entries_after_wait += float(sh.capEntryHeldS) >= C.CAP_ENTER_PERSIST_S - 1e-6

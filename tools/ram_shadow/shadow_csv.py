@@ -136,7 +136,7 @@ SCALARS = [
 # Bit names of the three v0.3 masks, lowest bit first (None = unused). See the comments in cereal/custom.capnp.
 MASK_BITS = {
   "rawConditions": ("leadDecel", "closing", "predicted", "cutIn", "speedDropCand", "tightGapCand",   # 4, 5: v0.4, log only
-                    "cutInBlinkerHeld"),                                                               # 6: v0.5, log only
+                    "cutInBlinkerHeld", "capBlinkerHeld"),                                             # 6, 7: v0.5, log only
   "coastGateMask": ("noLead", "timeGap", "leadFaster", "lowProb", "decelUnder", "closingUnder", "predUnder",
                     "persistence", "driverPause", "belowMinSpeed", "farThreshold"),
   "capGateMask": ("noLead", "timeGap", "notEnterGap", "cleared", "accelHold", "lostTimer", "egoLimit", "driverLimit"),

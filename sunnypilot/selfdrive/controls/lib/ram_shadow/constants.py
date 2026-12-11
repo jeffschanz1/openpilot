@@ -102,6 +102,15 @@ CAP_ENTER_PERSIST_S = 1.0       # [batch 4] a cap may start only after the entry
                                 # minute, cap time down 4%, no coast number changed. Flat from 1.0 to 2.0 s; 0.5 s leaves route
                                 # 3c. Staying in a cap and the cap target are unchanged. 0 switches the wait off.
 CAP_ENTER_HELD_MAX_S = 60.0     # the counter behind CAP_ENTER_PERSIST_S (logged as capEntryHeldS) stops counting here.
+CAP_BLINKER_HOLD_S = 3.0        # [batch 6] no cap may START while the truck's own blinker is on or for this long after it goes
+                                # off. Route 65 at 1065.2 s on video: Jeff signalled left at 1064.0 s and at 1065.5 s the cap came
+                                # in and tapped the virtual dash 69 to 65 while he was changing lanes. The live-cap design's
+                                # envelope already refuses a cap start within 3 s of a blinker, so with this the shadow's log
+                                # shows what the live cap would do. Replay over 92 routes (docs/v0.6_recommendations.md section
+                                # 4.2): caps started within 3 s of a blinker 16 to 0, cap time 111.1 to 110.3 minutes, moves
+                                # 1.75 to 1.74 and reversals 0.69 to 0.68 per ACC minute, no exit line moves. A running cap is
+                                # left alone: ending a cap on a blinker was rejected twice (v0.4, v0.5) because Jeff signals
+                                # often while staying behind the same traffic. A negative value switches the rule off.
 DWELL_DOWN_S = 1.0              # [feasibility F.4] "minimum dwell between changes (seconds, not frames)"; drop faster than raise.
 DWELL_UP_S = 3.0                # [feasibility C] a slower restore than drop is the mechanism that reduces the surge.
 REVERSAL_DWELL_UP_S = 6.0       # [drive 2] an upward target move must wait this long after the last downward move, across
@@ -211,10 +220,11 @@ DRIVER_PRESS_HOLDOFF_S = 1.5    # [drive 1] Jeff's own decel runs come at 4 to 5
                                 # above ICBM's 0.4 s re-entry; the resumed target uses the new cluster speed as the driver target.
 
 # --- logging (v0.3, v0.4) ------------------------------------------------------------------
-LOGIC_VERSION = 48              # logged as logicVersion: 30 = v0.3.0 (the build before its review, never driven), 31 = v0.3 with
+LOGIC_VERSION = 49              # logged as logicVersion: 30 = v0.3.0 (the build before its review, never driven), 31 = v0.3 with
                                 # the review fixes, the first v0.3 on the truck. 38 and 39 = v0.4 in the making (38 the cap entry
-                                # wait, 39 with the 30 s hold limit; never driven). 40 = v0.4: both, plus the logging fixes. 47, 48 = v0.5 in the making (47 the blinker input and
-                                # the cut-in trigger held back under it, 48 with the relative-speed range fix; never driven). 0 is what a v0.1 or v0.2 log reads, so it is
+                                # wait, 39 with the 30 s hold limit; never driven). 40 = v0.4: both, plus the logging fixes. 47, 48, 49 = v0.5 in the making (47 the blinker input and
+                                # the cut-in trigger held back under it, 48 with the relative-speed range fix, 49 with no cap start
+                                # under a blinker; never driven). 0 is what a v0.1 or v0.2 log reads, so it is
                                 # never a valid version. Bump it with every change to the logic or to a constant in this file:
                                 # tests/test_logging.py pins the pair (LOGIC_VERSION, constants CRC) and fails otherwise.
 LOG_LEAD_JUMP_M = 4.0           # [batch 3, batch 4] smallest range step that is logged as a lead switch, and the one-cycle step

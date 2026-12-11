@@ -98,7 +98,7 @@ def _event(service, mono_ns):
   return e
 
 
-N_CYCLES_FULL = 2200   # 110 s: all four phases of the Scenario below
+N_CYCLES_FULL = 2340   # 117 s: all four phases of the Scenario below
 
 
 class Scenario:
@@ -122,7 +122,10 @@ class Scenario:
   Phase 4, 100 s on (v0.5, the blinker rules): inside the cap of phase 3 the blinker is on from 101.0 to 103.5 s and
   from 101.5 s the range falls from 45 m to 20 m in 1.5 s behind a slower car, the truck's own lane change. The
   range-collapse condition is present and held back (rawConditions bit 6), so no coast starts, where the same
-  collapse at 52 s without a blinker started one."""
+  collapse at 52 s without a blinker started one. From 110.0 to 112.0 s there is no lead (the cap ends, a restore
+  begins), the blinker is on from 111.0 to 113.0 s, and at 112.0 s a slower lead is back: the cap entry wait is met
+  at 113.0 s, the blinker rule keeps the cap out for CAP_BLINKER_HOLD_S more (rawConditions bit 7), and the cap starts
+  about 116.0 s."""
 
   def __init__(self, n_cycles=400):
     self.n = n_cycles
@@ -133,7 +136,7 @@ class Scenario:
   @staticmethod
   def blinker(t):
     """The truck's own blinker (phase 4)."""
-    return 101.0 <= t < 103.5
+    return 101.0 <= t < 103.5 or 111.0 <= t < 113.0
 
   @staticmethod
   def _phase4_lead(t):
@@ -141,7 +144,11 @@ class Scenario:
     phase 2, and the slower car's closing speed stays under the closing trigger."""
     if t < 101.5:
       return True, 45., 60. * MPH, 0.
-    return True, max(20., 45. - 25. * (t - 101.5) / 1.5), 52. * MPH, 0.
+    if t < 110.0:
+      return True, max(20., 45. - 25. * (t - 101.5) / 1.5), 52. * MPH, 0.
+    if t < 112.0:
+      return False, 0., 0., 0.
+    return True, 30., 52. * MPH, 0.
 
   @staticmethod
   def _phase2_lead(t):

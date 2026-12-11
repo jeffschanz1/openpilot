@@ -90,6 +90,9 @@ RAW_SPEED_DROP, RAW_TIGHT_GAP = 1 << 4, 1 << 5
 # v0.5, log only: the range-collapse condition was present this cycle and the blinker rule held it back
 # (CUTIN_BLINKER_HOLD_S). Bit 3 is clear on such a cycle. Nothing but the log reads this bit.
 RAW_CUTIN_BLINKER = 1 << 6
+# v0.5, log only: a cap would start this cycle (entry test, entry wait and accel hold all pass) and only the blinker
+# rule keeps it out (CAP_BLINKER_HOLD_S). capGateMask has no free bit, so it is logged here.
+RAW_CAP_BLINKER = 1 << 7
 # coastGateMask
 CG_NO_LEAD, CG_TIME_GAP, CG_LEAD_FASTER, CG_LOW_PROB = 1 << 0, 1 << 1, 1 << 2, 1 << 3
 CG_DECEL_UNDER, CG_CLOSING_UNDER, CG_PRED_UNDER, CG_PERSISTENCE = 1 << 4, 1 << 5, 1 << 6, 1 << 7
@@ -563,9 +566,19 @@ class ShadowPolicy:
     d.cap_entry_held_s = self._cap_wanted_s
 
   def _cap_enter(self, inp: ShadowInputs, d: ShadowDecision) -> bool:
-    """A cap may start: no accel hold, and the entry test on the lead has held for CAP_ENTER_PERSIST_S without a
-    break (v0.4; v0.3 took one frame). Both callers use it, the entry from idle or restore and the hand-over from
-    a coast, where the test has normally been true for seconds already."""
+    """A cap may start: _cap_ready(), and the blinker is off and has been for CAP_BLINKER_HOLD_S (v0.5). The driver
+    signalling is about to change lanes or has just done it, and a set speed that drops in the middle of that is
+    unwelcome (route 65 at 1065 s on video). Only the start is held: _cap_stay() and the cap target do not read the
+    blinker, so a running cap is left alone, and a cap that is still due starts when the hold is over. Both callers
+    use this, the entry from idle or restore and the hand-over from a coast (which goes to restore instead)."""
+    if self._blinker_recent(inp, C.CAP_BLINKER_HOLD_S):
+      return False
+    return self._cap_ready(inp, d)
+
+  def _cap_ready(self, inp: ShadowInputs, d: ShadowDecision) -> bool:
+    """The cap start test before the blinker rule: no accel hold, and the entry test on the lead has held for
+    CAP_ENTER_PERSIST_S without a break (v0.4; v0.3 took one frame). At the hand-over from a coast the test has
+    normally been true for seconds already."""
     if self._accel_hold:
       return False
     if self._cap_wanted_s < C.CAP_ENTER_PERSIST_S - 1e-9:
@@ -595,7 +608,7 @@ class ShadowPolicy:
     range collapse). The closing threshold grows with ego speed because the same 1 m/s of camera-measured closing
     is routine gap regulation at 70 mph and an approaching slowdown at 35 mph."""
     d.closing_threshold = max(C.COAST_CLOSING_MIN_MS, C.COAST_CLOSING_REL * max(inp.v_ego, 0.))
-    d.raw_conditions = self._log_candidates(inp, d)   # log only (v0.4): bits 4 and 5, never returned from here
+    d.raw_conditions |= self._log_candidates(inp, d)   # log only (v0.4): bits 4 and 5, never returned from here
     # Graded by time gap (v0.3): a lead far ahead must be braking in earnest before the truck lifts for it. Near
     # leads keep the sensitive threshold; the closing trigger and the outer ceiling are the same at every gap.
     far = d.time_gap > C.COAST_FAR_TIME_GAP_S
@@ -776,6 +789,11 @@ class ShadowPolicy:
     self._update_accel_hold(inp, d, engaged)
     self._update_cap_wanted(inp, d)
     d.cap_gate_mask = self._cap_gates(inp, d)   # log only
+    # log only (v0.5): a cap is not running, it would start this cycle, and the blinker rule alone keeps it out.
+    # Evaluated on every engaged cycle, also through a driver pause or under the minimum speed, like bits 4 and 5.
+    if (engaged and self.state != State.trafficCap and self._blinker_recent(inp, C.CAP_BLINKER_HOLD_S)
+        and self._cap_ready(inp, d)):
+      d.raw_conditions |= RAW_CAP_BLINKER
 
     # Gates that produce "disabled": the shadow holds no opinion and forgets its offset.
     if not inp.platform_ok:

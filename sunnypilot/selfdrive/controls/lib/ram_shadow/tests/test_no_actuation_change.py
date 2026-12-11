@@ -196,7 +196,6 @@ def test_shadow_was_actually_active(runs):
   assert n_drop >= 40 and n_tight >= 8, (n_drop, n_tight)
   for r in rows:
     assert (r['rawTrigger'] != 'none') == bool(r['rawConditions'] & T.RAW_TRIGGER_BITS)
-    assert not (r['rawConditions'] & 128)
   only = [r for r in rows if r['rawConditions'] and not (r['rawConditions'] & T.RAW_TRIGGER_BITS)]
   assert len(only) >= 30 and all(r['rawTrigger'] == 'none' and r['triggerHeldS'] == 0. for r in only)
   assert sum(1 for r in only if r['state'] == 'idle' and r['plannedTaps'] == 0 and r['intendedPress'] == 'none') >= 30
@@ -214,6 +213,24 @@ def test_shadow_was_actually_active(runs):
              for i in held_back)
   assert not any(r['episodeEntryReason'] == 'coastCutIn' and r['state'] == 'earlyCoast' for r in rows[i_p4:i_p4 + 200])
   assert any(r['episodeEntryReason'] == 'coastCutIn' and r['state'] == 'earlyCoast' for r in rows[:i_p4])
+  # ... and no cap starts under the blinker. The lead is gone from 110 s (the cap ends, a restore runs), the blinker
+  # is on from 111 to 113 s, and the slower lead is back at 112 s. The entry test passes and its wait is met at
+  # 113 s (capGateMask clear, capEntryHeldS at the wait): v0.4 started the cap there. The blinker rule holds it out
+  # (bit 7 on every such row, which are restore or idle rows, never cap rows) and the cap starts on the first row
+  # CAP_BLINKER_HOLD_S after the last blinker row. The cap that was running when the blinker came on at 101 s and
+  # at 111 s was not ended by it.
+  i_off = max(i for i, r in enumerate(rows) if r['blinkerOn'])
+  i_cap = i_off + int(round(C.CAP_BLINKER_HOLD_S / H.DT))
+  assert i_cap in entries and i_cap + 20 < len(rows), (i_cap, entries)
+  cap_held = [i for i, r in enumerate(rows) if r['rawConditions'] & T.RAW_CAP_BLINKER]
+  assert cap_held == list(range(cap_held[0], i_cap)) and len(cap_held) >= int(C.CAP_BLINKER_HOLD_S / H.DT), (cap_held[:1], i_cap)
+  for i in cap_held:
+    assert rows[i]['state'] in ('restore', 'idle') and not (rows[i]['capGateMask'] & entry_test), i
+    assert rows[i]['capEntryHeldS'] >= need
+  assert not any(i_p4 < i < i_cap for i in entries)
+  for t_on in (101.0, 111.0):
+    i_on = int(round(t_on / H.DT))
+    assert rows[i_on]['blinkerOn'] and all(r['state'] == 'trafficCap' for r in rows[i_on - 5:i_on + 8]), t_on
   # the other v0.4 log fields moved: offsets were thrown away and counted, the brake relabel has nothing to do here
   assert rows[-1]['offsetDiscardCount'] >= 3 and 'driverBrake' not in {r['lastExitCause'] for r in rows}
   # the cap's exits and the coast's exits that were reached, as logged

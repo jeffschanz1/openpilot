@@ -577,7 +577,7 @@ struct RamShadowLog {
   # ---- v0.3 logging additions (append-only; every field reads 0 / none / false on a v0.1 or v0.2 log)
   # version
   logicVersion @92 :UInt16;         # 0 = v0.1 or v0.2 (tell apart by initData.gitBranch); 30 = v0.3 before its review (never driven), 31 = v0.3;
-                                    # 38, 39 = v0.4 in the making (never driven), 40 = v0.4; 47, 48 = v0.5 in the making (never driven)
+                                    # 38, 39 = v0.4 in the making (never driven), 40 = v0.4; 47, 48, 49 = v0.5 in the making (never driven)
   constantsCrc @93 :UInt32;         # zlib.crc32 of the sorted "NAME=repr(value)" lines of the numeric constants, computed once
 
   # episodes (an episode is one stay in trafficCap, earlyCoast or restore)
@@ -599,7 +599,10 @@ struct RamShadowLog {
                                     # at most 1.5 s), bit5 tight gap (time gap at most 0.9 s with closing at least 1.5 m/s).
                                     # rawTrigger and triggerHeldS only ever name bits 0 to 3.
                                     # v0.5, log only: bit6 the range-collapse condition was present and the blinker rule held it
-                                    # back (blinker on, or off for less than CUTIN_BLINKER_HOLD_S); bit3 is clear on such a row
+                                    # back (blinker on, or off for less than CUTIN_BLINKER_HOLD_S); bit3 is clear on such a row;
+                                    # bit7 a cap is not running and would start this cycle (capGateMask bits 0 to 2 and 4 clear,
+                                    # capEntryHeldS at CAP_ENTER_PERSIST_S) and only the blinker rule keeps it out (blinker on, or
+                                    # off for less than CAP_BLINKER_HOLD_S). It belongs with capGateMask, which has no free bit
   coastGateMask @104 :UInt16;       # which coast tests failed or held the policy this cycle, see bits below
   capGateMask @105 :UInt8;          # what kept the cap out, or limits its target, see bits below
   moveBlockMask @106 :UInt16;       # why the target or a tap did not move, see bits below
