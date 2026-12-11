@@ -227,14 +227,23 @@ class RamShadowController:
       self._constants_crc = constants_crc()
     except Exception:
       self._constants_crc = 0
-    # DASM tap, log only. Opened on the first cycle the shadow is on (never on another car, never with the kill
-    # file present), dropped when the shadow is switched off, and given up for the drive after DASM_ERROR_LIMIT
-    # faults in the guarded call below. dasm=False: no tap at all (offline replay). An object: that tap (tests).
+    # DASM tap, log only. Its `can` subscriber is opened HERE, when the controller is built, and never inside a planner
+    # cycle (review N2: the reader slot is taken at process start, see dasm_tap._real_asked), and only if the shadow
+    # is on at that moment: never on another car, never with the kill file present. A process that starts with the
+    # kill file present has no tap for its whole life, also when the file is removed later (the dasm fields then stay
+    # 0, state off, until plannerd starts again). The tap is dropped when the shadow is switched off, and given up
+    # for the drive after DASM_ERROR_LIMIT faults in the guarded call below. dasm=False: no tap at all (offline
+    # replay). An object: that tap (tests).
     self._dasm = None if (dasm is None or dasm is False) else dasm
     self._dasm_wanted = dasm is not False and dasm_tap is not None
     self._dasm_faults = 0
     self._dasm_dead = False
     self._read_params(force=True)
+    if self._dasm is None and self._dasm_wanted and self.platform_ok and self.param_on:
+      try:
+        self._dasm = dasm_tap.DasmTap()           # never raises; no socket leaves it in TS_NO_SOCKET
+      except Exception:
+        self._dasm = None
     # Live traffic cap. None unless the arming file armed it when this process started (a fresh install has no such
     # file); with None every line below that mentions self.live is skipped and this class is the v0.5 shadow.
     # live_event is the one thing the planner reads: publish the screen message this cycle.
@@ -273,7 +282,7 @@ class RamShadowController:
       self._held_cycles[k] = 0
     self._cluster_units_prev = None
     self._t_prev = None
-    self._dasm = None   # the tap's socket is let go with it; a later switch-on opens a new one
+    self._dasm = None   # the tap's socket is let go with it. A later switch-on opens no new one (review N2)
 
   def _buttons(self, sm, inp: ShadowInputs, msg) -> None:
     ss_sp = sm['selfdriveStateSP']
@@ -552,9 +561,8 @@ class RamShadowController:
       return
     tap = self._dasm
     if tap is None:
-      if not self._dasm_wanted:
-        return                                    # no tap in this process: every dasm field stays 0 (state off)
-      tap = self._dasm = dasm_tap.DasmTap()       # never raises; no socket leaves it in TS_NO_SOCKET
+      return                                      # no tap in this process: every dasm field stays 0 (state off).
+                                                  # None is never opened from here, inside a cycle (review N2)
     s = tap.poll()
     # every value is range-clamped before anything is done with it, whatever the tap handed over
     state, rng, kph, flags = clamp_int(s.state, U8), clamp_int(s.range_m, U8), clamp_int(s.target_kph, U8), clamp_int(s.flags, U8)

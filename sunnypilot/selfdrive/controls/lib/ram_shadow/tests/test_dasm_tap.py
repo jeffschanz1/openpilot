@@ -22,6 +22,11 @@ BUS = 2
 KILL_FILE = os.path.join(tempfile.mkdtemp(prefix="ram_shadow_dasm_"), "ram_shadow_disabled")   # absent unless a test makes it
 
 
+@pytest.fixture(autouse=True)
+def _first_ask_of_the_process(monkeypatch):
+  monkeypatch.setattr(D, "_real_asked", False)     # every test starts as a fresh process: the one real ask is still open
+
+
 def d4(rng, b30=1, b42=1, dist=0, noise=0x05):
   return bytes([0x11, 0x22, 0x33, (b30 << 6) | noise, 0x55, (b42 << 2) | dist | 0x10, 0x77, rng])
 
@@ -452,6 +457,43 @@ def test_the_real_open_asks_for_a_plain_non_blocking_subscriber(monkeypatch):
   assert tap.sample.state == D.TS_RUNNING and seen == [("can", {"conflate": False, "timeout": 0})]
 
 
+def count_opens(monkeypatch):
+  """Stand in for cereal.messaging.sub_sock and count the calls: each one is a reader slot of the `can` queue."""
+  from cereal import messaging
+  seen = []
+
+  def sub_sock(endpoint, **kw):
+    seen.append((endpoint, kw))
+    return H.FakeCanSock()
+
+  monkeypatch.setattr(messaging, "sub_sock", sub_sock)
+  return seen
+
+
+def test_a_process_asks_for_the_real_subscriber_once_and_never_again(monkeypatch):
+  """Review N2. msgq has 15 reader slots per queue and gives none back, so the second ask of a process gets no
+  socket, whatever became of the first tap: still running, switched off, closed, or failed to open."""
+  seen = count_opens(monkeypatch)
+  first = D.DasmTap()
+  assert first.sample.state == D.TS_RUNNING and len(seen) == 1
+  assert D.DasmTap().sample.state == D.TS_NO_SOCKET and len(seen) == 1
+  first.close()
+  assert first.sample.state == D.TS_OFF and first._sock is None and first.poll().state == D.TS_OFF
+  assert D.DasmTap().sample.state == D.TS_NO_SOCKET and len(seen) == 1
+  assert D.DasmTap(sock=H.FakeCanSock()).sample.state == D.TS_RUNNING      # a socket handed in is not an ask
+  # an ask that fails is not repeated either
+  from cereal import messaging
+  calls = []
+
+  def boom(endpoint, **kw):
+    calls.append(endpoint)
+    raise OSError("no queue")
+
+  monkeypatch.setattr(messaging, "sub_sock", boom)
+  monkeypatch.setattr(D, "_real_asked", False)
+  assert D.DasmTap().sample.state == D.TS_NO_SOCKET and D.DasmTap().sample.state == D.TS_NO_SOCKET and calls == ["can"]
+
+
 # ------------------------------------------------------------------------------------------ the guarded call in shadow.py
 @pytest.fixture(autouse=True)
 def _own_kill_file(monkeypatch):
@@ -502,6 +544,73 @@ def test_the_kill_file_drops_the_tap_and_another_car_never_has_one():
   assert planner.ram_shadow is not None and not planner.ram_shadow.platform_ok
   rows = drive_more(planner, 5)
   assert planner.ram_shadow._dasm is None and all(not any(r[f] for f in DASM_FIELDS) for r in rows)
+
+
+def test_the_subscriber_is_opened_when_the_controller_is_built_and_never_in_a_cycle(monkeypatch):
+  """Review N2: one ask per process, at construction. Cycles, a kill-file toggle and a second controller add none."""
+  seen = count_opens(monkeypatch)
+  planner = LongitudinalPlanner(H.make_cp(), H.make_cp_sp())
+  rs = planner.ram_shadow
+  assert len(seen) == 1 and rs._dasm is not None and rs._dasm.sample.state == D.TS_RUNNING and rs.frame == 0
+  rows = drive_more(planner, 20)
+  assert len(seen) == 1 and all(r["dasmTapState"] == D.TS_RUNNING for r in rows)
+  try:
+    with open(KILL_FILE, "wb") as f:
+      f.write(b"")
+    rs._read_params(force=True)
+    drive_more(planner, 3, start=120)
+  finally:
+    os.remove(KILL_FILE)
+  rs._read_params(force=True)
+  rows = drive_more(planner, 20, start=123)
+  assert len(seen) == 1 and all(r["enabled"] for r in rows)
+  second = LongitudinalPlanner(H.make_cp(), H.make_cp_sp())
+  drive_more(second, 5)
+  assert len(seen) == 1 and second.ram_shadow._dasm.sample.state == D.TS_NO_SOCKET
+
+
+def test_started_with_the_kill_file_present_there_is_no_tap_for_the_life_of_the_process(monkeypatch):
+  seen = count_opens(monkeypatch)
+  try:
+    with open(KILL_FILE, "wb") as f:
+      f.write(b"")
+    planner = LongitudinalPlanner(H.make_cp(), H.make_cp_sp())
+    rs = planner.ram_shadow
+    assert not rs.param_on and rs._dasm is None and seen == []
+    drive_more(planner, 3)
+  finally:
+    os.remove(KILL_FILE)
+  rs._read_params(force=True)
+  rows = drive_more(planner, 20, start=103)
+  assert seen == [] and rs._dasm is None and rs.error_count == 0
+  assert all(r["enabled"] and not any(r[f] for f in DASM_FIELDS) for r in rows)
+
+
+def test_another_car_and_a_replay_never_ask(monkeypatch):
+  seen = count_opens(monkeypatch)
+  planner = LongitudinalPlanner(H.make_cp("TOYOTA_COROLLA_TSS2"), H.make_cp_sp())
+  drive_more(planner, 5)
+  from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.shadow import RamShadowController
+  RamShadowController(H.make_cp(), H.make_cp_sp(), dasm=False)
+  assert seen == [] and planner.ram_shadow._dasm is None
+
+
+def test_the_predrive_check_takes_the_controllers_one_subscriber_and_lets_it_go(monkeypatch):
+  """Review N2: the check opens no subscriber of its own. It reads the answer of the one the controller opened and
+  closes it before the synthetic drive, and with the device onroad the controller is kept from asking at all."""
+  from openpilot.tools.ram_shadow import predrive_check as P
+  seen = count_opens(monkeypatch)
+  planner = LongitudinalPlanner(H.make_cp(), H.make_cp_sp())
+  tap = planner.ram_shadow._dasm
+  assert P.real_can_subscriber(planner) == "opened" and len(seen) == 1
+  assert planner.ram_shadow._dasm is None and tap._sock is None and tap.sample.state == D.TS_OFF
+  assert P.real_can_subscriber(planner) == "not asked" and len(seen) == 1
+  src = open(P.__file__, encoding="utf-8").read()
+  assert "DasmTap()" not in src and "sub_sock" not in src
+  # onroad: the flag the check sets keeps the controller from asking
+  monkeypatch.setattr(D, "_real_asked", True)
+  planner = LongitudinalPlanner(H.make_cp(), H.make_cp_sp())
+  assert P.real_can_subscriber(planner) == "no socket" and len(seen) == 1
 
 
 def drive_more(planner, n, start=100):

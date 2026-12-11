@@ -13,8 +13,9 @@ Nothing decides on these values. RamShadowController writes them into appended f
 longitudinalPlanSP.ramShadow after the decision of the cycle is final, and no code reads them back.
 
 What this module can and cannot do:
-  - It opens ONE subscriber. It holds no publisher and nothing that can reach CAN, and it imports cereal only (no
-    car, panda or opendbc code, no DBC, no parser).
+  - It opens ONE subscriber, and this process opens the real one at most once (see _real_asked below). It holds no
+    publisher and nothing that can reach CAN, and it imports cereal only (no car, panda or opendbc code, no DBC, no
+    parser).
   - poll() never raises and never blocks: every receive is non-blocking, at most DASM_MAX_DRAIN messages are taken
     off the queue in one call, only the newest DASM_MAX_EVENTS of them are kept, and at most DASM_MAX_FRAMES frames
     of one message are looked at. Nothing it holds grows.
@@ -46,6 +47,15 @@ _PAT5 = int(C.DASM_DAS5_ADDR).to_bytes(4, "little")
 _SRC_OFFSET = 6                 # CanData.src within the struct's data word (address is bytes 0 to 3)
 _MAX_MATCHES = 32               # after this many near misses in one message it is simply decoded
 _MAX_SEGMENTS = 16              # a `can` message is one capnp segment; more than this is not a message
+
+# Reader slots (review N2, 2026-12-11). msgq gives every queue 15 reader slots (NUM_READERS in msgq/msgq.h). A
+# subscriber takes one when it is opened and msgq has no call that gives it back: closing only unmaps the queue. The
+# 16th subscriber of a queue evicts all the others, and each of them, card's CAN socket included, then registers
+# again at the newest message and loses what it had not read. So the real `can` subscriber is asked for at most ONCE
+# in the life of a process, whatever becomes of the tap that asked: a second DasmTap() gets no socket (TS_NO_SOCKET).
+# RamShadowController asks when it is built, before the first planner cycle, so the slot is taken at process start
+# with those of the other processes and never from inside a cycle.
+_real_asked = False
 
 
 def _framed(dat) -> bool:
@@ -139,6 +149,10 @@ class DasmTap:
         from cereal import log
         self._Event = log.Event
       if sock is None:
+        global _real_asked
+        if _real_asked:
+          raise RuntimeError("this process has asked for its one can subscriber already")
+        _real_asked = True                        # before the call: a call that fails half way is not tried again
         from cereal import messaging
         sock = messaging.sub_sock('can', conflate=False, timeout=0)
       if sock is None or not callable(getattr(sock, "receive", None)):
@@ -158,6 +172,14 @@ class DasmTap:
     s.state = state
     s.range_m = s.target_kph = s.flags = s.events = 0
     s.range_age_ms = s.speed_age_ms = AGE_NONE_MS
+
+  def close(self) -> None:
+    """Let the socket go and do no more work (the pre-drive check, when it has seen what it wanted). The reader slot
+    itself is not given back by msgq, see _real_asked. Never raises."""
+    try:
+      self._disable(TS_OFF)
+    except Exception:
+      self._sock = None
 
   def poll(self) -> DasmSample:
     """Once per planner cycle. Never raises, never blocks. Returns the one DasmSample of this tap."""

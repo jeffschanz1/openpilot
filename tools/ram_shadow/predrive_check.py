@@ -108,13 +108,34 @@ def live_cap_section(planner) -> list:
   return failures
 
 
-def dasm_report(tap_rows, events, stubs) -> list:
+def real_can_subscriber(planner):
+  """Whether the real `can` subscriber opened, without holding it. The controller asks for it once, when it is built
+  (dasm_tap._real_asked: msgq has 15 reader slots per queue, none is ever given back, and the 16th subscriber evicts
+  all the others). This check takes that one tap's answer and lets its socket go at once, before the synthetic drive.
+  It never opens a second subscriber. Returns "opened", "no socket", or "not asked" (shadow off, or the device is
+  onroad: see main)."""
+  try:
+    from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import dasm_tap as D
+    rs = getattr(planner, "ram_shadow", None)
+    tap = getattr(rs, "_dasm", None)
+    if tap is None:
+      return "not asked"
+    opened = tap.sample.state == D.TS_RUNNING
+    tap.close()
+    rs._dasm = None
+    return "opened" if opened else "no socket"
+  except Exception as e:
+    return f"error {type(e).__name__}: {e}"
+
+
+def dasm_report(tap_rows, events, stubs, real="not asked") -> list:
   """The DASM tap (docs/dasm_logging_design.md, log only). tap_rows: (dasmTapState, dasmFlags, dasmTapUs, dasmRangeAgeMs,
   dasmSpeedAgeMs) per cycle of the synthetic drive, in which the tap read a `can` feed of the truck's shape (five
   messages of about sixty frames per cycle) through its real decode on this machine. Prints the cost per planner
   cycle and gates on it: the check fails when the median is above the budget the tap itself enforces on the road
   (DASM_BUDGET_MEDIAN_US). Then the worst case, ten messages all decoded, and whether the real `can` subscriber
-  opens here. Nothing is published and nothing can reach the car from here. Returns the failures."""
+  opened when the controller was built (real, from real_can_subscriber). Nothing is published and nothing can reach
+  the car from here. Returns the failures."""
   failures = []
   try:
     from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import constants as C
@@ -149,12 +170,15 @@ def dasm_report(tap_rows, events, stubs) -> list:
     worst.sort()
     print(f"dasm tap worst case ({C.DASM_MAX_EVENTS} messages decoded in one cycle) us median={worst[100]} max={worst[-1]} "
           f"(a call over {C.DASM_SLOW_POLL_US} counts toward switching the tap off)")
-    real = D.DasmTap()
-    opened = real.sample.state == D.TS_RUNNING
-    print(f"dasm tap: the real `can` subscriber {'opens' if opened else 'does NOT open'} here"
-          + (" (expected: msgq is a stub on this machine)" if "msgq" in stubs else ""))
-    if not opened and "msgq" not in stubs:
-      failures.append("dasm tap: cannot open the `can` subscriber; on the road the dasm fields would stay empty (state 2)")
+    if real == "not asked":
+      print("dasm tap: the real `can` subscriber was not asked for (the device is onroad, or the shadow was off when "
+            "the controller was built)")
+    else:
+      opened = real == "opened"
+      print(f"dasm tap: the real `can` subscriber {'opens' if opened else 'does NOT open'} here ({real}; one reader "
+            "slot of the `can` queue, let go at once)" + (" (expected: msgq is a stub on this machine)" if "msgq" in stubs else ""))
+      if not opened and "msgq" not in stubs:
+        failures.append("dasm tap: cannot open the `can` subscriber; on the road the dasm fields would stay empty (state 2)")
   except Exception as e:
     failures.append(f"dasm tap section raised {type(e).__name__}: {e}")
   return failures
@@ -185,8 +209,26 @@ def main() -> int:
     failures.append("shadow package failed to import; plannerd would run as stock")
   print(f"kill file {C.KILL_FILE}: {'PRESENT (shadow off)' if os.path.exists(C.KILL_FILE) else 'absent (shadow on)'}")
 
+  # The controller opens its one real `can` subscriber when it is built. With the device onroad that would take a
+  # reader slot of the live queue next to plannerd's and card's (review N2), so there the check does not ask at all.
+  onroad = False
+  try:
+    from openpilot.common.params import Params
+    onroad = bool(Params().get_bool("IsOnroad"))
+  except Exception:
+    onroad = False
+  if onroad:
+    try:
+      from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import dasm_tap
+      dasm_tap._real_asked = True
+      print("device is ONROAD: the real `can` subscriber is not opened by this check")
+    except Exception:
+      pass
   CP, CP_SP = H.make_cp(), H.make_cp_sp()
   planner = LongitudinalPlanner(CP, CP_SP)
+  real = real_can_subscriber(planner)
+  if onroad:
+    real = "not asked"
   if planner.ram_shadow is None:
     failures.append("controller construction failed (see cloudlog)")
     print("FAIL: planner.ram_shadow is None")
@@ -265,7 +307,7 @@ def main() -> int:
     failures.append(f"shadow compute max {max(compute)} us is too close to the 50 ms planner budget")
 
   if planner.ram_shadow is not None and planner.ram_shadow.param_on:
-    failures.extend(dasm_report(tap_rows, tap_events, H.STUBS_INSTALLED))
+    failures.extend(dasm_report(tap_rows, tap_events, H.STUBS_INSTALLED, real))
   failures.extend(live_cap_section(planner))
 
   print(f"done in {time.perf_counter() - t0:.1f} s")
