@@ -1,5 +1,5 @@
 """
-Every number of the live traffic cap (docs/live_cap_design.md, v2 with the revision of 2026-12-10), in one place.
+Every number of the live traffic cap (docs/live_cap_design.md, v2 with its revisions up to v2.4 of 2026-12-11), in one place.
 
 Kept apart from constants.py on purpose: constants.py is checksummed into the shadow's log (constantsCrc) and pinned
 by a test together with LOGIC_VERSION, and the shadow instance must stay exactly what ram-shadow-v0.5 ran. Nothing
@@ -13,7 +13,12 @@ the bridge, tests/test_live_bridge.py checks the pairs).
 This module imports nothing.
 """
 
-LIVE_LOGIC_VERSION = 1          # logged as liveLogicVersion on armed rows. 1 = the stage 0 laptop build, never driven.
+LIVE_LOGIC_VERSION = 2          # logged as liveLogicVersion on armed rows. 1 = the stage 0 laptop build through its first
+                                # fix-up and the findings F1 to F3 (never driven, never armed). 2 = with the fix-up of
+                                # 2026-12-11 after the review of F1 to F4: the release of ignored decel taps (S1), the cap
+                                # off for the drive after the third stop 21 (N7) and stop causes 22 and 23, the core's own
+                                # refusal of a speed that is not finite (N9). Bump it with every change to armed behaviour
+                                # or to a LIVE_* or BR_* constant; tests/test_live_controller.py pins it.
 
 # --- arming (section 4.4) -------------------------------------------------------------------
 ARM_FILE = "/data/ram_live_cap_armed"   # one word: test, once or keep. Never created by this code. Outside

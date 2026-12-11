@@ -521,6 +521,15 @@ def test_controller_is_at_least_as_strict_as_the_bridge():
   assert L.ARM_WORDS == {"test": L.ARM_TEST, "once": L.ARM_ONCE, "keep": L.ARM_KEEP} and L.ARM_NONE == 0
 
 
+def test_the_live_logic_version_is_pinned():
+  """Review N1: the number moves with every change to armed behaviour. 2 = the fix-up of 2026-12-11 (S1, N7, N9).
+  The stop causes it brought are appended, never renumbered."""
+  assert L.LIVE_LOGIC_VERSION == 2
+  assert (LC.SC_UP_UNANSWERED, LC.SC_DOWN_IGNORED_DRIVE, LC.SC_UP_UNANSWERED_DRIVE) == (21, 22, 23)
+  from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import constants as C
+  assert C.LOGIC_VERSION == 51                                  # the shadow's own: no decision and no log field changed
+
+
 # ------------------------------------------------------------------------------------------ review S2
 def restoring(drop_at_dash):
   """Capped at 63 under D 70, the road clears, and the module ignores the accel tap sent with the dash at
