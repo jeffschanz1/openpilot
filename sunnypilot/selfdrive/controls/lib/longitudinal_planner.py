@@ -167,5 +167,13 @@ class LongitudinalPlannerSP:
         self.ram_shadow_publish_errors += 1
         if self.ram_shadow_publish_errors <= 5:
           cloudlog.exception("ram_shadow: publish hook failed (count=%d)", self.ram_shadow_publish_errors)
+      # Ram live traffic cap: its one screen message (docs/live_cap_design.md section 10). live_event is False on every
+      # cycle unless the cap was armed when plannerd started, so disarmed the event list above is left as it is.
+      try:
+        if self.ram_shadow.live_event:
+          self.events_sp.add(custom.OnroadEventSP.EventName.ramLiveCapOff)
+          longitudinalPlanSP.events = self.events_sp.to_msg()
+      except Exception:
+        pass
 
     pm.send('longitudinalPlanSP', plan_sp_send)

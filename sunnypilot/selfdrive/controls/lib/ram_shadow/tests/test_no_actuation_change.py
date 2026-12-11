@@ -10,6 +10,11 @@ sub-struct) and the ICBM outputs computed from longitudinalPlanSP are byte-ident
   C. shadow code absent (update_and_fill replaced by a no-op), i.e. the tree before this feature
   D. shadow raising an exception every cycle (fail-safe path)
   E. the logging block (the v0.3 and v0.4 fields, and v0.5's blinkerOn) raising every cycle (it has its own guard: the decision data of the row must survive)
+  F. the live traffic cap's arming file appearing mid-run (ignored until the next start: live cap design section 4.4)
+
+The live traffic cap is DISARMED in all six: no arming file exists when the planner is built. Disarmed, the planner's
+outputs, its event list included, must be what ram-shadow-v0.5 publishes, and every live field of ramShadow stays
+at its default. The armed cases are in test_live_planner.py and the card stage in test_live_card.py.
 
 Native modules missing on the test machine are replaced by stubs (tests/stubs.py); on device the real ones load.
 """
@@ -22,6 +27,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.tests import planner
 from cereal import log, custom
 from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import constants as C
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import live_constants as L
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import shadow as shadow_mod
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import target as T
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.controller import IntelligentCruiseButtonManagement
@@ -65,12 +71,17 @@ def _icbm_trace(lpsp_bytes_list):
 
 
 KILL_FILE = os.path.join(tempfile.mkdtemp(prefix="ram_shadow_kill_"), "ram_shadow_disabled")
+ARM_FILE = os.path.join(os.path.dirname(KILL_FILE), "ram_live_cap_armed")   # absent when every planner here is built
+ARM_APPEARS_AT = 600            # config F: the cycle on which the arming file is created (30 s, inside the long cap)
+DISARMED_CONFIGS = ("param_off", "absent", "faulting", "log_faulting", "arm_file_mid_run")
 
 
 def _run(config):
   CP = H.make_cp()
   CP_SP = H.make_cp_sp()
   C.KILL_FILE = KILL_FILE   # read at controller construction; keeps the test off /data
+  L.ARM_FILE = ARM_FILE     # the same for the live cap's arming file
+  assert not os.path.exists(ARM_FILE)
   if config == "param_off":
     with open(KILL_FILE, "wb") as f:
       f.write(b"")
@@ -89,9 +100,22 @@ def _run(config):
       planner.ram_shadow._fill_log_fields = log_boom
     return planner
 
+  scenario = H.Scenario
+  if config == "arm_file_mid_run":
+    class scenario(H.Scenario):
+      def step(self, i):
+        if i == ARM_APPEARS_AT:
+          with open(ARM_FILE, "wb") as f:
+            f.write(b"keep")
+        return super().step(i)
+
   try:
-    planner, out = H.run_planner(factory, H.Scenario, N_CYCLES)
+    planner, out = H.run_planner(factory, scenario, N_CYCLES)
+    assert planner.ram_shadow.live is None and planner.ram_shadow.live_event is False
   finally:
+    if os.path.exists(ARM_FILE):
+      assert config == "arm_file_mid_run"
+      os.remove(ARM_FILE)
     if config == "param_off":
       try:
         os.remove(KILL_FILE)
@@ -102,7 +126,7 @@ def _run(config):
 
 @pytest.fixture(scope="module")
 def runs():
-  return {cfg: _run(cfg) for cfg in ("active", "param_off", "absent", "faulting", "log_faulting")}
+  return {cfg: _run(cfg) for cfg in ("active",) + DISARMED_CONFIGS}
 
 
 def test_shadow_was_actually_active(runs):
@@ -327,7 +351,7 @@ def test_faulting_logging_block_keeps_the_decision_data(runs):
   assert last['logicVersion'] == C.LOGIC_VERSION and last['episodeId'] == 0
 
 
-@pytest.mark.parametrize("other", ["param_off", "absent", "faulting", "log_faulting"])
+@pytest.mark.parametrize("other", DISARMED_CONFIGS)
 def test_longitudinal_plan_identical(runs, other):
   a = runs["active"][1]
   b = runs[other][1]
@@ -336,7 +360,7 @@ def test_longitudinal_plan_identical(runs, other):
     assert _plan_dict(lp_a) == _plan_dict(lp_b), f"longitudinalPlan differs at cycle {i} (active vs {other})"
 
 
-@pytest.mark.parametrize("other", ["param_off", "absent", "faulting", "log_faulting"])
+@pytest.mark.parametrize("other", DISARMED_CONFIGS)
 def test_longitudinal_plan_sp_identical_outside_shadow(runs, other):
   a = runs["active"][1]
   b = runs[other][1]
@@ -362,11 +386,29 @@ def test_vtarget_and_source_match_sp_arbitration(runs):
         assert sh.vShadowTarget < sp.vTarget - 0.1   # the shadow wanted less, and the planner ignored it
 
 
-@pytest.mark.parametrize("other", ["param_off", "absent", "faulting", "log_faulting"])
+@pytest.mark.parametrize("other", DISARMED_CONFIGS)
 def test_icbm_outputs_identical(runs, other):
   ta = _icbm_trace([sp for _, sp in runs["active"][1]])
   tb = _icbm_trace([sp for _, sp in runs[other][1]])
   assert ta == tb
+
+
+def test_disarmed_live_cap_leaves_no_trace(runs):
+  """Disarmed at start, in every configuration and with an arming file appearing mid-run: the event list is what the
+  planner publishes without the feature (the live cap's event name never appears), every live field of ramShadow is
+  at its default, and the run with the file appearing is the active run row for row, wall-clock fields aside."""
+  live_fields = [f for f in custom.RamShadowLog.schema.fieldnames if f.startswith("live")]
+  assert len(live_fields) == 36
+  for cfg, (_, out) in runs.items():
+    for i, (_, lpsp) in enumerate(out):
+      with log.Event.from_bytes(lpsp) as ev:
+        assert all(str(e.name) != "ramLiveCapOff" for e in ev.longitudinalPlanSP.events), (cfg, i)
+        rs = ev.longitudinalPlanSP.ramShadow
+        assert not any(getattr(rs, f) for f in live_fields), (cfg, i)
+  wall = {'monoTime', 'computeTimeUs'}
+  for i, ((_, a), (_, b)) in enumerate(zip(runs["active"][1], runs["arm_file_mid_run"][1], strict=True)):
+    sa, sb = _plan_sp_dict_and_bytes(a)[3], _plan_sp_dict_and_bytes(b)[3]
+    assert {k: v for k, v in sa.items() if k not in wall} == {k: v for k, v in sb.items() if k not in wall}, i
 
 
 def test_shadow_module_has_no_actuation_imports():

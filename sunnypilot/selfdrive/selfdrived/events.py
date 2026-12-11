@@ -72,6 +72,24 @@ def speed_limit_pre_active_alert(CP: car.CarParams, CS: car.CarState, sm: messag
     Priority.LOW, VisualAlert.none, AudibleAlertSP.promptSingleLow, .1)
 
 
+def ram_live_cap_off_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  # Ram live traffic cap stopped (docs/live_cap_design.md section 10). The two numbers come from the planner's log
+  # fields; without them the text falls back to the plain one. Must never raise: this runs in selfdrived.
+  text = "Set speed is yours."
+  try:
+    rs = sm['longitudinalPlanSP'].ramShadow
+    dash, yours = int(rs.liveDashMph), int(rs.liveChosenMph)
+    if 0 < dash < yours:
+      text = f"Set speed {dash}, yours was {yours}."
+  except Exception:
+    pass
+  return Alert(
+    "Traffic cap off",
+    text,
+    AlertStatus.normal, AlertSize.mid,
+    Priority.LOW, VisualAlert.none, AudibleAlert.prompt, 6.)
+
+
 class EventsSP(EventsBase):
   def __init__(self):
     super().__init__()
@@ -244,3 +262,10 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       Priority.MID, VisualAlert.none, AudibleAlert.prompt, 3.),
   },
 }
+
+# Ram live traffic cap: published by plannerd only when the cap was armed at start and has stopped. Added this way
+# so that this file still imports against a schema that does not have the name yet (a partly updated checkout).
+if hasattr(EventNameSP, "ramLiveCapOff"):
+  EVENTS_SP[EventNameSP.ramLiveCapOff] = {
+    ET.PERMANENT: ram_live_cap_off_alert,
+  }

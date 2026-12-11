@@ -29,6 +29,12 @@ from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.target import (Shado
                                                                             State, Reason, ACTIVE_STATES, to_units, floor_ms)
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.virtual_press import VirtualTapScheduler, TapOutput
 
+# Live traffic cap (docs/live_cap_design.md). Imported defensively: without it the shadow runs exactly as before.
+try:
+  from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.live_hook import LiveCapController
+except Exception:
+  LiveCapController = None
+
 AssistState = custom.LongitudinalPlanSP.SpeedLimit.AssistState
 VisionState = custom.LongitudinalPlanSP.SmartCruiseControl.VisionState
 MapState = custom.LongitudinalPlanSP.SmartCruiseControl.MapState
@@ -210,6 +216,16 @@ class RamShadowController:
     except Exception:
       self._constants_crc = 0
     self._read_params(force=True)
+    # Live traffic cap. None unless the arming file armed it when this process started (a fresh install has no such
+    # file); with None every line below that mentions self.live is skipped and this class is the v0.5 shadow.
+    # live_event is the one thing the planner reads: publish the screen message this cycle.
+    self.live = None
+    self.live_event = False
+    if LiveCapController is not None:
+      try:
+        self.live = LiveCapController.create(CP_SP, self.platform_ok, self.kill_file)
+      except Exception:
+        self.live = None
 
   # ------------------------------------------------------------------------------------------
   def set_platform_ok(self, ok: bool) -> None:
@@ -513,6 +529,7 @@ class RamShadowController:
     """Fill longitudinalPlanSP.ramShadow. Never raises. Returns nothing."""
     t0 = time.perf_counter()
     self.frame += 1
+    self.live_event = False
     try:
       msg.frame = clamp_int(self.frame, U32)
       msg.monoTime = time.monotonic_ns()
@@ -535,6 +552,10 @@ class RamShadowController:
         return
       self._was_enabled = True
       inp = self._gather(sm, planner, msg)
+      if self.live is not None:
+        # armed only: the live controller runs on the real dash and hands back the inputs for the shadow instance
+        # (the same, with the driver's target D as the dash). It never raises.
+        inp, self.live_event = self.live.step(sm, inp, msg)
       d = self.policy.update(inp)
       tap = self.scheduler.update(
         t=inp.t,
