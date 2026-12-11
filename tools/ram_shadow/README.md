@@ -88,6 +88,22 @@ back by the blinker (bit 7) with the cap starting when the hold ends, and an upw
 rule (`moveBlockMask` bit 7). Exit code 0 means go. Then, with the truck running but parked, `tmux a`
 should show plannerd with no traceback.
 
+## The DASM tap (log only, from logicVersion 51)
+
+The shadow also listens to the `can` service with one read-only subscriber of its own (`ram_shadow/dasm_tap.py`,
+design `docs/dasm_logging_design.md` option C) and logs the camera and radar module's own target from two frames on
+bus 2: `dasmRangeM` (DAS_4 byte 7, metres, 254 or 255 = no target), `dasmTargetKph` (DAS_5 byte 3), `dasmFlags`
+(bit 0 the module has a target, bit 1 target inside about 80 m, bits 2 and 3 a new DAS_4 or DAS_5 frame this cycle,
+bit 4 the distance setting, bit 5 target present), the age of each frame, and `dasmNeededDecel`. No decision reads
+any of it: the shadow decides exactly as v0.5. `dasmTapState` says what the tap is doing: 1 running, 2 no socket,
+3 a fault (after three, off for the drive), 4 switched off because its own cost went over budget (median above 2 ms
+per planner cycle over 10 s, or three single calls over 10 ms), 0 off with the shadow. `dasmTapUs` is its cost on
+every row. The kill file switches the tap off with the rest. The pre-drive check runs the tap over a synthetic `can`
+feed of the truck's shape, prints its cost per cycle on that machine, and fails if the median is above the budget
+or if the real `can` subscriber cannot be opened on the device. `extract_shadow_log.py` prints the `dasmTapState`
+histogram and the median, 99th percentile and maximum of `dasmTapUs`. An offline replay has no tap (its dasm columns
+are 0).
+
 ## Reading the log
 
     python3 tools/ram_shadow/extract_shadow_log.py -o day1.csv ROUTE--0/qlog.zst ROUTE--1/qlog.zst

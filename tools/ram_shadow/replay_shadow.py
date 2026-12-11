@@ -95,7 +95,9 @@ def make_controller(force_platform: bool, fingerprint_override: str | None = Non
   cp.carFingerprint = fingerprint_override or "UNKNOWN"
   cp_sp = custom.CarParamsSP.new_message()
   cp_sp.pcmCruiseSpeed = True
-  return cls(cp.as_reader(), cp_sp.as_reader(), force_platform=force_platform, kill_file="")
+  # dasm=False: no DASM tap offline. The tap listens to the live `can` service, which a replay must never open; the
+  # dasm* columns of a replay are therefore 0 (the device's own log has them)
+  return cls(cp.as_reader(), cp_sp.as_reader(), force_platform=force_platform, kill_file="", dasm=False)
 
 
 class _NoWriter:

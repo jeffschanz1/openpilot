@@ -47,6 +47,7 @@ def extract(paths, out_csv, with_can=False):
   can_state = {"das4_set_kph": "", "das4_set_mph": "", "das4_acc_state": "", "das4_dist": ""}
   health = collections.Counter()
   compute = []
+  dasm_us = []
   for path in paths:
     for ev in iter_events(path, health):
       which = ev.which()
@@ -87,6 +88,10 @@ def extract(paths, out_csv, with_can=False):
       health["inputsClamped_max"] = max(health["inputsClamped_max"], int(row["inputsClamped"] or 0))
       if row["computeTimeUs"]:
         compute.append(int(row["computeTimeUs"]))
+      health[f"dasmTapState:{row.get('dasmTapState', 0) or 0}"] += 1   # 0 off or an older log, 1 running, 2 no socket, 3 errors, 4 over budget
+      if str(row.get("dasmTapState", "")) == "1":
+        dasm_us.append(int(row["dasmTapUs"] or 0))
+        health["dasmTapDropped_last"] = int(row["dasmTapDropped"] or 0)
   rows.sort(key=lambda r: r["logMonoTime"])
   for r in rows:
     r["t_s"] = f"{(r['logMonoTime'] - (t0 or 0)) / 1e9:.3f}"
@@ -98,6 +103,11 @@ def extract(paths, out_csv, with_can=False):
   if compute:
     health["computeTimeUs_median"] = int(statistics.median(compute))
     health["computeTimeUs_max"] = max(compute)
+  if dasm_us:                                    # the DASM tap's own cost (rlog rows; the qlog has every tenth)
+    dasm_us.sort()
+    health["dasmTapUs_median"] = dasm_us[len(dasm_us) // 2]
+    health["dasmTapUs_p99"] = dasm_us[int(0.99 * (len(dasm_us) - 1))]
+    health["dasmTapUs_max"] = dasm_us[-1]
   return health
 
 

@@ -108,6 +108,58 @@ def live_cap_section(planner) -> list:
   return failures
 
 
+def dasm_report(tap_rows, events, stubs) -> list:
+  """The DASM tap (docs/dasm_logging_design.md, log only). tap_rows: (dasmTapState, dasmFlags, dasmTapUs, dasmRangeAgeMs,
+  dasmSpeedAgeMs) per cycle of the synthetic drive, in which the tap read a `can` feed of the truck's shape (five
+  messages of about sixty frames per cycle) through its real decode on this machine. Prints the cost per planner
+  cycle and gates on it: the check fails when the median is above the budget the tap itself enforces on the road
+  (DASM_BUDGET_MEDIAN_US). Then the worst case, ten messages all decoded, and whether the real `can` subscriber
+  opens here. Nothing is published and nothing can reach the car from here. Returns the failures."""
+  failures = []
+  try:
+    from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import constants as C
+    from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import dasm_tap as D
+    from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.tests import planner_harness as H
+    states = collections.Counter(r[0] for r in tap_rows)
+    us = sorted(r[2] for r in tap_rows if r[0] == D.TS_RUNNING)
+    if not us:
+      print(f"dasm tap: not running on the synthetic drive (states {dict(states)})")
+      return ["dasm tap: never ran on the synthetic drive"]
+    med, p99 = us[len(us) // 2], us[int(0.99 * (len(us) - 1))]
+    both = sum(1 for r in tap_rows if r[1] & (D.FL_DAS4_NEW | D.FL_DAS5_NEW))
+    fresh = sum(1 for r in tap_rows if r[3] < 100 and r[4] < 100)
+    print(f"dasm tap: states={dict(states)} cost per cycle us median={med} p99={p99} max={us[-1]} over {len(us)} cycles "
+          f"(budget: median {C.DASM_BUDGET_MEDIAN_US}); messages decoded per cycle mean={sum(events) / max(1, len(events)):.2f} "
+          f"max={max(events)}; rows with a new frame {both}, with both ages under 100 ms {fresh}")
+    if med > C.DASM_BUDGET_MEDIAN_US:
+      failures.append(f"dasm tap median cost {med} us per cycle is above its budget of {C.DASM_BUDGET_MEDIAN_US} us")
+    if states.get(D.TS_RUNNING, 0) != len(tap_rows):
+      failures.append(f"dasm tap did not stay running on the synthetic drive: {dict(states)}")
+    if both < 0.9 * len(tap_rows) or fresh < 0.9 * len(tap_rows):
+      failures.append("dasm tap: the frames of the synthetic feed were not read on most cycles")
+    # worst case: every one of the ten kept messages decoded (each holds both frame headers, cut short, so none is usable)
+    sock = H.FakeCanSock()
+    tap = D.DasmTap(sock=sock, clock=lambda: 0)
+    msgs = [H.can_message(k, [(0x100 + j, bytes(8), 0) for j in range(58)] + [(H.DAS_4, bytes(3), 2), (H.DAS_5, bytes(1), 2)])
+            for k in range(C.DASM_MAX_EVENTS)]
+    worst = []
+    for _ in range(200):
+      sock.q.extend(msgs)
+      worst.append(tap.poll().poll_us)
+    worst.sort()
+    print(f"dasm tap worst case ({C.DASM_MAX_EVENTS} messages decoded in one cycle) us median={worst[100]} max={worst[-1]} "
+          f"(a call over {C.DASM_SLOW_POLL_US} counts toward switching the tap off)")
+    real = D.DasmTap()
+    opened = real.sample.state == D.TS_RUNNING
+    print(f"dasm tap: the real `can` subscriber {'opens' if opened else 'does NOT open'} here"
+          + (" (expected: msgq is a stub on this machine)" if "msgq" in stubs else ""))
+    if not opened and "msgq" not in stubs:
+      failures.append("dasm tap: cannot open the `can` subscriber; on the road the dasm fields would stay empty (state 2)")
+  except Exception as e:
+    failures.append(f"dasm tap section raised {type(e).__name__}: {e}")
+  return failures
+
+
 def main() -> int:
   failures = []
   t0 = time.perf_counter()
@@ -144,6 +196,9 @@ def main() -> int:
 
   scen = H.Scenario()
   sm = H.FakeSubMaster()
+  # the DASM tap reads a synthetic `can` feed of the truck's shape through its real decode, timed by its own stopwatch
+  can_sock = H.attach_dasm(planner, "feed", filler=58, timed=True)
+  tap_rows, tap_events = [], []
   states = collections.Counter()
   compute = []
   cycle_us = []
@@ -154,6 +209,7 @@ def main() -> int:
   prev_raw = 0
   for i in range(n_cycles):
     mono, msgs = scen.step(i)
+    H.feed_dasm(can_sock, scen, i, mono)
     sm.frame = i
     for s, e in msgs.items():
       sm.set(s, e, mono)
@@ -183,6 +239,8 @@ def main() -> int:
         cap_entries_after_wait += float(sh.capEntryHeldS) >= C.CAP_ENTER_PERSIST_S - 1e-6
       prev_state = state
       compute.append(int(sh.computeTimeUs))
+      tap_rows.append((int(sh.dasmTapState), int(sh.dasmFlags), int(sh.dasmTapUs), int(sh.dasmRangeAgeMs), int(sh.dasmSpeedAgeMs)))
+      tap_events.append(int(sh.dasmTapEvents))
       err = int(sh.errorCount)
       last = str(sh.lastError)
   print(f"{n_cycles} synthetic cycles: states={dict(states)}")
@@ -206,6 +264,8 @@ def main() -> int:
   if max(compute) > 20000:
     failures.append(f"shadow compute max {max(compute)} us is too close to the 50 ms planner budget")
 
+  if planner.ram_shadow is not None and planner.ram_shadow.param_on:
+    failures.extend(dasm_report(tap_rows, tap_events, H.STUBS_INSTALLED))
   failures.extend(live_cap_section(planner))
 
   print(f"done in {time.perf_counter() - t0:.1f} s")
