@@ -34,7 +34,7 @@ V04_COMMIT = "f3abc32dc"        # ram-shadow-v0.4: RamShadowLog fields 0 to 128
 N_V04_FIELDS = 129
 V05_FIELDS = ["blinkerOn"]      # appended by v0.5, in ordinal order from 129
 N_CYCLES = 400
-PINNED = (47, 0x310C274C)       # (LOGIC_VERSION, constants CRC). v0.4 was (40, 0x2342F4FD), v0.3 with its review fixes (31, 0x0522BC68)
+PINNED = (48, 0xC2893B25)       # (LOGIC_VERSION, constants CRC). v0.4 was (40, 0x2342F4FD), v0.3 with its review fixes (31, 0x0522BC68)
 
 
 def _field_table(struct_schema):
@@ -441,6 +441,41 @@ def test_real_bad_inputs_are_still_counted():
   assert san.target(1e9) == 150.0 and san.count == 3
   assert san.target(-50.) == -10.0 and san.count == 4
   assert san.target("x") == 0. and san.count == 5
+
+
+def test_relative_speed_is_not_clamped_at_minus_ten():
+  """v0.5: the lead's relative speed has its own range, -60 to 60 m/s. Until v0.4 it went through the speed range
+  (-10 to 150), so a closing speed above 10 m/s reached the policy and the log as exactly -10 and was counted in
+  inputsClamped. Every other input keeps its range."""
+  from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import shadow as SH
+  assert SH.REL_SPEED == (-60., 60.) and SH.SPEED == (-10., 150.)
+  planner = LongitudinalPlanner(H.make_cp(), H.make_cp_sp())
+  sm, scen = H.FakeSubMaster(), H.Scenario()
+  for v_rel, want, clamped in ((-9., -9., 0), (-10., -10., 0), (-12.5, -12.5, 0), (-25., -25., 0), (-60., -60., 0),
+                               (-75., -60., 3), (70., 60., 3), (float("nan"), 0., 3)):
+    mono, msgs = scen.step(100)                       # 5 s into the scenario: a lead is present
+    rs = msgs['radarState'].radarState
+    rs.leadOne.vRel = v_rel
+    rs.leadTwo.status = True
+    rs.leadTwo.vRel = v_rel
+    for s, e in msgs.items():
+      sm.set(s, e, mono)
+    ev = log.Event.new_message()
+    msg = ev.init('longitudinalPlanSP').ramShadow
+    inp = planner.ram_shadow._gather(sm, planner, msg)
+    assert inp.lead_v_rel == pytest.approx(want), v_rel
+    assert msg.leadOne.vRel == pytest.approx(want) and msg.leadTwo.vRel == pytest.approx(want), v_rel
+    assert msg.inputsClamped == clamped, (v_rel, msg.inputsClamped)    # three reads: leadOne as input and as snapshot, leadTwo
+
+
+def test_closing_speed_above_ten_reaches_the_policy():
+  """The filtered closing speed follows a 15 m/s approach (it stopped at 10 before v0.5)."""
+  policy = ShadowPolicy()
+  d = None
+  for i in range(60):
+    d = policy.update(ShadowInputs(t=i * C.DT_PLANNER, cruise_enabled=True, v_ego=30., v_cluster=32., v_driver=32.,
+                                   lead_present=True, lead_d_rel=55., lead_v_lead=15., lead_v_rel=-15., lead_prob=0.95))
+  assert d.closing == pytest.approx(15., abs=1e-3)
 
 
 def test_plan_has_lead_equals_lead_one_present(shadow_rows):

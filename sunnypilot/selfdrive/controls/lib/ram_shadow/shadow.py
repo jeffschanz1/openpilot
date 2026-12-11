@@ -93,6 +93,9 @@ def f32(v, lo: float = -F32_MAX, hi: float = F32_MAX) -> float:
 
 # plausible physical ranges used both for the policy inputs and for the logged copies
 SPEED = (-10., 150.)      # m/s
+REL_SPEED = (-60., 60.)   # m/s, lead minus ego (v0.5). v0.1 to v0.4 put vRel through SPEED, so a closing speed above 10 m/s read
+                          # exactly -10 in the policy input and in the log and was counted in inputsClamped: 38 engaged frames
+                          # in 92 routes, none of which could change a decision (every threshold on closing is 2.5 m/s or less)
 ACCEL = (-50., 50.)       # m/s2
 DIST = (-10., 1000.)      # m
 PROB = (0., 1.)
@@ -287,7 +290,7 @@ class RamShadowController:
     l1 = rs.leadOne
     inp.lead_present = bool(l1.status)
     inp.lead_d_rel = san(l1.dRel, DIST)
-    inp.lead_v_rel = san(l1.vRel, SPEED)
+    inp.lead_v_rel = san(l1.vRel, REL_SPEED)
     inp.lead_v_lead = san(l1.vLead, SPEED)
     inp.lead_a = san(l1.aLeadK, ACCEL)
     inp.lead_prob = san(l1.modelProb, PROB)
@@ -326,7 +329,7 @@ class RamShadowController:
     for dst, src in ((msg.leadOne, rs.leadOne), (msg.leadTwo, rs.leadTwo)):
       dst.present = bool(src.status)
       dst.dRel = san(src.dRel, DIST)
-      dst.vRel = san(src.vRel, SPEED)
+      dst.vRel = san(src.vRel, REL_SPEED)
       dst.vLead = san(src.vLead, SPEED)
       dst.aLeadK = san(src.aLeadK, ACCEL)
       dst.aLeadTau = san(src.aLeadTau, (0., 100.))

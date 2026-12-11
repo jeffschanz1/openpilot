@@ -577,7 +577,7 @@ struct RamShadowLog {
   # ---- v0.3 logging additions (append-only; every field reads 0 / none / false on a v0.1 or v0.2 log)
   # version
   logicVersion @92 :UInt16;         # 0 = v0.1 or v0.2 (tell apart by initData.gitBranch); 30 = v0.3 before its review (never driven), 31 = v0.3;
-                                    # 38, 39 = v0.4 in the making (never driven), 40 = v0.4; 47 = v0.5 in the making (never driven)
+                                    # 38, 39 = v0.4 in the making (never driven), 40 = v0.4; 47, 48 = v0.5 in the making (never driven)
   constantsCrc @93 :UInt32;         # zlib.crc32 of the sorted "NAME=repr(value)" lines of the numeric constants, computed once
 
   # episodes (an episode is one stay in trafficCap, earlyCoast or restore)
@@ -661,7 +661,8 @@ struct RamShadowLog {
   struct LeadSnapshot {
     present @0 :Bool;
     dRel @1 :Float32;
-    vRel @2 :Float32;
+    vRel @2 :Float32;               # lead minus ego. v0.1 to v0.4 logs: limited to -10 m/s (a faster approach reads exactly -10);
+                                    # from v0.5 (logicVersion 48 on) the range is -60 to 60
     vLead @3 :Float32;
     aLeadK @4 :Float32;
     aLeadTau @5 :Float32;

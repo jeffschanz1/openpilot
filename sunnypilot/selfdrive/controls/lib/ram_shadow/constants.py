@@ -211,10 +211,10 @@ DRIVER_PRESS_HOLDOFF_S = 1.5    # [drive 1] Jeff's own decel runs come at 4 to 5
                                 # above ICBM's 0.4 s re-entry; the resumed target uses the new cluster speed as the driver target.
 
 # --- logging (v0.3, v0.4) ------------------------------------------------------------------
-LOGIC_VERSION = 47              # logged as logicVersion: 30 = v0.3.0 (the build before its review, never driven), 31 = v0.3 with
+LOGIC_VERSION = 48              # logged as logicVersion: 30 = v0.3.0 (the build before its review, never driven), 31 = v0.3 with
                                 # the review fixes, the first v0.3 on the truck. 38 and 39 = v0.4 in the making (38 the cap entry
-                                # wait, 39 with the 30 s hold limit; never driven). 40 = v0.4: both, plus the logging fixes. 47 = v0.5 in the making (the blinker input and the
-                                # cut-in trigger held back under it; never driven). 0 is what a v0.1 or v0.2 log reads, so it is
+                                # wait, 39 with the 30 s hold limit; never driven). 40 = v0.4: both, plus the logging fixes. 47, 48 = v0.5 in the making (47 the blinker input and
+                                # the cut-in trigger held back under it, 48 with the relative-speed range fix; never driven). 0 is what a v0.1 or v0.2 log reads, so it is
                                 # never a valid version. Bump it with every change to the logic or to a constant in this file:
                                 # tests/test_logging.py pins the pair (LOGIC_VERSION, constants CRC) and fails otherwise.
 LOG_LEAD_JUMP_M = 4.0           # [batch 3, batch 4] smallest range step that is logged as a lead switch, and the one-cycle step
