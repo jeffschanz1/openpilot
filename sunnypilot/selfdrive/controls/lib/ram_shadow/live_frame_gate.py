@@ -10,6 +10,11 @@ Anything else removes the tap frame and latches the gate for the life of the obj
 gate removes every tap frame.
 
 Written from the specification alone. Standard library only, no openpilot imports.
+
+Added in the fix-up of 2026-12-11 (review nit N3, by the fix-up agent, who had seen the first half): a
+frame on 0xB1 bus 2 whose byte 0 has the accel or the decel bit set and is not exactly 0x04 or 0x08 (both
+bits, or one of them together with cancel or resume) is not a frame the stock builder can make from one
+button. It is removed and latches the gate, announced or not. Before, it was "not a tap frame" and passed.
 """
 import math
 
@@ -28,11 +33,11 @@ GATE_TAP_REUSED = 6
 
 TIME_TOL_S = 1e-9
 
-_OTHER, _TAP, _CANCEL_RESUME = 0, 1, 2
+_OTHER, _TAP, _CANCEL_RESUME, _BAD_TAP = 0, 1, 2, 3
 
 
 def _classify(frame) -> int:
-  """_TAP, _CANCEL_RESUME or _OTHER. An entry that cannot be read as a frame is _OTHER."""
+  """_TAP, _CANCEL_RESUME, _BAD_TAP or _OTHER. An entry that cannot be read as a frame is _OTHER."""
   try:
     if frame[0] == ADDR_BUTTONS and frame[2] == BUS_BUTTONS:
       b0 = frame[1][0]
@@ -40,6 +45,8 @@ def _classify(frame) -> int:
         return _TAP
       if b0 == BYTE_CANCEL or b0 == BYTE_RESUME:
         return _CANCEL_RESUME
+      if _plain_int(b0) and b0 & (BYTE_ACCEL | BYTE_DECEL):
+        return _BAD_TAP           # the accel or decel bit together with another bit: never built from one button
   except Exception:
     pass
   return _OTHER
@@ -113,11 +120,15 @@ class FrameGate:
 
     tap_idx = []
     has_cancel_resume = False
+    has_bad = False
     try:
       for i, frame in enumerate(can_sends):
         kind = _classify(frame)
         if kind == _TAP:
           tap_idx.append(i)
+        elif kind == _BAD_TAP:
+          tap_idx.append(i)       # removed with the tap frames, whatever else is true of this step
+          has_bad = True
         elif kind == _CANCEL_RESUME:
           has_cancel_resume = True
     except Exception:
@@ -127,7 +138,10 @@ class FrameGate:
     if not tap_idx:
       return can_sends
 
-    cause = self._judge(can_sends[tap_idx[0]], len(tap_idx), has_cancel_resume, announced, now_s)
+    if has_bad:
+      cause = self._latch_cause if self._latched else GATE_MALFORMED
+    else:
+      cause = self._judge(can_sends[tap_idx[0]], len(tap_idx), has_cancel_resume, announced, now_s)
     if cause == GATE_OK:
       return can_sends
 

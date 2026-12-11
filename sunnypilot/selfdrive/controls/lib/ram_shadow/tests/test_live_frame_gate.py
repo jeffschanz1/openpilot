@@ -520,13 +520,14 @@ def random_non_tap_frame(rng):
     return btn(rng.choice([0x04, 0x08]), rng.randrange(16) << 4, rng.randrange(256), bus=rng.choice([0, 1, 3]))
   if kind == 3:   # tap byte, wrong address
     return Can(rng.choice([0xB0, 0xB2, 0x1B1, 0x23, 0]), bytes([rng.choice([0x04, 0x08]), 0, 0]), 2)
-  if kind == 4:   # button frame on bus 2 with some other byte 0
-    b0 = rng.choice([b for b in range(256) if b not in (0x04, 0x08)])
+  if kind == 4:   # button frame on bus 2 with some other byte 0. Since the fix-up of 2026-12-11 (review nit N3) a byte 0
+    # with the accel or decel bit among other bits is removed too, so "non tap" here means neither bit set
+    b0 = rng.choice([b for b in range(256) if not b & 0x0C])
     return btn(b0, rng.randrange(256), rng.randrange(256))
   if kind == 5:   # empty button frame
     return Can(0xB1, b"", 2)
   f = Can(rng.randrange(0x800), dat, rng.randrange(4))
-  return Can(f.address, f.dat, 0) if is_tap(f) else f
+  return Can(f.address, f.dat, 0) if (f.address == 0xB1 and f.src == 2 and len(f.dat) > 0 and f.dat[0] & 0x0C) else f
 
 
 def test_identity_on_2000_random_lists_without_tap_frame():
@@ -699,3 +700,66 @@ def test_property_20000_random_steps():
   assert frames > 500 and taps > 150, (frames, taps)
   assert clean_runs >= 10
   assert causes == set(range(7)), causes
+
+
+# ---- fix-up of 2026-12-11, review nit N3: the accel or decel bit together with another bit
+BAD_BYTES = [0x0C, 0x05, 0x09, 0x14, 0x18, 0x0D, 0x1C, 0x84, 0xFF]
+
+
+@pytest.mark.parametrize("b0", BAD_BYTES)
+@pytest.mark.parametrize("announced", [None, ACCEL, DECEL])
+def test_a_frame_with_the_accel_or_decel_bit_and_another_bit_is_removed_and_latches(b0, announced):
+  g = FrameGate()
+  bad = btn(b0)
+  lst = [STEER, bad, CANCEL]
+  if announced is not None:
+    g.announce(1, announced)
+  out = g.check(lst, 10.0)
+  assert out == [STEER, CANCEL] and out is not lst and lst == [STEER, bad, CANCEL]
+  assert g.latched and g.latch_cause == G.GATE_MALFORMED and g.removed_frames == 1 and g.frames_total == 0
+  # latched for good: a well formed, announced tap is removed afterwards
+  lst2, out2 = step(g, 11.0, 2, ACCEL, [STEER, tap(ACCEL)])
+  assert out2 == [STEER] and g.removed_frames == 2
+
+
+def test_a_bad_frame_takes_the_good_tap_frame_of_its_step_with_it():
+  g = FrameGate()
+  g.announce(1, DECEL)
+  lst = [tap(DECEL), STEER, btn(0x0C)]
+  assert g.check(lst, 5.0) == [STEER] and g.latched and g.removed_frames == 2 and g.frames_total == 0
+
+
+@pytest.mark.parametrize("frame", [
+  Can(0xB1, bytes([0x0C, 0, 0]), 0),        # the wheel's own bus
+  Can(0xB1, bytes([0x0C, 0, 0]), 1),
+  Can(0xB2, bytes([0x0C, 0, 0]), 2),        # another address
+  btn(0x00), btn(0x01), btn(0x10), btn(0x11), btn(0x02), btn(0x20), btn(0x80), btn(0x03),   # no accel or decel bit
+  Can(0xB1, b"", 2),
+  (0xB1, [0x0C + 0.0, 0, 0], 2),            # byte 0 is not an int: cannot be read as a button frame, left alone
+])
+def test_the_gate_is_still_the_identity_on_everything_without_those_bits_on_bus_2(frame):
+  g = FrameGate()
+  lst = [STEER, frame]
+  assert g.check(lst, 1.0) is lst and not g.latched and g.removed_frames == 0
+
+
+def test_bad_frames_in_the_random_run_never_get_out():
+  rng = random.Random(77)
+  for _ in range(200):
+    g = FrameGate()
+    t = 100.0
+    for k in range(60):
+      t += DT
+      lst = noise(rng)
+      if rng.random() < 0.5:
+        g.announce(k // 7 + 1, rng.choice([ACCEL, DECEL]))
+      if rng.random() < 0.3:
+        lst.insert(rng.randrange(len(lst) + 1), tap(rng.choice([ACCEL, DECEL]), k))
+      if rng.random() < 0.05:
+        lst.insert(rng.randrange(len(lst) + 1), btn(rng.choice(BAD_BYTES), rng.randrange(256)))
+      had_bad = any(f[0] == 0xB1 and f[2] == 2 and f[1][0] in BAD_BYTES for f in lst)
+      out = g.check(lst, t)
+      assert not any(f[0] == 0xB1 and f[2] == 2 and f[1][0] in BAD_BYTES for f in out)
+      if had_bad:
+        assert g.latched and not any(is_tap(f) for f in out)
+      assert [f for f in out if not is_tap(f)] == [f for f in lst if not is_tap(f) and not (f[0] == 0xB1 and f[2] == 2 and f[1][0] in BAD_BYTES)]
