@@ -91,16 +91,18 @@ def live_cap_section(planner) -> list:
     print(f"live cap harness: taps={len(taps)} frames={len(w.frames)} longest press {worst_n} frames, {worst_ms:.0f} ms "
           f"(limits {L.BR_FRAMES_PER_TAP}, {L.BR_TAP_MAX_S * 1000:.0f}); requests={w.core.n_req} confirmed={w.core.n_conf} "
           f"missed={w.core.n_miss} bridge refusals={w.bridge.refusals} latch={w.bridge.latch} gate removed={w.bridge.gate.removed_frames}")
-    print(f"live cap bridge step us median={statistics.median(step_us):.0f} max={max(step_us):.0f} over {len(step_us)} steps "
-          f"(card runs one every 10000)")
+    p99 = sorted(step_us)[int(0.99 * (len(step_us) - 1))]
+    print(f"live cap bridge step us median={statistics.median(step_us):.0f} p99={p99:.0f} max={max(step_us):.0f} over "
+          f"{len(step_us)} steps (card runs one every 10000; BridgeCore.step only, not the carState reads of the real hook)")
     if not taps or w.dash != 70:
       failures.append("live cap harness: the cap and restore scenario did not run to the end")
     if worst_n > L.BR_FRAMES_PER_TAP or worst_ms > L.BR_TAP_MAX_S * 1000. + 1e-6:
       failures.append(f"live cap harness: a press of {worst_n} frames, {worst_ms:.0f} ms")
     if w.bridge.refusals or w.bridge.latch or w.bridge.gate.latched or w.core.hard_latch or w.core.n_miss:
       failures.append("live cap harness: a refusal, a latch or a missed tap in the clean scenario")
-    if max(step_us) > 2000.:
-      failures.append(f"live cap bridge step max {max(step_us):.0f} us is too slow for card's 10 ms step")
+    # judged on the 99th percentile (review nit N6): one garbage-collection pause on the comma must not fail a check
+    if p99 > 2000.:
+      failures.append(f"live cap bridge step p99 {p99:.0f} us is too slow for card's 10 ms step")
   except Exception as e:
     failures.append(f"live cap section raised {type(e).__name__}: {e}")
   return failures

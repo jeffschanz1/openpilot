@@ -25,8 +25,10 @@ controller). Design and provenance of every constant: `constants.py`.
 
 This branch also carries the first live step of `docs/live_cap_design.md` (in the project folder, not in this repo): single
 accel and decel button taps that hold the set speed a few mph above slower traffic at highway speed and take it back to the
-driver's number. It is a laptop build. It has not been reviewed, pushed, installed or driven, and nothing may arm it on the
-truck before the review of hard rule 3 and Jeff's go-ahead for each stage of the design's section 14.
+driver's number. It is a laptop build. It has not been pushed, installed or driven, and nothing may arm it on the
+truck before the review of hard rule 3 and Jeff's go-ahead for each stage of the design's section 14. (Reviewed once,
+`docs/live_cap_v0_review_findings.md`: fit for a disarmed install, not for an armed stage. The fix-up commits that
+followed need their own focused review.)
 
 - Disarmed is the default and needs nothing: with no file `/data/ram_live_cap_armed` when plannerd and card start, no live
   object is built in either process, card's control step and the planner's outputs are what `ram-shadow-v0.5` publishes
@@ -34,6 +36,15 @@ truck before the review of hard rule 3 and Jeff's go-ahead for each stage of the
 - Arming is that file with one word, read once by each process when it starts: `test` (the scripted eight-tap test only),
   `once` (the cap, this drive; card removes the file after 60 s and the drive stays armed), `keep` (until the file is removed,
   which disarms within 3 s). The code never creates the file. The kill file below switches everything off, live cap included.
+- The kill file is a parked action. Seen in the middle of a drive it stops the shadow before the live step runs, so a cap
+  in progress is left where it is, below the driver's number, with no message on the screen.
+- A `once` or `test` file can outlive its drive: when the drive ended inside 60 s, when card built no bridge (ICBM on, not a
+  Ram, an error), or when the removal failed. plannerd would then be armed again at the next start. After every armed drive
+  check that the file is gone (the pre-drive check prints the word).
+- As built, no tap is sent in either direction while the gas pedal is pressed, and none at a standstill or (taps up) under
+  40 mph. Taps up under the pedal are behind two constants that stay off until Jeff's hand test.
+- Read the log of an armed drive with this checkout: a reader on the v0.5 schema raises on the event name `ramLiveCapOff`
+  when it formats an event list that holds it. Disarmed drives never hold it.
 - Code: `live_constants.py` (every number), `live_arming.py`, `live_policy.py` and `live_controller.py` (plannerd: the request),
   `live_hook.py` (its glue in `shadow.py`), `live_bridge.py` and `live_frame_gate.py` (card: the bridge's own limits and the
   frame gate). Outside this package: the hook in `selfdrive/car/card.py`, eight lines in `longitudinal_planner.py` and one
