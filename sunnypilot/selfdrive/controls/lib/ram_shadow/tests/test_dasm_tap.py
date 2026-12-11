@@ -158,6 +158,35 @@ def test_the_header_check_reads_the_schema_as_it_is():
   assert tap.poll().range_m == 66
 
 
+def test_bytes_that_are_not_a_capnp_message_are_set_aside_without_a_decode():
+  """pycapnp raises on bytes that are not a message, and that raise took 57 ms on the laptop: more than a planner
+  cycle. The tap asks first whether the bytes are framed as a message, so junk costs one counted fault and no decode."""
+  good = H.can_message(4, [(C.DASM_DAS4_ADDR, d4(31), BUS)])
+  assert D._framed(good) and D._framed(H._event('carState', 5).to_bytes())
+  junk = [b"", b"\x00" * 7, bytes([0xFF]) * 64 + H._frame_word(C.DASM_DAS4_ADDR), good[:-8], good + bytes(8), good[8:],
+          (0).to_bytes(4, "little") + (10 ** 6).to_bytes(4, "little") + H._frame_word(C.DASM_DAS4_ADDR),
+          (99).to_bytes(4, "little") + bytes(4) + H._frame_word(C.DASM_DAS4_ADDR)]
+  assert not any(D._framed(j) for j in junk)
+  tap, sock = tap_with()
+  n = []
+  real = tap._Event
+
+  class Counting:
+    @staticmethod
+    def from_bytes(dat):
+      n.append(1)
+      return real.from_bytes(dat)
+
+  tap._Event = Counting
+  sock.q += [good, bytes([0xFF]) * 64 + H._frame_word(C.DASM_DAS4_ADDR) + bytes(24)]
+  s = tap.poll()
+  assert tap.errors == 1 and len(n) == 1 == s.events and s.range_m == 31 and s.state == D.TS_RUNNING
+  # bytes that are framed and still not a message the decode accepts: caught, counted, never raised
+  sock.q.append((0).to_bytes(4, "little") + (2).to_bytes(4, "little") + H._frame_word(C.DASM_DAS4_ADDR) + bytes([0xFF]) * 8)
+  s = tap.poll()
+  assert tap.errors == 2 and s.state == D.TS_RUNNING and s.range_m == 31
+
+
 def test_a_message_of_another_kind_is_one_fault_and_costs_no_exception():
   tap, sock = tap_with()
   for k in range(1, C.DASM_ERROR_LIMIT + 1):
@@ -553,8 +582,8 @@ def test_the_logged_fields_are_the_scenarios_bytes():
     t = i * H.DT
     rng, kph, b30, b42, dist = H.dasm_truth(i)
     assert r["dasmTapState"] == D.TS_RUNNING and r["dasmTapUs"] == 0
-    stale4 = 40.0 <= t < 40.55 or 70.0 <= t < 72.05 or abs(t - 45.0) < 0.2
-    stale5 = 80.0 <= t < 81.05 or abs(t - 45.0) < 0.2
+    stale4 = 40.0 <= t < 40.55 or 70.0 <= t < 72.05
+    stale5 = 80.0 <= t < 81.05
     if i >= 2 and not stale4 and r["dasmFlags"] & D.FL_DAS4_NEW:
       target = D.FL_TARGET if rng < 254 else 0
       assert r["dasmRangeM"] == rng and r["dasmFlags"] & 0x33 == b30 | (b42 << 1) | (dist << 4) | target, i
@@ -572,8 +601,8 @@ def test_the_logged_fields_are_the_scenarios_bytes():
   i2 = int(round(81.0 / H.DT)) - 1
   assert rows[i2]["dasmSpeedAgeMs"] >= 900 and rows[i2]["dasmNeededDecel"] == 0.
   # the two messages that are no `can` event: one counted fault each, inside the tap, nothing in errorCount
-  r = rows[int(round(45.0 / H.DT))]                        # junk bytes: the decode raised, the cycle's frames are lost
-  assert r["dasmTapEvents"] == 0 and not r["dasmFlags"] & (D.FL_DAS4_NEW | D.FL_DAS5_NEW) and r["errorCount"] == 0
+  r = rows[int(round(45.0 / H.DT))]                        # junk bytes: set aside undecoded, the cycle is read
+  assert r["dasmTapEvents"] >= 1 and r["dasmFlags"] & D.FL_DAS5_NEW and r["errorCount"] == 0
   r = rows[int(round(46.0 / H.DT))]                        # an event of another kind: set aside, the cycle is read
   assert r["dasmTapEvents"] >= 2 and r["dasmFlags"] & D.FL_DAS5_NEW and r["errorCount"] == 0
   # the backlog at 50.0 s: 35 of 45 dropped undecoded, and the old values in it were not taken

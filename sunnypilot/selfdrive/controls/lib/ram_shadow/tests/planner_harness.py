@@ -370,10 +370,9 @@ class Scenario:
 # planner cycle, 10 ms apart, DAS_5 in every second one and DAS_4 in every sixth, as on the truck. On top of that:
 #   30 to 90 s      the distance bit of DAS_4 is set
 #   40.0 to 40.5 s  DAS_4 frames are cut short to 4 bytes (malformed: the tap must ignore them, the range goes stale)
-#   45.0, 46.0 s    the newest message of the cycle is not a `can` event at all: junk bytes (the decode raises, and
-#                   the cycle's frames are lost with it), then a carState event (set aside, the rest of the cycle is
-#                   read). Each is one counted fault inside the tap. Two in the whole drive, under the limit that
-#                   switches the tap off
+#   45.0, 46.0 s    the newest message of the cycle is not a `can` event at all: junk bytes, then a carState event.
+#                   Each is set aside and is one counted fault inside the tap, and the rest of the cycle is read. Two
+#                   in the whole drive, under the limit that switches the tap off
 #   50.0 s          a backlog of 40 old messages in one cycle (the 10-message bound drops 35 of the 45)
 #   70 to 72 s      no DAS_4 frame at all, 80 to 81 s no DAS_5 frame (stale)
 # Every seventh message also carries the two addresses on other buses with other bytes, which the tap must not take.

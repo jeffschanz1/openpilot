@@ -45,6 +45,26 @@ _PAT4 = int(C.DASM_DAS4_ADDR).to_bytes(4, "little")
 _PAT5 = int(C.DASM_DAS5_ADDR).to_bytes(4, "little")
 _SRC_OFFSET = 6                 # CanData.src within the struct's data word (address is bytes 0 to 3)
 _MAX_MATCHES = 32               # after this many near misses in one message it is simply decoded
+_MAX_SEGMENTS = 16              # a `can` message is one capnp segment; more than this is not a message
+
+
+def _framed(dat) -> bool:
+  """The bytes are laid out as an unpacked capnp message: a segment table whose sizes add up to the length. Asked
+  before a decode because pycapnp raises on bytes that are not, and that raise is slow (57 ms on the laptop, more
+  than a planner cycle). Bytes that pass can still fail inside the decode; that is caught and counted like any fault."""
+  if len(dat) < 8:
+    return False
+  n = int.from_bytes(dat[0:4], "little") + 1
+  if n > _MAX_SEGMENTS:
+    return False
+  head = 4 + 4 * n
+  head += -head % 8
+  if len(dat) < head:
+    return False
+  words = 0
+  for i in range(n):
+    words += int.from_bytes(dat[4 + 4 * i:8 + 4 * i], "little")
+  return len(dat) == head + 8 * words
 
 
 def _may_hold(dat, pat, bus) -> bool:
@@ -200,6 +220,9 @@ class DasmTap:
     for dat in reversed(kept):                    # newest first
       if not ((need4 and _may_hold(dat, _PAT4, bus)) or (need5 and _may_hold(dat, _PAT5, bus))):
         continue
+      if not _framed(dat):
+        bad += 1
+        continue
       decoded += 1
       d4 = d5 = None
       with self._Event.from_bytes(dat) as ev:
@@ -238,7 +261,7 @@ class DasmTap:
         break
     s.events = decoded
     if bad:
-      self.errors += 1                            # a message on the `can` socket that is not a `can` event: one fault
+      self.errors += 1                            # something on the `can` socket that is not a `can` event: one fault
       if self.errors >= C.DASM_ERROR_LIMIT:
         self._disable(TS_ERRORS)
         return
