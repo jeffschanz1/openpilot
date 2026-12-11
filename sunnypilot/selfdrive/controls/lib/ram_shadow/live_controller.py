@@ -141,6 +141,7 @@ class LiveCore:
     self._drop = None               # (t, dash_low, since_tap_s) of an ACC drop whose cause is not settled yet
     self._fault_prev = False
     self._up_unanswered = 0         # accel taps of this engagement written off without ever being seen to land (review S2)
+    self._down_unanswered = 0       # the same for decel taps (review F1)
     # dash reading
     self._dash_raw = None
     self._dash_same = 0
@@ -211,6 +212,7 @@ class LiveCore:
     self.pending.clear()
     self._outcome.clear()
     self._up_unanswered = 0
+    self._down_unanswered = 0
 
   def _resolve(self, t: float, tap, landed: bool) -> None:
     """One tap's result. Misses are judged in the order the taps were sent, not in the order their results became
@@ -244,6 +246,12 @@ class LiveCore:
     bridge counts its own the same way against R, with no time limit (review S2), and this side must never count
     fewer, or it would ask for a tap the bridge refuses."""
     return sum(1 for p in self.pending if p.dir > 0) + self._up_unanswered
+
+  def _unconfirmed_down(self) -> int:
+    """Decel taps not seen to land, counted the same way (review F1). The bridge holds each of its own against the
+    offset and floor rows as if it had landed, so this side does too and never asks for the tap the bridge would
+    refuse. Nothing has to stop for it: a tap down is never owed, the cap is only shallower by the count."""
+    return sum(1 for p in self.pending if p.dir < 0) + self._down_unanswered
 
   # ------------------------------------------------------------------------------------------ dash attribution
   def _dash_change(self, t: float, li: LiveInputs, delta: int, btn_recent: bool) -> None:
@@ -395,7 +403,8 @@ class LiveCore:
           if self.hard_latch == SC_NONE and not self.eng_stopped:
             self.D = dash
             self.chosen = dash
-            self._up_unanswered = 0     # the number is his again: the bridge takes R and empties its own count here too
+            self._up_unanswered = 0     # the number is his again: the bridge takes R and empties its own counts here too
+            self._down_unanswered = 0
     D = self.D
 
     # ---- missed taps
@@ -411,6 +420,8 @@ class LiveCore:
         self.pending.remove(p)
         if p.dir > 0:
           self._up_unanswered += 1    # never seen to land: it keeps counting against D (see _unconfirmed_up)
+        else:
+          self._down_unanswered += 1  # ... and against the offset and the floor (see _unconfirmed_down)
 
     # ---- a planner cycle that came late, or a clock that jumped: no request, cap taps out for a full window
     if bad_cycle and eng:
@@ -478,12 +489,13 @@ class LiveCore:
 
     cap_active = bool(eng and D is not None and d.state == State.trafficCap and d.allow_taps and pol.env_stay)
     out.cap_active = cap_active
+    low = dash - self._unconfirmed_down()   # the dash once every decel tap not seen to land has landed (review F1)
     cmask = ((0 if common_ok else CE_RESTORE_ROWS) | (0 if age >= L.LIVE_ENGAGE_AGE_S else CE_AGE) | (0 if self.band else CE_BAND)
              | (0 if (D is not None and D >= L.LIVE_D_MIN_MPH) else CE_D_MIN)
              | (0 if (t - self._lead_bad_t) >= L.LIVE_LEAD_CONT_S else CE_LEAD_CONT) | (CE_LOCKOUT if lockout_left > 0. else 0)
              | (CE_BLINKER if (b.blinker_on or (t - self.blink_t) < L.LIVE_BLINKER_HOLD_S) else 0) | (0 if src_ok else CE_SOURCE)
-             | (0 if inputs_ok else CE_INPUTS) | (0 if dash > L.LIVE_FLOOR_MPH else CE_FLOOR)
-             | (0 if (D is not None and (D - dash) < L.LIVE_OFFSET_MAX_MPH) else CE_OFFSET) | (CE_BUDGET if budget_out else 0)
+             | (0 if inputs_ok else CE_INPUTS) | (0 if low > L.LIVE_FLOOR_MPH else CE_FLOOR)
+             | (0 if (D is not None and (D - low) < L.LIVE_OFFSET_MAX_MPH) else CE_OFFSET) | (CE_BUDGET if budget_out else 0)
              | (CE_GAS if gas_recent else 0) | (0 if ego >= L.LIVE_BAND_LEAVE_MPH else CE_EGO_FLOOR) | (0 if cap_active else CE_NO_CAP))
     # a tap down: everything above except the rows that only gate a cap START (lead continuity is a start row; the
     # age row is shared with every tap through common_ok)

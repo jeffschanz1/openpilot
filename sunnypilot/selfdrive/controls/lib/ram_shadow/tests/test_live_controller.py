@@ -572,6 +572,54 @@ def test_an_accel_tap_that_lands_late_inside_its_window_costs_nothing():
   assert w.bridge.refusals == 0 and w.core.n_miss == 0 and not any_message(w)
 
 
+# ------------------------------------------------------------------------------------------ review F1
+def deep_cap(dash, v_mph, lead_mph, drop_at_dash):
+  """The truck held at its speed behind a lead that reads far slower, so the policy wants the cap as deep as it may
+  go, and a module that ignores the decel tap sent with the dash at `drop_at_dash`."""
+  w = World(v_mph=v_mph, dash=dash, lead=Lead(40., lead_mph))
+  w.freeze_v = True
+  while w.dash > drop_at_dash or w.core.pending:
+    w.step()
+    assert w.t < 200.
+  w.drop_taps = 1
+  w.run(90.)
+  return w
+
+
+def test_an_unanswered_decel_tap_makes_the_cap_one_shallower_and_is_never_topped_up():
+  """A decel tap the module did not answer counts against the offset as if it had landed (the bridge counts its own
+  the same way against R, review F1). The controller does not ask for the tap the bridge would refuse, and nothing
+  stops: a tap down is never owed."""
+  w = deep_cap(70, 62., 45., drop_at_dash=65)
+  assert w.dash == 61 == min(r["dash"] for r in w.trace) and w.out.d == 70
+  assert w.core.n_miss == 1 and w.core._down_unanswered == 1 and w.core.hard_latch == LC.SC_NONE
+  assert w.out.state == LC.LS_CAPPING and w.out.cap_env_mask & LC.CE_OFFSET and not any_message(w)
+  assert w.bridge.refusals == 0 and w.bridge.latch == BL_NONE      # the converse rule
+  assert len(w.bridge._down_open) == 1
+  w.lead = None                                                    # and the restore brings the number back all the same
+  w.run(120.)
+  assert w.dash == 70 and w.bridge.refusals == 0 and w.core.hard_latch == LC.SC_NONE and not any_message(w)
+
+
+def test_an_unanswered_decel_tap_counts_against_the_floor_too():
+  w = deep_cap(56, 57., 40., drop_at_dash=54)
+  assert w.dash == 51 == min(r["dash"] for r in w.trace)
+  assert w.core.n_miss == 1 and w.out.cap_env_mask & LC.CE_FLOOR and w.bridge.refusals == 0 and w.bridge.latch == BL_NONE
+
+
+def test_his_press_empties_the_decel_count_on_both_sides():
+  w = deep_cap(70, 62., 45., drop_at_dash=65)
+  assert w.core._down_unanswered == 1 and len(w.bridge._down_open) == 1
+  w.press("accel")
+  w.run(3.)
+  assert w.out.d == 62 == w.bridge.R and w.core._down_unanswered == 0 and not w.bridge._down_open
+  # ... and a press that does not move the dash (resume while engaged) does the same: the bridge takes R at any press
+  w = deep_cap(70, 62., 45., drop_at_dash=65)
+  w.press("resume")
+  w.run(3.)
+  assert w.dash == 61 == w.out.d == w.bridge.R and w.core._down_unanswered == 0 and not w.bridge._down_open
+
+
 # ------------------------------------------------------------------------------------------ review S3
 def test_the_controller_asks_for_no_tap_up_at_low_speed_or_standstill():
   """The bridge refuses an accel tap under 40 mph or at a standstill. The controller holds the same row at 42 mph, so

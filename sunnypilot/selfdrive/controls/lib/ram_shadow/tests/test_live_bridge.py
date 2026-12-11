@@ -481,6 +481,81 @@ def test_a_tap_seen_to_land_blocks_nothing():
   assert not b.tap(+1) and b.core.last_refusal == B.BR_ROW_CEILING
 
 
+# ---- review F1: the same for decel taps, against the offset row and the floor row
+def decel_flood(latency, dash=65):
+  """A controller that asks for another decel tap every 0.55 s for two minutes, whatever the dash shows, and a
+  module that answers `latency` late."""
+  seqs = [(0, 0)] * 3
+  for k in range(1, 220):
+    seqs += [(k, -1)] * 11
+  w = ready(Script(seqs), dash=dash, latency=latency)
+  w.run(120. + latency)
+  return w
+
+
+@pytest.mark.parametrize("latency", [0.08, 0.6, 1.0, 2.0, 5.0, 20.0, 45.0])
+def test_a_wrong_controller_and_a_slow_module_never_end_under_r_minus_10(latency):
+  """The focused review's probe (F1): with the offset row reading the dash as shown, an always-down controller and a
+  module that answers after 1.0 s ended at R minus 11, minus 13 at 2.0 s, minus 19 at 5 s and at the module's own
+  20 mph minimum at 20 s."""
+  w = decel_flood(latency)
+  assert w.bridge.R == 65 and not w._landing               # every tap that was sent has had its answer
+  assert min(r["dash"] for r in w.trace) >= 65 - L.BR_OFFSET_MAX_MPH and max(r["dash"] for r in w.trace) == 65
+  assert sum(1 for _, d, _, _ in w.taps() if d < 0) <= L.BR_OFFSET_MAX_MPH
+  if latency <= 0.6:
+    assert w.dash == 55 and len(w.taps()) == 10            # a module that answers in time is taken to the limit itself
+    assert w.bridge.refusal_mask & (1 << B.BR_ROW_OFFSET)
+
+
+@pytest.mark.parametrize("latency", [0.08, 1.0, 5.0, 20.0])
+def test_a_wrong_controller_and_a_slow_module_never_end_under_the_floor(latency):
+  """The same probe with R at 52: the dash went to 49 at 1.0 s and to 41 at 5 s."""
+  w = decel_flood(latency, dash=52)
+  assert w.bridge.R == 52 and not w._landing
+  assert min(r["dash"] for r in w.trace) >= L.BR_FLOOR_MPH and len(w.taps()) <= 2
+  if latency <= 0.6:
+    assert w.dash == 50 and len(w.taps()) == 2 and w.bridge.refusal_mask & (1 << B.BR_ROW_FLOOR)
+
+
+def test_an_unanswered_decel_tap_counts_against_the_offset_until_r_is_taken_again():
+  b = engaged(below=7)                                     # R 65, dash 58
+  assert b.tap(-1, lands=False)
+  b.run(120.)                                              # two minutes later it still counts: two more fit, not three
+  assert b.tap(-1, lands=False) and b.tap(-1)
+  assert b.kw["dash"] == 57 and b.core.refusals == 0
+  n = len(b.raised())
+  assert not b.tap(-1) and len(b.raised()) == n and b.core.last_refusal == B.BR_ROW_OFFSET
+  assert b.core.refusal_mask == 1 << B.BR_ROW_OFFSET
+  assert b.tap(+1) and b.tap(-1) and not b.tap(-1)         # a tap up makes room for one that lands; the two still count
+  assert b.kw["dash"] == 57 and b.core.R == 65 and b.core.latch == B.BL_NONE and not b.core.stopped
+  # a new engagement takes a new R and starts the count again
+  b.run(1., enabled=False)
+  b.run(6., enabled=True)
+  assert b.core.R == 57 and all(b.tap(-1) for _ in range(7)) and b.kw["dash"] == 50 and not b.tap(-1)
+
+
+def test_an_unanswered_decel_tap_counts_against_the_floor():
+  b = engaged(dash=53)                                     # R 53: the floor is 3 taps away, the offset 10
+  assert b.tap(-1, lands=False) and b.tap(-1) and b.tap(-1, lands=False)
+  n = len(b.raised())
+  assert b.kw["dash"] == 52 and not b.tap(-1) and len(b.raised()) == n
+  assert b.core.refusal_mask == 1 << B.BR_ROW_FLOOR and b.core.last_refusal == B.BR_ROW_FLOOR
+
+
+def test_a_physical_press_takes_r_again_and_empties_the_decel_count():
+  b = engaged(below=8)                                     # R 65, dash 57
+  assert b.tap(-1, lands=False) and b.tap(-1, lands=False) and not b.tap(-1)
+  b.run(0.1, button=True)                                  # he presses: whatever the dash shows when he stops is R
+  b.run(2., button=False)
+  assert b.core.R == 57 and b.tap(-1) and b.kw["dash"] == 56
+
+
+def test_a_decel_tap_seen_to_land_blocks_nothing():
+  b = engaged(below=9)
+  assert b.tap(-1) and b.kw["dash"] == 55 and b.core.refusals == 0
+  assert not b.tap(-1) and b.core.last_refusal == B.BR_ROW_OFFSET
+
+
 # ---- review S3: standstill and low speed
 @pytest.mark.parametrize("direction", [-1, +1])
 def test_no_tap_in_either_direction_at_a_standstill(direction):
