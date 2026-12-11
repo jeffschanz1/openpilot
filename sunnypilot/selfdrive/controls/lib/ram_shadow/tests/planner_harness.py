@@ -237,6 +237,7 @@ class Scenario:
     return True, d_rel, v_lead, a_lead
 
   def step(self, i):
+    self.cycle = i              # the scenario cycle this message set belongs to (a subclass may shift it): the `can` feed
     t = i * DT
     mono = int(1e9 + t * 1e9)
     has_lead, d_rel, v_lead, a_lead = self.lead_profile(t)
@@ -363,15 +364,157 @@ class Scenario:
     return mono, msgs
 
 
-def run_planner(planner_factory, scenario_factory, n_cycles=400):
+# ------------------------------------------------------------------------------------------ the `can` feed of the DASM tap
+# What the camera and radar module would put on bus 2 during the Scenario, as raw `can` messages for the shadow's
+# read-only tap (dasm_tap.py). The target follows the scenario's lead: it appears, closes, drops out. Five messages per
+# planner cycle, 10 ms apart, DAS_5 in every second one and DAS_4 in every sixth, as on the truck. On top of that:
+#   30 to 90 s      the distance bit of DAS_4 is set
+#   40.0 to 40.5 s  DAS_4 frames are cut short to 4 bytes (malformed: the tap must ignore them, the range goes stale)
+#   45.0, 46.0 s    the newest message of the cycle is not a `can` event at all: junk bytes (the decode raises, and
+#                   the cycle's frames are lost with it), then a carState event (set aside, the rest of the cycle is
+#                   read). Each is one counted fault inside the tap. Two in the whole drive, under the limit that
+#                   switches the tap off
+#   50.0 s          a backlog of 40 old messages in one cycle (the 10-message bound drops 35 of the 45)
+#   70 to 72 s      no DAS_4 frame at all, 80 to 81 s no DAS_5 frame (stale)
+# Every seventh message also carries the two addresses on other buses with other bytes, which the tap must not take.
+CAN_PER_CYCLE = 5
+CAN_FILLER = 18                 # other frames per message here. The pre-drive check measures cost with 58 (a real one has about 60)
+DAS_4, DAS_5 = 0x0E8, 0x0A3
+SET_KPH = 113                   # what DAS_5 byte 3 shows with no target: the set speed
+_CAN_CACHE = {}
+
+
+def dasm_truth(i):
+  """What the module shows at scenario cycle i: (range byte, target kph byte, bit 30, bit 42, distance bit)."""
+  t = i * DT
+  has_lead, d_rel, v_lead, _ = Scenario().lead_profile(t)
+  dist = 1 if 30.0 <= t < 90.0 else 0
+  if not has_lead:
+    return (255 if 57.0 <= t < 60.0 else 254), SET_KPH, 0, 0, dist
+  return min(253, int(round(d_rel))), min(255, int(round(v_lead * 3.6))), 1, int(d_rel < 80.), dist
+
+
+def can_message(mono_ns, frames):
+  """One raw `can` event as pandad publishes it. frames: (address, bytes, bus)."""
+  e = log.Event.new_message()
+  e.logMonoTime = mono_ns
+  e.valid = True
+  cans = e.init('can', len(frames))
+  for c, (addr, dat, src) in zip(cans, frames, strict=True):
+    c.address = addr
+    c.dat = dat
+    c.src = src
+  return e.to_bytes()
+
+
+def _frame_word(addr, bus=2):
+  """The eight bytes a CanData struct for this address and bus starts with in a raw message."""
+  return addr.to_bytes(4, "little") + bytes([0, 0, bus, 0])
+
+
+def dasm_can(i, filler=CAN_FILLER):
+  """The raw messages that arrive during scenario cycle i, oldest first."""
+  key = (i, filler)
+  if key in _CAN_CACHE:
+    return _CAN_CACHE[key]
+  t = i * DT
+  mono = int(1e9 + t * 1e9)
+  rng, kph, b30, b42, dist = dasm_truth(i)
+  out = []
+  for k in range(CAN_PER_CYCLE):
+    n = i * CAN_PER_CYCLE + k
+    m = mono - (CAN_PER_CYCLE - 1 - k) * 10_000_000
+    frames = [(0x100 + ((n + j) % 150), bytes([(n * 7 + j * 13 + b) & 0xFF for b in range(8)]), 0) for j in range(filler)]
+    if n % 7 == 3:                                                              # the same addresses on other buses
+      frames.append((DAS_4, bytes([1, 2, 3, 0x40, 5, 0x05, 7, 7]), 0))
+      frames.append((DAS_5, bytes([9, 9, 9, 222, 9, 9, 9, 9]), 1))
+    if n % 2 == 0 and not (80.0 <= t < 81.0):
+      frames.insert(len(frames) // 2, (DAS_5, bytes([0x10, 0x20, 0x30, kph, 0x50, 0x60, n & 0xFF, 0x80]), 2))
+    if n % 6 == 0 and not (70.0 <= t < 72.0):
+      d4 = bytes([0x11, 0x22, 0x33, (b30 << 6) | 0x05, 0x55, (b42 << 2) | dist | 0x10, n & 0xFF, rng])
+      frames.insert(len(frames) // 3, (DAS_4, d4[:4] if 40.0 <= t < 40.5 else d4, 2))
+    out.append(can_message(m, frames))
+  if i == int(round(45.0 / DT)):
+    out.append(bytes([0xFF]) * 64 + _frame_word(DAS_4) + _frame_word(DAS_5) + bytes(range(40)))
+  if i == int(round(46.0 / DT)):
+    cs = _event('carState', mono)
+    # a real event of another kind that happens to hold what looks like both frame headers
+    cs.carState.canMonoTimesDEPRECATED = [int.from_bytes(_frame_word(a), "little") for a in (DAS_4, DAS_5)]
+    out.append(cs.to_bytes())
+  if i == int(round(50.0 / DT)):
+    old = can_message(mono - 500_000_000, [(DAS_4, bytes([0, 0, 0, 0x40, 0, 4, 0, 99]), 2), (DAS_5, bytes([0, 0, 0, 33]), 2)])
+    out = [old] * 40 + out
+  _CAN_CACHE[key] = out
+  return out
+
+
+class FakeCanSock:
+  """Enough of a msgq SubSocket for the tap: receive(non_blocking=True) gives the next queued message or None."""
+
+  def __init__(self):
+    self.q = []
+    self.mono = 0
+
+  def receive(self, non_blocking=False):
+    return self.q.pop(0) if self.q else None
+
+
+def attach_dasm(planner, mode="feed", filler=CAN_FILLER, timed=False):
+  """Give the planner's shadow a DASM tap fed from the scenario ("feed", the default of run_planner), or none ("off").
+  "raising": that tap raises on every poll. "garbage": it hands back junk in every field, different on every cycle.
+  The tap's own stopwatch is a constant here so that dasmTapUs does not depend on the machine (timed=True, the
+  pre-drive check: the real stopwatch). Returns the socket."""
+  rs = getattr(planner, 'ram_shadow', None)
+  if rs is None or not hasattr(rs, '_dasm_wanted'):
+    return None
+  if mode == "off":
+    rs._dasm, rs._dasm_wanted = None, False
+    return None
+  from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import dasm_tap
+  sock = FakeCanSock()
+  sock.filler = filler
+  kw = {} if timed else {"perf": lambda: 0}
+  rs._dasm = tap = dasm_tap.DasmTap(sock=sock, clock=lambda: sock.mono, **kw)
+  if mode == "raising":
+    def boom():
+      raise RuntimeError("injected tap fault")
+    tap.poll = boom
+  elif mode == "garbage":
+    import random
+    rnd = random.Random(20261211)
+    junk = [10 ** 30, -10 ** 30, float("nan"), float("inf"), float("-inf"), "x", None, 3.7, -1, 1, 255, 256, 70000,
+            2 ** 70, b"\x01", [1], True]
+
+    class Junk:
+      pass
+
+    def garbage():
+      s = Junk()
+      for name in dasm_tap.DasmSample.__slots__:
+        setattr(s, name, rnd.choice(junk))
+      return s
+    tap.poll = garbage
+  return sock
+
+
+def feed_dasm(sock, scen, i, mono):
+  """Queue the `can` messages of this cycle (the scenario's own cycle number, which a subclass may have shifted)."""
+  if sock is not None:
+    sock.mono = mono
+    sock.q.extend(dasm_can(getattr(scen, 'cycle', i), sock.filler))
+
+
+def run_planner(planner_factory, scenario_factory, n_cycles=400, dasm="feed"):
   """Run a planner over the scenario; return list of (longitudinalPlan bytes, longitudinalPlanSP bytes)."""
   from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner  # noqa: F401 (import check)
   planner = planner_factory()
   scen = scenario_factory()
   sm = FakeSubMaster()
+  sock = attach_dasm(planner, dasm)
   out = []
   for i in range(n_cycles):
     mono, msgs = scen.step(i)
+    feed_dasm(sock, scen, i, mono)
     sm.frame = i
     for s, e in msgs.items():
       sm.set(s, e, mono)

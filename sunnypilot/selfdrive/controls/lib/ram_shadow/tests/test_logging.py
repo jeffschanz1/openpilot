@@ -42,8 +42,16 @@ LIVE_FIELDS = [
   "liveUnknownChanges", "liveBudgetUsed", "liveReversals", "liveBudgetStops", "liveLockoutLeftS", "liveLowNoCapS",
   "liveWatchdogNear", "liveWatchdogLead", "liveWatchdogCap", "liveMessage", "liveErrorCount", "liveTestStep",
 ]
+# appended by the DASM tap (log only), in ordinal order from 166. No enumerant
+DASM_FIELDS = ["dasmRangeM", "dasmTargetKph", "dasmFlags", "dasmRangeAgeMs", "dasmSpeedAgeMs", "dasmTapState",
+               "dasmTapEvents", "dasmTapDropped", "dasmTapUs", "dasmNeededDecel"]
+V05_COMMIT = "c0105441a"        # ram-shadow-v0.5: RamShadowLog fields 0 to 129
+N_V05_FIELDS = 130
+LIVE_COMMIT = "fbe536351"       # the live cap stage 0 build after its fix-up: fields 0 to 165
+N_LIVE_FIELDS = 166
 N_CYCLES = 400
-PINNED = (50, 0x4AF3F349)       # (LOGIC_VERSION, constants CRC). v0.4 was (40, 0x2342F4FD), v0.3 with its review fixes (31, 0x0522BC68)
+PINNED_V05 = (50, 0x4AF3F349)
+PINNED = (51, 0xFFEABC87)       # (LOGIC_VERSION, constants CRC). v0.5 was (50, 0x4AF3F349), v0.4 was (40, 0x2342F4FD), v0.3 with its review fixes (31, 0x0522BC68)
 
 
 def _field_table(struct_schema):
@@ -208,7 +216,7 @@ def test_v04_schema_only_appends_to_v03(v03_schema_run):
   for name, spec in old.items():
     assert new.get(name) == spec, (name, spec, new.get(name))
   added = sorted((v[0], k) for k, v in new.items() if k not in old)
-  assert added == list(enumerate(V04_FIELDS + V05_FIELDS + LIVE_FIELDS, N_V03_FIELDS)), added
+  assert added == list(enumerate(V04_FIELDS + V05_FIELDS + LIVE_FIELDS + DASM_FIELDS, N_V03_FIELDS)), added
   S = custom.RamShadowLog
   assert set(res["enums"]) == {"State", "Reason", "Press", "ExitCause"}
   for enum_name, old_enum in res["enums"].items():
@@ -225,11 +233,50 @@ def test_v05_schema_only_appends_to_v04(v04_schema_run):
   for name, spec in old.items():
     assert new.get(name) == spec, (name, spec, new.get(name))
   added = sorted((v[0], k) for k, v in new.items() if k not in old)
-  assert added == list(enumerate(V05_FIELDS + LIVE_FIELDS, N_V04_FIELDS)), added
+  assert added == list(enumerate(V05_FIELDS + LIVE_FIELDS + DASM_FIELDS, N_V04_FIELDS)), added
   S = custom.RamShadowLog
   assert set(res["enums"]) == {"State", "Reason", "Press", "ExitCause"}
   for enum_name, old_enum in res["enums"].items():
     assert _enum_table(getattr(S, enum_name).schema) == old_enum, enum_name
+
+
+@pytest.fixture(scope="module")
+def v05_schema_run(tmp_path_factory, shadow_rows):
+  return _old_schema_run(tmp_path_factory, shadow_rows, V05_COMMIT)
+
+
+@pytest.fixture(scope="module")
+def live_schema_run(tmp_path_factory, shadow_rows):
+  return _old_schema_run(tmp_path_factory, shadow_rows, LIVE_COMMIT)
+
+
+@pytest.mark.parametrize("which", ["v05", "live"])
+def test_dasm_fields_only_append_to_v05_and_to_the_live_cap_schema(which, request):
+  """Every field of ram-shadow-v0.5 (what is on the truck) and of the live cap build keeps its name, ordinal, type
+  and data offset; the DASM fields follow from ordinal 166 in the order listed here, and add no enumerant. A reader
+  built from either older schema reads a row of this tree, tap running, with every older field unchanged."""
+  res, row = request.getfixturevalue(which + "_schema_run")
+  n_old = N_V05_FIELDS if which == "v05" else N_LIVE_FIELDS
+  old = {k: tuple(v) for k, v in res["fields"].items()}
+  new = _field_table(custom.RamShadowLog.schema)
+  assert len(old) == n_old and sorted(v[0] for v in old.values()) == list(range(n_old))
+  for name, spec in old.items():
+    assert new.get(name) == spec, (name, spec, new.get(name))
+  added = sorted((v[0], k) for k, v in new.items() if k not in old)
+  assert added == list(enumerate((LIVE_FIELDS if which == "v05" else []) + DASM_FIELDS, n_old)), added
+  assert added[-len(DASM_FIELDS)] == (166, "dasmRangeM") and len(new) == 176
+  S = custom.RamShadowLog
+  for enum_name, old_enum in res["enums"].items():
+    assert _enum_table(getattr(S, enum_name).schema) == old_enum, enum_name
+  assert row["dasmTapState"] == 1 and row["dasmTargetKph"] > 0        # the row the old reader was given has the tap's values
+  got = res["read"][0]
+  assert got["enabled"] is True and got["state"] == "earlyCoast" and got["reason"] == row["reason"]
+  for k in ("vEgo", "frame", "vShadowTarget", "virtualMph", "triggerHeldS", "logicVersion", "episodeId", "rawConditions",
+            "capGateMask", "cutInHeldS", "leadSwitchCount"):
+    assert got[k] == pytest.approx(row[k]), k
+  with log.Event.from_bytes(bytes.fromhex(res["old_message_hex"])) as ev:   # and this reader reads the older message
+    d = ev.longitudinalPlanSP.ramShadow.to_dict()
+  assert d["frame"] == 1234 and all(d[name] in (0, 0.0, False) for name in DASM_FIELDS)
 
 
 def test_v04_reader_reads_a_v05_message_and_this_reader_a_v04_one(v04_schema_run):
@@ -343,6 +390,15 @@ def test_logic_version_and_constants_crc_are_pinned():
   same logicVersion and constantsCrc ran on the same numbers."""
   assert C.LOGIC_VERSION >= 30
   assert (C.LOGIC_VERSION, constants_crc()) == PINNED, (C.LOGIC_VERSION, hex(constants_crc()))
+
+
+def test_every_constant_of_v05_is_what_v05_ran_on(monkeypatch):
+  """Version 51 changes no decision: with the DASM tap's own constants taken out and the version number put back,
+  the checksum is the one ram-shadow-v0.5 logs."""
+  for name in [n for n in vars(C) if n.startswith("DASM_")]:
+    monkeypatch.delattr(C, name)
+  monkeypatch.setattr(C, "LOGIC_VERSION", PINNED_V05[0])
+  assert constants_crc() == PINNED_V05[1], hex(constants_crc())
 
 
 def test_constants_crc_follows_the_numbers_only(monkeypatch):

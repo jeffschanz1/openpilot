@@ -233,11 +233,14 @@ DRIVER_PRESS_HOLDOFF_S = 1.5    # [drive 1] Jeff's own decel runs come at 4 to 5
                                 # above ICBM's 0.4 s re-entry; the resumed target uses the new cluster speed as the driver target.
 
 # --- logging (v0.3 to v0.5) ------------------------------------------------------------------
-LOGIC_VERSION = 50              # logged as logicVersion: 30 = v0.3.0 (the build before its review, never driven), 31 = v0.3 with
+LOGIC_VERSION = 51              # logged as logicVersion: 30 = v0.3.0 (the build before its review, never driven), 31 = v0.3 with
                                 # the review fixes, the first v0.3 on the truck. 38 and 39 = v0.4 in the making (38 the cap entry
                                 # wait, 39 with the 30 s hold limit; never driven). 40 = v0.4: both, plus the logging fixes. 47, 48, 49 = v0.5 in the making (47 the blinker input and
                                 # the cut-in trigger held back under it, 48 with the relative-speed range fix, 49 with no cap start
-                                # under a blinker; never driven). 50 = v0.5: those three plus the opening rule. 0 is what a v0.1 or v0.2 log reads, so it is
+                                # under a blinker; never driven). 50 = v0.5: those three plus the opening rule. 51 = v0.5's
+                                # logic unchanged (the decisions of every row are v0.5's), plus the DASM tap's log-only
+                                # fields (docs/dasm_logging_design.md, section 4.3: the number moves so a log says which
+                                # code wrote it). 0 is what a v0.1 or v0.2 log reads, so it is
                                 # never a valid version. Bump it with every change to the logic or to a constant in this file:
                                 # tests/test_logging.py pins the pair (LOGIC_VERSION, constants CRC) and fails otherwise.
 LOG_LEAD_JUMP_M = 4.0           # [batch 3, batch 4] smallest range step that is logged as a lead switch, and the one-cycle step
@@ -278,6 +281,25 @@ LOG_TIGHT_CLOSING_MS = 1.5      # LOG_TIGHT_CLOSING_MS, lead probability at leas
                                 # both are for.
 LOG_TAP_RUN_GAP_S = 1.0         # tap starts in one direction less than this apart are one run (one set-speed move), the rule
                                 # tools/analysis/shadow_eval.py uses for moves and reversals per ACC minute. Log only.
+
+# --- DASM tap, log only (docs/dasm_logging_design.md, option C; dasm_tap.py) -------------------
+# A read-only `can` subscriber in plannerd. No decision reads any of this.
+DASM_BUS = 2                    # the camera side of the harness
+DASM_DAS4_ADDR = 0x0E8          # DAS_4: byte 7 target range (m), byte 3 mask 0x40, byte 5 masks 0x04 and 0x01. 16.7 Hz
+DASM_DAS5_ADDR = 0x0A3          # DAS_5: byte 3 target speed (kph). 50 Hz
+DASM_MAX_EVENTS = 10            # [design 4.1] `can` messages kept per planner cycle (100 ms of CAN, a DAS_4 frame comes every
+                                # 60 ms); older ones of a backlog are dropped undecoded and counted
+DASM_MAX_DRAIN = 1024           # hard bound on messages taken off the queue in one cycle (five arrive in a normal one); a
+                                # larger backlog is worked off over the next cycles
+DASM_MAX_FRAMES = 512           # hard bound on frames looked at in one `can` message (a real one holds about 60)
+DASM_ERROR_LIMIT = 3            # [design 4.1] the tap switches itself off for the drive after this many faults
+DASM_BUDGET_MEDIAN_US = 2000    # [design 7, risk 1; Jeff 2026-12-10] ... or when the median of its own cost over
+DASM_BUDGET_WINDOW = 200        # this many cycles (10 s) is above the budget. Also the pre-drive check's gate
+DASM_SLOW_POLL_US = 10000       # ... or after DASM_SLOW_LIMIT single calls slower than this (a fifth of the planner cycle)
+DASM_SLOW_LIMIT = 3
+DASM_STALE_MS = 300             # dasmNeededDecel is 0 when either frame is older than this (five DAS_4 periods)
+DASM_GAP_S = 1.0                # dasmNeededDecel: the gap behind the target the decel is worked out to, and its pad
+DASM_GAP_PAD_M = 4.0            # (tools/analysis/dasm_fields.py GAP_S and GAP_PAD_M, the replay's numbers)
 
 # --- housekeeping --------------------------------------------------------------------------
 PARAMS_UPDATE_PERIOD_S = 3.0    # [sunnypilot] sunnypilot/__init__.py PARAMS_UPDATE_PERIOD.

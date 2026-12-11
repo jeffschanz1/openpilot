@@ -138,6 +138,9 @@ SCALARS = [
   "liveTapsRequested", "liveTapsConfirmed", "liveTapsLate", "liveTapsMissed", "liveLastLatencyMs",
   "liveUnknownChanges", "liveBudgetUsed", "liveReversals", "liveBudgetStops", "liveLockoutLeftS", "liveLowNoCapS",
   "liveWatchdogNear", "liveWatchdogLead", "liveWatchdogCap", "liveMessage", "liveErrorCount", "liveTestStep",
+  # DASM tap, log only: all 0 on a log from before the tap (logicVersion below 51, dasmTapState 0)
+  "dasmRangeM", "dasmTargetKph", "dasmFlags", "dasmRangeAgeMs", "dasmSpeedAgeMs", "dasmTapState", "dasmTapEvents",
+  "dasmTapDropped", "dasmTapUs", "dasmNeededDecel",
 ]
 
 # Bit names of the three v0.3 masks, lowest bit first (None = unused). See the comments in cereal/custom.capnp.
@@ -149,6 +152,7 @@ MASK_BITS = {
   "capGateMask": ("noLead", "timeGap", "notEnterGap", "cleared", "accelHold", "lostTimer", "egoLimit", "driverLimit"),
   "moveBlockMask": ("hysteresis", "dwell", "reversal", "firstSetHeld", "coastNoUp", "floor", "yield", "openWait",   # 7: v0.5
                     "tapGap", "cadence", "accelNotAllowed", "schedFloor"),
+  "dasmFlags": ("bit30", "bit42", "das4New", "das5New", "distance", "target"),   # the DASM tap, log only
 }
 
 

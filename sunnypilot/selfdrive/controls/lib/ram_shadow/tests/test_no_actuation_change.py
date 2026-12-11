@@ -2,17 +2,23 @@
 Hard constraint 1: the shadow must not change anything that can reach the car.
 
 Runs the real LongitudinalPlanner (upstream planner + LongitudinalPlannerSP) over an identical synthetic
-Ram drive (every phase of planner_harness.Scenario, N_CYCLES_FULL cycles) in five configurations and asserts that longitudinalPlan, longitudinalPlanSP (minus the ramShadow
+Ram drive (every phase of planner_harness.Scenario, N_CYCLES_FULL cycles) in nine configurations and asserts that longitudinalPlan, longitudinalPlanSP (minus the ramShadow
 sub-struct) and the ICBM outputs computed from longitudinalPlanSP are byte-identical:
 
-  A. shadow active (Ram platform, param on)
+  A. shadow active (Ram platform, param on), its DASM tap running on the scenario's `can` feed
   B. shadow param off
   C. shadow code absent (update_and_fill replaced by a no-op), i.e. the tree before this feature
   D. shadow raising an exception every cycle (fail-safe path)
   E. the logging block (the v0.3 and v0.4 fields, and v0.5's blinkerOn) raising every cycle (it has its own guard: the decision data of the row must survive)
   F. the live traffic cap's arming file appearing mid-run (ignored until the next start: live cap design section 4.4)
+  G. no DASM tap at all (the shadow as ram-shadow-v0.5 runs it)
+  H. the DASM tap raising on every poll (docs/dasm_logging_design.md section 4.5, its configuration F)
+  I. the DASM tap handing back junk in every field (its configuration G)
 
-The live traffic cap is DISARMED in all six: no arming file exists when the planner is built. Disarmed, the planner's
+The DASM tap is log only. Beyond the planner's outputs, every field of ramShadow that existed before the tap must be
+the same row for row with the tap running, absent, raising or handing back junk (test_dasm_tap_changes_no_older_field).
+
+The live traffic cap is DISARMED in all nine: no arming file exists when the planner is built. Disarmed, the planner's
 outputs, its event list included, must be what ram-shadow-v0.5 publishes, and every live field of ramShadow stays
 at its default. The armed cases are in test_live_planner.py and the card stage in test_live_card.py.
 
@@ -73,7 +79,9 @@ def _icbm_trace(lpsp_bytes_list):
 KILL_FILE = os.path.join(tempfile.mkdtemp(prefix="ram_shadow_kill_"), "ram_shadow_disabled")
 ARM_FILE = os.path.join(os.path.dirname(KILL_FILE), "ram_live_cap_armed")   # absent when every planner here is built
 ARM_APPEARS_AT = 600            # config F: the cycle on which the arming file is created (30 s, inside the long cap)
-DISARMED_CONFIGS = ("param_off", "absent", "faulting", "log_faulting", "arm_file_mid_run")
+DISARMED_CONFIGS = ("param_off", "absent", "faulting", "log_faulting", "arm_file_mid_run", "dasm_off", "dasm_raising",
+                    "dasm_garbage")
+DASM_MODE = {"dasm_off": "off", "dasm_raising": "raising", "dasm_garbage": "garbage"}
 
 
 def _run(config):
@@ -110,7 +118,7 @@ def _run(config):
         return super().step(i)
 
   try:
-    planner, out = H.run_planner(factory, scenario, N_CYCLES)
+    planner, out = H.run_planner(factory, scenario, N_CYCLES, dasm=DASM_MODE.get(config, "feed"))
     assert planner.ram_shadow.live is None and planner.ram_shadow.live_event is False
   finally:
     if os.path.exists(ARM_FILE):
@@ -306,6 +314,16 @@ def test_shadow_was_actually_active(runs):
       seen.append('relabelLater')
     assert all(r['lastExitCause'] == 'driverBrake' for r in rows[max(i_b, i_c):i_on + 5])
   assert seen == ['brakeGate', 'relabelSameRow', 'relabelLater'], seen
+  # the DASM tap ran inside the proof (design 4.5 item 4): running on every row, both frames read, the target's bytes
+  # in the log, a needed decel above zero while closing, the stale, malformed and backlog cases of the feed reached
+  tap = planner.ram_shadow._dasm
+  assert tap is not None and tap.sample.state == 1 and tap.errors == 2 and rows[-1]['dasmTapDropped'] == 35
+  assert all(r['dasmTapState'] == 1 for r in rows)
+  assert sum(1 for r in rows if r['dasmFlags'] & 4) >= 0.7 * len(rows) and sum(1 for r in rows if r['dasmFlags'] & 8) >= 0.95 * len(rows)
+  assert {254, 255} <= {r['dasmRangeM'] for r in rows} and len({r['dasmRangeM'] for r in rows}) >= 20
+  assert len({r['dasmTargetKph'] for r in rows}) >= 20 and {r['dasmFlags'] & 0x33 for r in rows} >= {0, 0x10, 0x23, 0x33}
+  assert max(r['dasmNeededDecel'] for r in rows) > 0.8 and sum(1 for r in rows if r['dasmNeededDecel'] > 0.) >= 100
+  assert max(r['dasmRangeAgeMs'] for r in rows) >= 1900 and max(r['dasmSpeedAgeMs'] for r in rows) >= 900
   # the cap's exits and the coast's exits that were reached, as logged
   causes = {r['lastExitCause'] for r in rows}
   assert {'capToCoast', 'driverButton', 'driverGas', 'coastTriggerGoneToRestore', 'coastTriggerGoneToCap', 'restoreToCap'} <= causes, causes
@@ -409,6 +427,38 @@ def test_disarmed_live_cap_leaves_no_trace(runs):
   for i, ((_, a), (_, b)) in enumerate(zip(runs["active"][1], runs["arm_file_mid_run"][1], strict=True)):
     sa, sb = _plan_sp_dict_and_bytes(a)[3], _plan_sp_dict_and_bytes(b)[3]
     assert {k: v for k, v in sa.items() if k not in wall} == {k: v for k, v in sb.items() if k not in wall}, i
+
+
+def test_dasm_tap_changes_no_older_field(runs):
+  """Design 4.5 item 3. The tap is log only: every field of ramShadow that existed before it (ordinals 0 to 165: the
+  decision, the tap stream, every older log field, the live cap's fields) is the same row for row whether the tap is
+  running on its feed, absent, or handing back junk, wall-clock fields aside. With the tap raising, the same holds
+  apart from the three counted faults in errorCount and lastError. In each of those runs the dasm fields are what
+  that run should log."""
+  names = list(custom.RamShadowLog.schema.fieldnames)
+  dasm = [n for n in names if n.startswith("dasm")]
+  assert len(dasm) == 10 and names.index(dasm[0]) == 166 and names[-10:] == dasm
+  wall = {'monoTime', 'computeTimeUs'}
+
+  def older(sh, drop=()):
+    return {k: v for k, v in sh.items() if k not in wall and k not in dasm and k not in drop}
+
+  rows = {cfg: [_plan_sp_dict_and_bytes(sp)[3] for _, sp in runs[cfg][1]] for cfg in ("active",) + tuple(DASM_MODE)}
+  for i, a in enumerate(rows["active"]):
+    assert older(a) == older(rows["dasm_off"][i]), i
+    assert older(a) == older(rows["dasm_garbage"][i]), i
+    assert older(a, ('errorCount', 'lastError')) == older(rows["dasm_raising"][i], ('errorCount', 'lastError')), i
+    assert a['errorCount'] == 0 and a['lastError'] == ''
+  assert all(not any(r[n] for n in dasm) for r in rows["dasm_off"])
+  assert runs["dasm_off"][0].ram_shadow._dasm is None
+  # raising: three counted faults, then the tap is dropped for the drive and the state says so on every row
+  rs = runs["dasm_raising"][0].ram_shadow
+  assert rs.error_count == C.DASM_ERROR_LIMIT == 3 and rs._dasm is None and rs.last_error.startswith("dasm: RuntimeError: injected tap fault")
+  assert [r['errorCount'] for r in rows["dasm_raising"][:4]] == [1, 2, 3, 3] and rows["dasm_raising"][-1]['errorCount'] == 3
+  assert all(r['dasmTapState'] == 3 and r['dasmRangeM'] == 0 and r['dasmNeededDecel'] == 0. for r in rows["dasm_raising"])
+  # junk: nothing raised, every value landed inside its type, and the junk did reach the log
+  assert runs["dasm_garbage"][0].ram_shadow.error_count == 0
+  assert len({r['dasmRangeM'] for r in rows["dasm_garbage"]}) >= 4 and len({r['dasmTapState'] for r in rows["dasm_garbage"]}) >= 3
 
 
 def test_shadow_module_has_no_actuation_imports():

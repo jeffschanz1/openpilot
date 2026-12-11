@@ -12,6 +12,10 @@ inputsClamped, and every integer written to the message is range-clamped to its 
 
 The v0.3, v0.4 and v0.5 logging fields (custom.capnp ordinals 92 and up) are written by their own guarded calls: a fault there is
 counted in errorCount with a "log: " prefix on lastError and leaves the row's decision data as it is.
+
+The DASM tap (dasm_tap.py, docs/dasm_logging_design.md option C) is the one input that does not come from the planner's
+SubMaster: a read-only `can` subscriber of its own, polled after the decision and the other log fields of the cycle are
+written, inside its own guard. Its values go into the dasm* log fields and nowhere else.
 """
 import math
 import os
@@ -28,6 +32,12 @@ from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import constants as 
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.target import (ShadowPolicy, ShadowInputs, ShadowDecision,
                                                                             State, Reason, ACTIVE_STATES, to_units, floor_ms)
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.virtual_press import VirtualTapScheduler, TapOutput
+
+# DASM tap, log only. Imported defensively: without it the dasm* fields stay 0 and nothing else changes.
+try:
+  from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import dasm_tap
+except Exception:
+  dasm_tap = None
 
 # Live traffic cap (docs/live_cap_design.md). Imported defensively: without it the shadow runs exactly as before.
 try:
@@ -48,6 +58,8 @@ SCC_M_ACTIVE_STATES = (MapState.turning,)
 BTN_ACCEL, BTN_DECEL, BTN_CANCEL, BTN_SET, BTN_RESUME = 3, 4, 5, 9, 10
 CRUISE_BUTTON_BITS = (1 << BTN_ACCEL) | (1 << BTN_DECEL) | (1 << BTN_SET) | (1 << BTN_RESUME)
 CANCEL_BIT = 1 << BTN_CANCEL
+
+DASM_STATE_ERRORS = 3            # dasmTapState: a fault on this row, or given up for the drive (dasm_tap.TS_ERRORS)
 
 MODEL_T = ModelConstants.T_IDXS
 PLAN_T = ModelConstants.T_IDXS[:CONTROL_N]
@@ -182,7 +194,7 @@ def read_enabled(params: Params | None, kill_file: str) -> bool:
 
 class RamShadowController:
   def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParamsSP, params: Params | None = None,
-               force_platform: bool = False, kill_file: str | None = None):
+               force_platform: bool = False, kill_file: str | None = None, dasm=None):
     self.CP = CP
     self.CP_SP = CP_SP
     self.kill_file = kill_file if kill_file is not None else C.KILL_FILE
@@ -215,6 +227,13 @@ class RamShadowController:
       self._constants_crc = constants_crc()
     except Exception:
       self._constants_crc = 0
+    # DASM tap, log only. Opened on the first cycle the shadow is on (never on another car, never with the kill
+    # file present), dropped when the shadow is switched off, and given up for the drive after DASM_ERROR_LIMIT
+    # faults in the guarded call below. dasm=False: no tap at all (offline replay). An object: that tap (tests).
+    self._dasm = None if (dasm is None or dasm is False) else dasm
+    self._dasm_wanted = dasm is not False and dasm_tap is not None
+    self._dasm_faults = 0
+    self._dasm_dead = False
     self._read_params(force=True)
     # Live traffic cap. None unless the arming file armed it when this process started (a fresh install has no such
     # file); with None every line below that mentions self.live is skipped and this class is the v0.5 shadow.
@@ -254,6 +273,7 @@ class RamShadowController:
       self._held_cycles[k] = 0
     self._cluster_units_prev = None
     self._t_prev = None
+    self._dasm = None   # the tap's socket is let go with it; a later switch-on opens a new one
 
   def _buttons(self, sm, inp: ShadowInputs, msg) -> None:
     ss_sp = sm['selfdriveStateSP']
@@ -524,6 +544,51 @@ class RamShadowController:
     except Exception as e:  # a fault in the logging block costs these fields, never the row's decision data
       self._count_error(e, "log: ")
 
+  # ------------------------------------------------------------------------------------------ DASM tap, log only
+  def _fill_dasm_fields(self, inp: ShadowInputs, msg) -> None:
+    if self._dasm_dead:
+      msg.dasmTapState = DASM_STATE_ERRORS        # given up for the drive: the values stay 0
+      msg.dasmRangeAgeMs = msg.dasmSpeedAgeMs = U16[1]
+      return
+    tap = self._dasm
+    if tap is None:
+      if not self._dasm_wanted:
+        return                                    # no tap in this process: every dasm field stays 0 (state off)
+      tap = self._dasm = dasm_tap.DasmTap()       # never raises; no socket leaves it in TS_NO_SOCKET
+    s = tap.poll()
+    # every value is range-clamped before anything is done with it, whatever the tap handed over
+    state, rng, kph, flags = clamp_int(s.state, U8), clamp_int(s.range_m, U8), clamp_int(s.target_kph, U8), clamp_int(s.flags, U8)
+    age4, age5 = clamp_int(s.range_age_ms, U16), clamp_int(s.speed_age_ms, U16)
+    msg.dasmTapState = state
+    msg.dasmRangeM = rng
+    msg.dasmTargetKph = kph
+    msg.dasmFlags = flags
+    msg.dasmRangeAgeMs = age4
+    msg.dasmSpeedAgeMs = age5
+    msg.dasmTapEvents = clamp_int(s.events, U8)
+    msg.dasmTapDropped = clamp_int(s.dropped, U16)
+    msg.dasmTapUs = clamp_int(s.poll_us, U16)
+    msg.dasmNeededDecel = f32(dasm_tap.needed_decel(inp.v_ego, state, flags, rng, kph, age4, age5), 0., 1e3)
+
+  def _fill_dasm_safe(self, inp: ShadowInputs, msg) -> None:
+    """Read by nothing. A fault here costs the row these fields and is counted in errorCount with a "dasm: " prefix;
+    after DASM_ERROR_LIMIT of them the tap is dropped for the drive and the state field says so on every later row."""
+    try:
+      self._fill_dasm_fields(inp, msg)
+    except Exception as e:
+      self._count_error(e, "dasm: ")
+      self._dasm_faults += 1
+      if self._dasm_faults >= C.DASM_ERROR_LIMIT:
+        self._dasm = None
+        self._dasm_dead = True
+      try:
+        msg.dasmRangeM = msg.dasmTargetKph = msg.dasmFlags = msg.dasmTapEvents = msg.dasmTapUs = 0
+        msg.dasmNeededDecel = 0.
+        msg.dasmRangeAgeMs = msg.dasmSpeedAgeMs = U16[1]
+        msg.dasmTapState = DASM_STATE_ERRORS
+      except Exception:
+        pass
+
   # ------------------------------------------------------------------------------------------
   def update_and_fill(self, sm, planner, msg) -> None:
     """Fill longitudinalPlanSP.ramShadow. Never raises. Returns nothing."""
@@ -569,6 +634,7 @@ class RamShadowController:
       self.decision, self.tap = d, tap
       self._fill_outputs(inp, d, tap, msg)
       self._fill_log_safe(inp, d, tap, msg)
+      self._fill_dasm_safe(inp, msg)   # log only, after everything the cycle decided and logged is written
     except Exception as e:  # fail-safe: the planner must never see a shadow exception
       self._count_error(e)
       try:

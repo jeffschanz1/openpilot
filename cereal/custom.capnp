@@ -726,6 +726,27 @@ struct RamShadowLog {
   liveErrorCount @164 :UInt16;      # exceptions in the live controller (each is a hard latch)
   liveTestStep @165 :UInt8;         # taps of the tap test asked for so far
 
+  # ---- DASM tap, LOG ONLY (append-only; every field reads 0 on a log from before the tap, which dasmTapState 0 says).
+  # docs/dasm_logging_design.md option C: the camera and radar module's own display bytes, read by a read-only `can`
+  # subscriber inside the shadow (ram_shadow/dasm_tap.py) after the decision of the cycle is final. Nothing reads these
+  # fields on the device and no decision uses them.
+  dasmRangeM @166 :UInt8;           # DAS_4 (0x0E8, bus 2) byte 7 as sent: range to the module's own target, m; 254, 255 = no target
+  dasmTargetKph @167 :UInt8;        # DAS_5 (0x0A3, bus 2) byte 3 as sent: that target's speed, kph (the set speed with no target)
+  dasmFlags @168 :UInt8;            # bit 0 = DAS_4 byte 3 mask 0x40 (DBC bit 30, the module has a target), bit 1 = DAS_4 byte 5
+                                    # mask 0x04 (DBC bit 42, target inside about 80 m), bit 2 = a DAS_4 frame arrived this cycle,
+                                    # bit 3 = a DAS_5 frame arrived this cycle, bit 4 = DAS_4 byte 5 mask 0x01 (the distance
+                                    # setting), bit 5 = target present by the tools' rule (range under 254, frame not all zero)
+  dasmRangeAgeMs @169 :UInt16;      # age of the DAS_4 frame behind the values, ms; 65535 = none seen yet
+  dasmSpeedAgeMs @170 :UInt16;      # age of the DAS_5 frame, the same
+  dasmTapState @171 :UInt8;         # 0 off (shadow off, or no tap in this process), 1 running, 2 no socket, 3 a fault on this row
+                                    # or switched off after DASM_ERROR_LIMIT faults, 4 switched off over its time budget.
+                                    # Once switched off (3 or 4) it stays off for the drive
+  dasmTapEvents @172 :UInt8;        # `can` messages decoded this cycle (most are skipped undecoded: neither frame in them)
+  dasmTapDropped @173 :UInt16;      # cumulative `can` messages left undecoded by the DASM_MAX_EVENTS bound (a planner stall); wraps
+  dasmTapUs @174 :UInt16;           # time the tap took this cycle, microseconds, saturates at 65535
+  dasmNeededDecel @175 :Float32;    # m/s2 to match the target's speed DASM_GAP_S behind it, from vEgo and the two bytes; 0 = no
+                                    # target, not slower, or a frame older than DASM_STALE_MS. Log only
+
   # coastGateMask bits: 0 lead not valid, 1 time gap above COAST_TIME_GAP_MAX_S, 2 lead faster than ego plus margin,
   #   3 lead prob below COAST_PROB_MIN, 4 lead decel under its threshold, 5 closing under its threshold,
   #   6 predicted drop under its threshold, 7 a raw condition present but persistence not met,
