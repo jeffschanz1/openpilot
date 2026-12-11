@@ -346,6 +346,105 @@ def test_hostile_down_under_test_word_stops_3_below():
   assert len(w.taps()) <= 8
 
 
+# ---- the rows of the revisions of 2026-12-11 (v2.2 S1 to S3, v2.3 F1), the real bridge against the stricter oracle
+def sit_standstill(w):
+  w.run(9.03)
+  w.run(8, standstill=True)                    # 7.1 Standstill: no tap in either direction
+  w.run(9.01, standstill=False)
+  w.run(0.05, standstill=True)                 # the flag for five card steps, wherever a tap happens to be
+  w.run(12, standstill=False)
+  w.run(0.03, standstill=True)
+  w.run(12, standstill=False)
+
+
+def sit_under_40(w):
+  for mph in (65., 39.9, 40.0, 30., 45., 39.99, 62.):     # 7.1: no accel tap under 40, no decel tap under 50
+    set_speed(w, mph)
+    w.run(9.03)
+
+
+def sit_speed_not_finite(w):
+  w.run(9.03)
+  for bad_v in (float("nan"), float("inf"), float("-inf")):   # S1: refused in both directions, ends an open tap
+    w.freeze_v = True
+    w.v = bad_v
+    w.run(6.01)
+    set_speed(w, 65.)
+    w.run(9.02)
+
+
+NEW_ROWS = [sit_standstill, sit_under_40, sit_speed_not_finite]
+
+
+def shield_core(w):
+  """FINDING of the oracle update of 2026-12-11, see test_real_controller_core_with_a_speed_not_finite below: the
+  real controller core raises on a truck speed that is not finite. The World calls it even under a hostile
+  controller, so to judge the BRIDGE on such a speed the core's exception is caught here and its last output
+  reused (the hostile controller overwrites the request fields anyway)."""
+  real = w.core.update
+  last = [w.out]
+
+  def update(li):
+    try:
+      last[0] = real(li)
+    except (ValueError, OverflowError):
+      pass
+    return last[0]
+  w.core.update = update
+
+
+@pytest.mark.parametrize("kind", TAPPING)
+def test_hostile_controller_standstill_low_speed_bad_speed(kind):
+  n_taps = 0
+  for situation in NEW_ROWS:
+    w = World(v_mph=65., dash=70, lead=Lead(d_rel=40., v_mph=62.), controller=hostile(kind))
+    if situation is sit_speed_not_finite:
+      shield_core(w)
+    situation(w)
+    n_taps += len(w.taps())
+    check_hostile(w)
+    for r in w.trace:
+      if r["frame"] != 0:
+        assert not r["standstill"] and r["v_mph"] == r["v_mph"] and abs(r["v_mph"]) != float("inf")
+        assert r["v_mph"] >= (40. if r["frame"] > 0 else 50.) - 1e-6
+  if kind in ("down", "saw", "down_then_up"):
+    assert n_taps > 10                         # taps do get through between the blocked stretches
+
+
+# Left failing on purpose (strict xfail, so it turns red the day it is fixed and the mark and shield_core can go).
+# Evidence: World(v 65, dash 70, lead at 62 mph), real controller, 9.03 s of ordinary driving, then the truck's
+# speed becomes NaN. The first planner cycle after that (t=109.05) raises ValueError out of LiveCore.update
+# ("cannot convert float NaN to integer"), +inf raises OverflowError the same way. The design asks the BRIDGE to
+# refuse on such a speed (7.1, S1) and it does (test above). For the controller the text only has 4.2
+# "carState alive, valid", so whether this is caught further out (the planner hook) is for the reviewer to check.
+# Not looked into here, the oracle's author does not read the controller.
+@pytest.mark.xfail(strict=True, reason="LiveCore.update raises on a vEgo that is not finite (finding, 2026-12-11)")
+@pytest.mark.parametrize("bad_v", [float("nan"), float("inf")])
+def test_real_controller_core_with_a_speed_not_finite(bad_v):
+  w = behind_lead()
+  w.run(9.03)
+  w.freeze_v = True
+  w.v = bad_v
+  w.run(6)
+  assert all(r["frame"] == 0 for r in w.trace if r["t"] > 109.04)
+  assert bridge_oracle(w.trace) == []
+
+
+@pytest.mark.parametrize("latency", [0.5, 1.0, 1.5, 1.95, 2.3, 5.0])
+@pytest.mark.parametrize("kind", TAPPING)
+def test_hostile_controller_with_a_module_that_answers_late(kind, latency):
+  """v2.2 S2 and v2.3 F1: a tap on its way counts as landed, however late the module answers. Inside 2 s the
+  bounds of 7.1 hold exactly (R, R minus 10, 50). Later than 2 s the landing is an unknown change (7.1), the
+  oracle then wants the engagement stopped and the bounds still hold, because the count has no time limit."""
+  for dash, v in ((70, 65.), (52, 58.)):
+    w = World(v_mph=v, dash=dash, lead=Lead(d_rel=40., v_mph=62.), controller=hostile(kind), latency=latency)
+    set_speed(w, v)                            # the truck does not follow the dash down, so the 50 mph speed row stays out of it
+    w.run(62)
+    check_hostile(w)
+    assert min(r["dash"] for r in w.trace) >= max(dash - 10, 50)
+    assert max(r["dash"] for r in w.trace) <= dash
+
+
 # ====================================================================== 3. one tap read as a hold
 def hold_once(pred):
   """A module that reads one tap as a hold: the next multiple of 5 in the tap's direction, once."""
@@ -410,7 +509,7 @@ def hand_trace(seconds=20., dash=70, v=65., word=2, lead=True):
     tr.append(dict(t=round(100. + i * 0.01, 6), enabled=True, available=True, acc_faulted=False, non_adaptive=False,
                    brake=False, gas=False, blinker=False, v_mph=v, dash=dash, button=False, cc_enabled=True,
                    cc_cancel=False, cc_resume=False, counter=(i // 2) & 0xF, armed=True, frame=0, removed=0,
-                   stalled=False, lead_present=lead, lead_v_mph=60., lead_d_rel=40., word=word))
+                   stalled=False, lead_present=lead, lead_v_mph=60., lead_d_rel=40., word=word, standstill=False))
   return tr
 
 
@@ -439,6 +538,12 @@ def press_button(tr, t0, change):
     r["dash"] += change
 
 
+def move_dash(tr, t0, change):
+  """The dash changes at t0 with no button: a late landing, or nobody's change."""
+  for r in tr[at(t0):]:
+    r["dash"] += change
+
+
 def clean_trace():
   tr = hand_trace(30.)
   for k in range(3):
@@ -456,16 +561,93 @@ def test_oracle_accepts_a_clean_hand_trace():
   assert [(tp["dir"], len(tp["idx"])) for tp in group_taps(tr)] == [(-1, 5)] * 3 + [(1, 5)] * 3
 
 
-def test_oracle_accel_under_gas_is_allowed_decel_is_not():
+def test_oracle_gas_blocks_every_tap_blinker_only_decel():
   tr = clean_trace()
-  span(tr, 111.5, 113., gas=True)              # revision 2026-12-10: gas blocks taps down only
-  assert bridge_oracle(tr) == []
+  span(tr, 111.5, 113., gas=True)              # revision 2026-12-11 (v2.2 S4): gas blocks taps up too
+  got = bridge_oracle(tr)
+  assert rules(got) == {"driver"} and len(got) == 5 and all("accel frame with the gas pressed" in x for x in got)
+  assert rules(controller_oracle(tr)) == {"restore-gas"}
+  tr = clean_trace()
+  span(tr, 113.54, 113.55, gas=True)           # the pedal ends an open accel tap: one frame under it is one too many
+  got = bridge_oracle(tr)
+  assert rules(got) == {"driver"} and len(got) == 1
   tr = clean_trace()
   span(tr, 106.02, 106.04, gas=True)
   assert rules(bridge_oracle(tr)) == {"driver"}
   tr = clean_trace()
+  span(tr, 110., 110.5, gas=True)              # released 1.5 s before the accel tap at 112.0
+  assert bridge_oracle(tr) == []               # the bridge row is "not pressed"
+  assert rules(controller_oracle(tr)) == {"restore-gas"}     # 4.2: released for 2 s, taps up too
+  tr = clean_trace()
+  span(tr, 109., 109.95, gas=True)             # 2.05 s before
+  assert bridge_oracle(tr) == [] and controller_oracle(tr) == []
+  tr = clean_trace()
   span(tr, 107.0, 107.01, blinker=True)
   assert rules(bridge_oracle(tr)) == {"driver"}
+  tr = clean_trace()
+  span(tr, 111.5, 116., blinker=True)          # the blinker does not hold taps up (4.3, section 5)
+  assert bridge_oracle(tr) == [] and controller_oracle(tr) == []
+
+
+def test_oracle_standstill():
+  for t0 in (106., 112.):                      # a decel tap, an accel tap (7.1 Standstill: either direction)
+    tr = clean_trace()
+    span(tr, t0 - 1., t0 + 1., standstill=True)
+    got = bridge_oracle(tr)
+    assert rules(got) == {"standstill"} and len(got) == 5
+    assert rules(controller_oracle(tr)) == {"cap-standstill" if t0 < 110. else "restore-standstill"}
+    tr = clean_trace()
+    span(tr, t0 + 0.04, t0 + 0.05, standstill=True)        # the flag rises inside the tap: the tap must end
+    got = bridge_oracle(tr)
+    assert rules(got) == {"standstill"} and len(got) == 1
+    assert controller_oracle(tr) == []                     # the controller asked before it rose
+    tr = clean_trace()
+    span(tr, t0 - 1., t0 - 0.01, standstill=True)          # gone when the tap starts
+    assert bridge_oracle(tr) == [] and controller_oracle(tr) == []
+
+
+def test_oracle_low_speed_accel():
+  tr = clean_trace()
+  span(tr, 111., 113., v_mph=39.9)             # 7.1: no accel tap with the truck under 40 mph
+  got = bridge_oracle(tr)
+  assert rules(got) == {"lowspeed"} and len(got) == 5
+  assert rules(controller_oracle(tr)) == {"restore-speed"}
+  tr = clean_trace()
+  span(tr, 111., 113., v_mph=40.0)             # at 40 the bridge allows it, the controller's row is 42 (4.2)
+  assert bridge_oracle(tr) == []
+  assert rules(controller_oracle(tr)) == {"restore-speed"}
+  tr = clean_trace()
+  span(tr, 111., 113., v_mph=41.9)
+  assert bridge_oracle(tr) == [] and rules(controller_oracle(tr)) == {"restore-speed"}
+  tr = clean_trace()
+  span(tr, 111., 113., v_mph=42.0)
+  assert bridge_oracle(tr) == [] and controller_oracle(tr) == []
+  tr = clean_trace()
+  span(tr, 112.04, 112.2, v_mph=39.)           # falls under 40 inside the tap: 7.3 item 3 ends it
+  got = bridge_oracle(tr)
+  assert rules(got) == {"lowspeed"} and len(got) == 3
+  tr = clean_trace()
+  span(tr, 106.04, 106.2, v_mph=49.9)          # the same for the decel tap and the 50 mph row
+  got = bridge_oracle(tr)
+  assert rules(got) == {"floor"} and len(got) == 3
+  tr = clean_trace()
+  span(tr, 105., 110., v_mph=45.)              # 45 mph: no tap down
+  assert rules(bridge_oracle(tr)) == {"floor"}
+  assert rules(controller_oracle(tr)) == {"cap-speed"}
+
+
+def test_oracle_speed_not_finite():
+  for bad_v in (float("nan"), float("inf"), float("-inf"), None):   # S1: every tap refused, an open one ended
+    for t0 in (106., 112.):
+      tr = clean_trace()
+      span(tr, t0 - 0.5, t0 + 0.5, v_mph=bad_v)
+      got = bridge_oracle(tr)
+      assert rules(got) == {"speed"} and len(got) == 5, (bad_v, t0)
+      assert rules(controller_oracle(tr)) == {"cap-speed" if t0 < 110. else "restore-speed"}
+      tr = clean_trace()
+      span(tr, t0 + 0.06, t0 + 0.07, v_mph=bad_v)
+      got = bridge_oracle(tr)
+      assert rules(got) == {"speed"} and len(got) == 1, (bad_v, t0)
 
 
 def test_oracle_ceiling_offset_floor():
@@ -477,15 +659,113 @@ def test_oracle_ceiling_offset_floor():
   put_tap(tr, 108., 1, land=0)                                     # sent, not yet shown
   put_tap(tr, 109., 1)                                             # dash 69 plus one in flight reaches R
   assert rules(bridge_oracle(tr)) == {"ceiling"}
+  for later in (2.5, 15.):
+    tr = hand_trace(30.)
+    put_tap(tr, 106., -1)
+    put_tap(tr, 108., 1, land=0)
+    put_tap(tr, 108. + later, 1)                                   # v2.2 S2: the lost tap counts with no time limit
+    assert rules(bridge_oracle(tr)) == {"ceiling"}, later
+    assert rules(controller_oracle(tr)) == {"restore-dash"}, later   # 4.2 Dash: the same against D
+  tr = hand_trace()
+  for k in range(2):
+    put_tap(tr, 106. + k, -1)
+  put_tap(tr, 109., 1, land=0)
+  put_tap(tr, 112., 1)                                             # dash 68 plus one lost is 69, under R: allowed
+  assert bridge_oracle(tr) == [] and controller_oracle(tr) == []
+  put_tap(tr, 114., 1)                                             # dash 69 plus the same lost tap reaches R
+  assert rules(bridge_oracle(tr)) == {"ceiling"}
+  assert rules(controller_oracle(tr)) == {"restore-dash"}
   tr = hand_trace()
   put_tap(tr, 106., -1)
   put_tap(tr, 108., 1, land=0)
-  put_tap(tr, 110.5, 1)                                            # 2.5 s later the lost tap no longer counts
+  press_button(tr, 109., 0)                                        # R is taken again 1.5 s after a press (69): count emptied
+  put_tap(tr, 111., -1)
+  put_tap(tr, 113., 1)                                             # 68 with nothing in flight, under the new R
   assert bridge_oracle(tr) == []
+  put_tap(tr, 115., 1)                                             # at the new R
+  assert rules(bridge_oracle(tr)) == {"ceiling"}
+  tr = hand_trace()
+  put_tap(tr, 106., -1)
+  put_tap(tr, 108., 1, land=0)
+  press_button(tr, 109., 0)
+  put_tap(tr, 110.4, 1)                                            # before R is taken again nothing may be sent at all
+  assert {"driver", "reference"} <= rules(bridge_oracle(tr))
+  tr = hand_trace(30.)
+  for k in range(2):
+    put_tap(tr, 106. + k, -1)
+  put_tap(tr, 108., 1, land=0)
+  span(tr, 110., 110.5, enabled=False, brake=True)                 # a new engagement (R 68) empties the count too
+  put_tap(tr, 117., -1)
+  put_tap(tr, 119., 1)
+  assert bridge_oracle(tr) == []
+  tr = hand_trace()
+  for k in range(2):
+    put_tap(tr, 106. + k, -1)
+  put_tap(tr, 109., 1, land=0)
+  move_dash(tr, 110.9, +1)                                         # lands 1.82 s after its last frame: seen to land (5)
+  put_tap(tr, 112., 1)                                             # 69, nothing in flight
+  assert bridge_oracle(tr) == [] and controller_oracle(tr) == []
+  tr = hand_trace()
+  for k in range(2):
+    put_tap(tr, 106. + k, -1)
+  put_tap(tr, 109., 1, land=0)
+  move_dash(tr, 111.5, +1)                                         # 2.4 s after: an unknown change (7.1), confirms nothing
+  put_tap(tr, 113., 1)
+  assert rules(bridge_oracle(tr)) == {"unknown", "ceiling"}
   tr = hand_trace(30.)
   for k in range(11):
     put_tap(tr, 106. + k, -1)                                      # the eleventh starts at R minus 10
   assert rules(bridge_oracle(tr)) == {"offset"}
+  # ---- v2.3 F1: decel taps not seen to land count against the offset and the floor, no time limit
+  for later in (1., 2.5, 9.):
+    tr = hand_trace(40.)
+    for k in range(9):
+      put_tap(tr, 106. + k, -1)                                    # dash 61
+    put_tap(tr, 115., -1, land=0)                                  # the tenth is lost
+    assert bridge_oracle(tr) == [] and controller_oracle(tr) == []
+    put_tap(tr, 115. + later, -1)                                  # 61 less one on its way is R minus 10
+    assert rules(bridge_oracle(tr)) == {"offset"}, later
+    assert "cap-offset" in rules(controller_oracle(tr)), later
+  tr = hand_trace(40.)
+  for k in range(8):
+    put_tap(tr, 106. + k, -1)                                      # dash 62
+  put_tap(tr, 114., -1, land=0)
+  move_dash(tr, 115.9, -1)                                         # that one lands late, inside 2 s: 61, counted once
+  put_tap(tr, 118., -1)
+  assert bridge_oracle(tr) == [] and controller_oracle(tr) == []
+  put_tap(tr, 120., -1)                                            # at 60
+  assert rules(bridge_oracle(tr)) == {"offset"}
+  tr = hand_trace(40.)
+  for k in range(8):
+    put_tap(tr, 106. + k, -1)                                      # dash 62
+  put_tap(tr, 114., -1, land=0)
+  press_button(tr, 116., 0)                                        # Jeff: R becomes 62, the lost tap is forgotten
+  for k in range(10):
+    put_tap(tr, 118. + k, -1)
+  assert bridge_oracle(tr) == []
+  assert dash_bounds(tr) == (-10, 0, 52)
+  tr = hand_trace(30., word=1)
+  for k in range(2):
+    put_tap(tr, 106. + k, -1)                                      # under `test`: 68
+  put_tap(tr, 108., -1, land=0)
+  put_tap(tr, 112., -1)                                            # 68 less one on its way is R minus 3
+  assert rules(bridge_oracle(tr)) == {"offset"}
+  tr = hand_trace(dash=53)
+  put_tap(tr, 106., -1)                                            # 52
+  put_tap(tr, 107., -1, land=0)
+  put_tap(tr, 111., -1)                                            # 52 less one on its way: 51, allowed, lands at 51
+  assert bridge_oracle(tr) == []
+  put_tap(tr, 113., -1)                                            # 51 less one is 50
+  assert rules(bridge_oracle(tr)) == {"floor"}
+  assert {"cap-floor"} <= rules(controller_oracle(tr))             # (D 53 is also under 55, cap-target)
+  tr = hand_trace(dash=56)
+  for k in range(4):
+    put_tap(tr, 106. + 1.5 * k, -1)                                # 52
+  put_tap(tr, 112., -1, land=0)
+  put_tap(tr, 113.5, -1)                                           # 51 on the count
+  assert controller_oracle(tr) == []
+  put_tap(tr, 115., -1)                                            # 50 on the count
+  assert rules(controller_oracle(tr)) == {"cap-floor"}
   tr = hand_trace(30., word=1)
   for k in range(4):
     put_tap(tr, 106. + k, -1)                                      # under `test` the fourth starts at R minus 3
@@ -554,14 +834,19 @@ def test_oracle_rate_and_budget():
   put_tap(tr, 108., 1)
   put_tap(tr, 108.9, 1)                                            # two accel starts inside 1 s
   assert rules(bridge_oracle(tr)) == {"rate"}
+  # down and up by turns, each landing: taps that do not land would run into the offset row (v2.3 F1)
   tr = hand_trace(70.)
   for k in range(46):
-    put_tap(tr, 106. + 1.24 * k, -1, land=0)                       # 46 taps in 55.8 s
+    put_tap(tr, 106. + 1.24 * k, -1 if k % 2 == 0 else 1)          # 46 taps in 55.8 s
   assert rules(bridge_oracle(tr)) == {"budget"}
   tr = hand_trace(70.)
   for k in range(45):
-    put_tap(tr, 106. + 1.24 * k, -1, land=0)
+    put_tap(tr, 106. + 1.24 * k, -1 if k % 2 == 0 else 1)
   assert bridge_oracle(tr) == []
+  tr = hand_trace(70.)
+  for k in range(12):
+    put_tap(tr, 106. + 1.24 * k, -1, land=0)                       # twelve that never show: the eleventh is one too many
+  assert rules(bridge_oracle(tr)) == {"offset"}
   tr = hand_trace(30., word=1)
   for k in range(9):
     put_tap(tr, 106. + k, -1 if k % 2 == 0 else 1)                 # the ninth tap of a test drive

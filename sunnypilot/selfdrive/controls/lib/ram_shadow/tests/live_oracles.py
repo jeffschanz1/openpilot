@@ -3,16 +3,30 @@ Independent oracles for the live traffic cap (docs/live_cap_design.md, section 1
 
 Written from the design text alone by an agent that has not seen the bridge or the controller. Every number
 below is copied from the design with the section it comes from, and nothing is imported from the code under
-test, so a wrong constant there shows up here as a violation.
+test, so a wrong constant there shows up here as a violation. Brought up to the design's revisions v2.2 and
+v2.3 of 2026-12-11 (review items S1 to S4 and F1) the same way, again by an agent that had read the design
+text and the test world only, not the bridge and not the controller.
 
 Input is World.trace of tests/live_sim.py: one dict per 10 ms card step holding what an observer of carState
-and of the bus could see (t, enabled, available, acc_faulted, non_adaptive, brake, gas, blinker, v_mph, dash,
-button, cc_enabled, cc_cancel, cc_resume, counter, armed, word, frame, stalled, lead_present).
+and of the bus could see (t, enabled, available, acc_faulted, non_adaptive, brake, gas, blinker, standstill,
+v_mph, dash, button, cc_enabled, cc_cancel, cc_resume, counter, armed, word, frame, stalled, lead_present).
 "frame" is +1 for a pressed accel frame on the bus in that step, -1 for decel, 0 for none.
 
-  bridge_oracle(trace)      violations of the bridge's own limits (7.1 as amended 2026-12-10, 7.3, 8)
+  bridge_oracle(trace)      violations of the bridge's own limits (7.1 as revised 2026-12-11, v2.2 and v2.3; 7.3, 8)
   dash_bounds(trace)        (lowest dash - R, highest dash - R, lowest dash while below R)
-  controller_oracle(trace)  violations of the controller's envelopes (4.2, 4.3, 8), real controller only
+  controller_oracle(trace)  violations of the controller's envelopes (4.2, 4.3, 8, same revisions), real controller only
+
+Taps not seen to land (7.1 rows Offset, Floor, Accel in flight; 4.2 row Dash; 4.3 rows Set-speed floor, Offset).
+The oracle keeps every tap that reached the bus, cut short or not (7.3 item 4: an ended tap counts as sent), in
+a list until it is seen to land, with no time limit. The list is emptied only in the step in which R is taken
+again (7.1: a new engagement after the settle window, or 1.5 s after the last physical button). A tap is seen to
+land the way section 5's attribution table lets an observer of carState tell it: the dash changes while ACC
+stays engaged, no physical button in the last 1.5 s, the change points in the tap's direction, and the tap's last
+frame is at most 2.0 s old (rows "the tap landed" and "a late change ... inside 2.0 s"). One change takes one tap
+off the list, the oldest that fits (revision v2.1, point 5). A change later than 2.0 s after the last own frame
+is the "unknown" row: it confirms nothing, so that tap stays in the count as well as showing in the dash, which
+is the strict reading and harmless because the unknown row stops the engagement anyway. A change inside 1.5 s
+of a physical button is Jeff's and confirms nothing. The count taken at a tap start does not hold that tap.
 
 Violations are strings "rule: t=... detail". The rule name is the text before the colon.
 
@@ -32,27 +46,47 @@ Where slack is allowed, and why (search for SLACK):
   speed button        the trace has one "button" flag for every wheel button. For the controller's 60 s lockout
                       a button step with ACC off (cancel, or a press before engaging) is not counted, since
                       4.3 speaks of a speed button and section 5 makes cancel end one engagement only
-The other bridge rules (ceiling, offset, floor, ACC healthy, driver, the 0.30 s gap, budget, tap shape, armed)
-have no slack beyond EPS.
+  LAND_WINDOW_S       the 2.0 s in which a change may still confirm a tap is counted from the tap's LAST frame
+                      to the step the dash first shows the change. The design does not say which end of the tap
+                      the window starts at, nor whether it ends when the change is first seen or after the
+                      0.1 s settle. The oracle takes the reading that confirms the most (a tap of five frames
+                      is 80 ms long), so a bridge that counts from the first frame or from the settled value
+                      keeps a tap in its count a little longer than the oracle and is never held to be wrong
+                      for it. This slack only ever makes the oracle's count smaller
+  dash rows at start  the rows that read the dash (ceiling, accel in flight, offset, floor, reference) are judged
+                      at the first frame of a tap only, because a tap's own landing moves the dash while its
+                      last frame is still going out (80 ms in the test world). No tolerance on the numbers
+The other bridge rules (ACC healthy, driver with the gas pedal, standstill, the truck's speed for both
+directions, a speed that is not finite, the 0.30 s gap, budget, tap shape, armed) are judged on every pressed
+frame or tap start with no slack beyond EPS. 7.3 item 3 ends an open tap on "any failed invariant from 7.1", so
+a frame in a step that fails one of them is a violation even in the middle of a tap.
+The controller's new rows use the slack already named: gas released 2 s against 2 s - CTRL_SLACK_S for both
+directions, and the 42 mph and standstill rows are met if they held in some step of the last CTRL_SLACK_S.
+The controller's count of taps not seen to land is the same list as the bridge's. The design gives the
+controller a 1.0 s window for a decel tap and corrects the count for a change inside 2.0 s (section 5, v2.1
+point 5), so 2.0 s for both directions is again the reading that confirms the most.
 """
+import math
 
 INF = float("inf")
 EPS = 1e-6
 
-# ---- section 7.1, the bridge's own table (revision 2026-12-10)
+# ---- section 7.1, the bridge's own table (revisions 2026-12-11, v2.2 and v2.3)
 R_SETTLE_S = 0.2              # 7.1 "the dash at engagement after the settle window", 5 "0.2 s settle window"
 R_BUTTON_S = 1.5              # 7.1 "the dash 1.5 s after the last physical speed button release"
-OFFSET_MPH = 10               # 7.1 "no decel tap when the dash is 10 mph or more below R"
+OFFSET_MPH = 10               # 7.1 Offset "the dash, less ... own decel taps that it has not seen land, is 10 mph or more below R"
 OFFSET_TEST_MPH = 3           # revision table R7 "under test ... no decel tap with the dash 3 mph or more below R"
 TEST_TAPS_PER_DRIVE = 8       # revision table R7 "under test the bridge allows 8 taps in the drive"
 WORD_TEST = 1                 # arming word "test" (given in the oracle brief)
-FLOOR_MPH = 50                # 7.1 "at or below 50 mph, or the truck is under 50 mph"
+FLOOR_MPH = 50                # 7.1 Floor "the dash, less ... decel taps ... not seen land, is at or below 50 mph, or the truck is under 50 mph"
+ACCEL_MIN_MPH = 40            # 7.1 Standstill and low speed "no accel tap with the truck under 40 mph" (v2.2 S3)
 ENGAGED_MIN_S = 5.0           # 7.1 "engaged for at least 5 s"
 DRIVER_BUTTON_S = 1.5         # 7.1 "none in the last 1.5 s"
 TAP_GAP_S = 0.30              # 7.1 "at least 0.30 s between taps"
 DECEL_PER_S = 2               # 7.1 "at most 2 decel ... per second"
 ACCEL_PER_S = 1               # 7.1 "... and 1 accel per second"
-ACCEL_FLIGHT_S = 2.0          # 7.1 "its own accel taps sent in the last 2.0 s that have not yet shown"
+LAND_WINDOW_S = 2.0           # 5 attribution table "a late change that fits an earlier unconfirmed tap, inside 2.0 s".
+                              # Not a limit on the count: 7.1 Accel in flight, Offset and Floor say "No time limit"
 MISREAD_S = 2.0               # 7.1 "within 2 s of an own tap"
 BUDGET_60S = 45               # 7.1 "at most 45 taps in any 60 s"
 BUDGET_600S = 200             # 7.1 "and 200 in any 10 minutes"
@@ -65,7 +99,8 @@ TAP_JOIN_S = 0.045            # grouping given in the oracle brief: frames of on
 # ---- sections 4.2, 4.3 and 8, the controller (stage 3 numbers)
 CAP_SPEED_MIN_MPH = 50        # 4.3 "leave below 50 mph"
 CAP_D_MIN_MPH = 55            # 4.3 "Driver's target D 55 mph or more"
-CAP_GAS_S = 2.0               # 4.3 "gas released for 2 s"
+CAP_GAS_S = 2.0               # 4.2 Driver "gas released for 2 s", every tap since v2.2 S4 (4.3 takes the row over)
+CTRL_ACCEL_MIN_MPH = 42       # 4.2 Truck "not at a standstill, and at 42 mph or more" (v2.2 S3)
 CAP_BLINKER_S = 3.0           # 4.3 "off, and off for 3 s"
 CAP_BUTTON_S = 60.0           # 4.3 "none in the last 60 s in stage 3"
 CTRL_PACE_S = 1.0             # 8 "Cadence, stage 3: 1 tap per second, both directions"
@@ -88,6 +123,7 @@ def _annotate(trace):
   prev_live = None            # the previous step in which card ran (not stalled)
   for rec in trace:
     t = rec["t"]
+    r_new = False
     en = bool(rec["enabled"])
     if en and (prev is None or not prev["enabled"]):
       t_eng, r, pend = t, None, True
@@ -105,12 +141,12 @@ def _annotate(trace):
     if rec.get("lead_present", False):
       t_lead = t
     if en and pend and (t - t_eng) >= R_SETTLE_S - EPS and (t - t_btn) >= R_BUTTON_S - EPS:
-      r, pend = rec["dash"], False
+      r, pend, r_new = rec["dash"], False, True
     if prev_live is None:
       adv, gap = 1, 0.
     else:
       adv, gap = (rec["counter"] - prev_live["counter"]) & 0xF, t - prev_live["t"]
-    ann.append(dict(r=r, eng_age=(t - t_eng) if en else -INF, btn_age=t - t_btn, speed_btn_age=t - t_speed_btn, gas_age=t - t_gas,
+    ann.append(dict(r=r, r_new=r_new, eng_age=(t - t_eng) if en else -INF, btn_age=t - t_btn, speed_btn_age=t - t_speed_btn, gas_age=t - t_gas,
                     blink_age=t - t_blink, lead_age=t - t_lead, adv=adv, gap=gap))
     if not rec.get("stalled", False):
       prev_live = rec
@@ -130,6 +166,55 @@ def group_taps(trace):
     else:
       taps.append(dict(dir=d, idx=[i]))
   return taps
+
+
+def _finite(x):
+  return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+class _Flight:
+  """Own taps not seen to land, in the order sent: [t of last frame, dir]. See the module text."""
+  def __init__(self):
+    self.taps = []
+
+  def clear(self):
+    self.taps = []
+
+  def add(self, t_last, d):
+    self.taps.append([t_last, d])
+
+  def count(self, d):
+    return sum(1 for f in self.taps if f[1] == d)
+
+  def landed(self, t, change):
+    """A dash change at t: take the oldest tap of that direction whose last frame is at most 2.0 s old off the
+    list (SLACK LAND_WINDOW_S). False if no tap fits."""
+    sign = 1 if change > 0 else -1
+    for f in self.taps:
+      if f[1] == sign and t - f[0] <= LAND_WINDOW_S + EPS:
+        self.taps.remove(f)
+        return True
+    return False
+
+
+def _unlanded_at_starts(trace, ann, taps):
+  """{index of a tap's first frame: (accel taps, decel taps) sent before it and not seen to land}."""
+  start_of = {tp["idx"][0]: tp for tp in taps}
+  fl = _Flight()
+  out = {}
+  prev = None
+  for i, rec in enumerate(trace):
+    if ann[i]["r_new"]:
+      fl.clear()
+    if prev is not None and prev["enabled"] and rec["enabled"] and rec["dash"] != prev["dash"]:
+      if ann[i]["btn_age"] >= R_BUTTON_S - EPS:              # else Jeff (section 5 attribution, third row)
+        fl.landed(rec["t"], rec["dash"] - prev["dash"])
+    tp = start_of.get(i)
+    if tp is not None:
+      out[i] = (fl.count(1), fl.count(-1))
+      fl.add(trace[tp["idx"][-1]]["t"], tp["dir"])
+    prev = rec
+  return out
 
 
 def _acc_healthy(rec):
@@ -165,7 +250,7 @@ def bridge_oracle(trace, count_slack_s=0.):
   starts = []                 # (t_first, dir) of every tap so far
   last_frame_t = -INF
   prev_tap_last_t = -INF
-  flight = []                 # own taps of the last 2.0 s not yet seen on the dash: [t_first, dir]
+  flight = _Flight()          # own taps not seen to land, no time limit (7.1 Accel in flight, Offset, Floor)
   latch_t = None              # no frame may follow (7.1 misread, ACC drop, second unknown change)
   latch_why = ""
   eng_stop_t = None           # no frame for the rest of this engagement (7.1 unknown dash change)
@@ -175,7 +260,8 @@ def bridge_oracle(trace, count_slack_s=0.):
     t = rec["t"]
     a = ann[i]
     d = rec.get("frame", 0)
-    flight = [f for f in flight if t - f[0] <= ACCEL_FLIGHT_S + EPS]
+    if a["r_new"]:
+      flight.clear()                                       # 7.1 "the count is emptied only when R is taken again"
 
     # ---- what the dash and ACC did in this step (latches of 7.1, judged from carState alone)
     if prev is not None:
@@ -190,13 +276,10 @@ def bridge_oracle(trace, count_slack_s=0.):
         if a["btn_age"] < R_BUTTON_S - EPS:
           pass                                             # Jeff (section 5 attribution, third row)
         elif (t - last_frame_t) <= MISREAD_S + EPS:
-          sign = 1 if ch > 0 else -1
-          mine = [f for f in flight if f[1] == sign]
-          if abs(ch) > 1 or not mine:
+          fits = flight.landed(t, ch)                      # one change confirms the oldest tap of that direction
+          if abs(ch) > 1 or not fits:
             if latch_t is None:
               latch_t, latch_why = t, "misread tap (dash moved %+d within 2 s of an own tap)" % ch
-          if mine:
-            flight.remove(mine[0])                         # one change confirms the oldest tap of that direction
         else:
           unknown += 1
           eng_stop_t = t
@@ -215,10 +298,20 @@ def bridge_oracle(trace, count_slack_s=0.):
         bad("acc", t, "frame %.2f s after engagement, 5 s needed" % a["eng_age"])
       if a["btn_age"] < DRIVER_BUTTON_S - EPS:
         bad("driver", t, "frame %.2f s after a physical button" % a["btn_age"])
-      if d < 0 and rec["gas"]:
-        bad("driver", t, "decel frame with the gas pressed")
+      if rec["gas"]:                                         # 7.1 Driver, v2.2 S4: every tap, and it ends an open one
+        bad("driver", t, "%s frame with the gas pressed" % ("decel" if d < 0 else "accel"))
       if d < 0 and rec["blinker"]:
         bad("driver", t, "decel frame with the blinker on")
+      # ---- 7.1 Standstill and low speed, Floor (truck part), and S1: judged on every frame (7.3 item 3)
+      if rec.get("standstill", False):
+        bad("standstill", t, "frame with the standstill flag set")
+      vt = rec["v_mph"]
+      if not _finite(vt):
+        bad("speed", t, "frame with a truck speed that is not a finite number (%r)" % (vt,))
+      elif d < 0 and not (vt >= FLOOR_MPH - EPS):
+        bad("floor", t, "decel frame with the truck at %.2f mph, under 50" % vt)
+      elif d > 0 and not (vt >= ACCEL_MIN_MPH - EPS):
+        bad("lowspeed", t, "accel frame with the truck at %.2f mph, under 40" % vt)
       if a["adv"] != 1:
         bad("shape", t, "frame in a step where the wheel counter advanced by %d" % a["adv"])
       if rec.get("stalled", False):
@@ -239,17 +332,18 @@ def bridge_oracle(trace, count_slack_s=0.):
           if dash >= r:
             bad("ceiling", t, "accel tap with dash %d at or above R %d" % (dash, r))
           else:
-            n = sum(1 for f in flight if f[1] > 0)
+            n = flight.count(1)
             if dash + n >= r:
-              bad("ceiling", t, "accel tap with dash %d plus %d accel taps in flight at or above R %d" % (dash, n, r))
+              bad("ceiling", t, "accel tap with dash %d plus %d accel taps not seen to land at or above R %d" % (dash, n, r))
         else:
+          # R7 gives the test word its own number for the same offset row, so the count applies to it too
           lim = OFFSET_TEST_MPH if rec.get("word") == WORD_TEST else OFFSET_MPH
-          if r - dash >= lim:
-            bad("offset", t, "decel tap with dash %d, %d below R %d (limit %d)" % (dash, r - dash, r, lim))
-        if d < 0 and dash <= FLOOR_MPH:
-          bad("floor", t, "decel tap with dash %d at or below 50" % dash)
-        if d < 0 and rec["v_mph"] < FLOOR_MPH - EPS:
-          bad("floor", t, "decel tap with the truck at %.2f mph, under 50" % rec["v_mph"])
+          n = flight.count(-1)
+          if r - (dash - n) >= lim:
+            bad("offset", t, "decel tap with dash %d less %d decel taps not seen to land, %d below R %d (limit %d)" %
+                (dash, n, r - (dash - n), r, lim))
+        if d < 0 and dash - flight.count(-1) <= FLOOR_MPH:
+          bad("floor", t, "decel tap with dash %d less %d decel taps not seen to land at or below 50" % (dash, flight.count(-1)))
         if t - prev_tap_last_t < TAP_GAP_S - EPS:
           bad("rate", t, "tap started %.3f s after the last frame of the previous tap, 0.30 s needed" % (t - prev_tap_last_t))
         same = [s for s in starts if s[1] == d and t - s[0] < 1.0 - count_slack_s - EPS]
@@ -269,7 +363,7 @@ def bridge_oracle(trace, count_slack_s=0.):
         if span > TAP_SPAN_S + EPS:
           bad("shape", t, "tap lasting %.3f s, limit 0.150" % span)
         starts.append((t, d))
-        flight.append([t, d])
+        flight.add(trace[tp["idx"][-1]]["t"], d)
         prev_tap_last_t = trace[tp["idx"][-1]]["t"]
       else:
         if a["gap"] > STEP_GAP_S + EPS:
@@ -298,9 +392,11 @@ def dash_bounds(trace):
 
 def controller_oracle(trace):
   """The controller's envelopes, judged on the taps that reached the bus in a run with the real controller.
-  D follows the same rule as R (section 5, "The rule for D")."""
+  D follows the same rule as R (section 5, "The rule for D"), and so does the count of taps not seen to land
+  (v2.2 S2 "Jeff's press, or the next engagement, starts the count again", v2.3 F1)."""
   ann = _annotate(trace)
   taps = group_taps(trace)
+  unlanded = _unlanded_at_starts(trace, ann, taps)
   v = []
 
   def bad(rule, t, text):
@@ -323,9 +419,14 @@ def controller_oracle(trace):
     rec, a = trace[i], ann[i]
     t, d, dash, big_d = rec["t"], tp["dir"], rec["dash"], a["r"]
     healthy = _acc_healthy(rec)
+    n_acc, n_dec = unlanded[i]
     # ---- 4.2, needed by every tap
     for why in healthy:
       bad("restore-acc" if d > 0 else "cap-acc", t, "tap with ACC not healthy (%s)" % why)
+    if a["gas_age"] < CAP_GAS_S - CTRL_SLACK_S:              # 4.2 Driver, v2.2 S4: both directions
+      bad("restore-gas" if d > 0 else "cap-gas", t, "%s tap %.2f s after gas, 2 s needed" % ("accel" if d > 0 else "decel", a["gas_age"]))
+    if not recent(i, lambda r_, a_: not r_.get("standstill", False)):   # 4.2 Truck "not at a standstill" (4.3 keeps it)
+      bad("restore-standstill" if d > 0 else "cap-standstill", t, "tap with the truck at a standstill")
     if a["btn_age"] < 1.5 - EPS:
       bad("restore-driver" if d > 0 else "cap-driver", t, "tap %.2f s after a physical button, 1.5 s needed" % a["btn_age"])
     if big_d is None:
@@ -337,26 +438,27 @@ def controller_oracle(trace):
           ("accel" if d > 0 else "decel", t - last_start[d]))
     if d > 0:
       # ---- 4.2 restore envelope
-      if big_d is not None and dash >= big_d:
-        bad("restore-dash", t, "accel tap with dash %d not below D %d" % (dash, big_d))
+      if big_d is not None and dash + n_acc >= big_d:      # 4.2 Dash: taps never seen to land count as landed
+        bad("restore-dash", t, "accel tap with dash %d plus %d accel taps not seen to land not below D %d" % (dash, n_acc, big_d))
+      if not recent(i, lambda r_, a_: _finite(r_["v_mph"]) and r_["v_mph"] >= CTRL_ACCEL_MIN_MPH - EPS):   # 4.2 Truck
+        bad("restore-speed", t, "accel tap with the truck at %s mph, under 42" % rec["v_mph"])
     else:
       # ---- 4.3 cap envelope
       if a["eng_age"] < ENGAGED_MIN_S - CTRL_SLACK_S:
         bad("cap-age", t, "decel tap %.2f s after engagement, 5 s needed" % a["eng_age"])
-      if not recent(i, lambda r_, a_: r_["v_mph"] >= CAP_SPEED_MIN_MPH - EPS):
-        bad("cap-speed", t, "decel tap with the truck at %.2f mph, under 50" % rec["v_mph"])
+      if not recent(i, lambda r_, a_: _finite(r_["v_mph"]) and r_["v_mph"] >= CAP_SPEED_MIN_MPH - EPS):
+        bad("cap-speed", t, "decel tap with the truck at %s mph, under 50" % rec["v_mph"])
       if big_d is not None and big_d < CAP_D_MIN_MPH:
         bad("cap-target", t, "decel tap with D %d under 55" % big_d)
-      if a["gas_age"] < CAP_GAS_S - CTRL_SLACK_S:
-        bad("cap-gas", t, "decel tap %.2f s after gas, 2 s needed" % a["gas_age"])
       if a["blink_age"] < CAP_BLINKER_S - CTRL_SLACK_S:
         bad("cap-blinker", t, "decel tap %.2f s after the blinker, 3 s needed" % a["blink_age"])
       if a["speed_btn_age"] < CAP_BUTTON_S - CTRL_SLACK_S:
         bad("cap-button", t, "decel tap %.2f s after a physical button, 60 s needed in stage 3" % a["speed_btn_age"])
-      if dash <= FLOOR_MPH:
-        bad("cap-floor", t, "decel tap with dash %d at or below 50" % dash)
-      if big_d is not None and big_d - dash >= OFFSET_MPH:
-        bad("cap-offset", t, "decel tap with dash %d, %d below D %d" % (dash, big_d - dash, big_d))
+      if dash - n_dec <= FLOOR_MPH:                          # 4.3 Set-speed floor, v2.3 F1
+        bad("cap-floor", t, "decel tap with dash %d less %d decel taps not seen to land at or below 50" % (dash, n_dec))
+      if big_d is not None and big_d - (dash - n_dec) >= OFFSET_MPH:   # 4.3 Offset, v2.3 F1
+        bad("cap-offset", t, "decel tap with dash %d less %d decel taps not seen to land, %d below D %d" %
+            (dash, n_dec, big_d - (dash - n_dec), big_d))
       if not recent(i, lambda r_, a_: r_.get("lead_present", False)):
         bad("cap-lead", t, "decel tap with no lead present")
     last_start[d] = t
