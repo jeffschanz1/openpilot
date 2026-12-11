@@ -1,15 +1,19 @@
 # Ram 1500 passive longitudinal shadow (v0, log only)
 
-Branch `ram-shadow-v0.4` (local only until Jeff approves a push to `github.com/jeffschanz1/openpilot`; v0.3, v0.2 and
-v0.1 are the pushed `ram-shadow-v0.3`, `ram-shadow-v0.2` and `ram-shadow-v0.1`) on top of sunnypilot release-mici
-v2026.002.002. Install on the comma with `installer.comma.ai/jeffschanz1/ram-shadow-v0.4` once pushed (v0.3:
-`.../ram-shadow-v0.3`). v0.3 made the cap target follow the lead's 2 s filtered speed with its own 4 mph hysteresis,
+Branch `ram-shadow-v0.5` (local only until Jeff approves a push to `github.com/jeffschanz1/openpilot`; v0.4, v0.3,
+v0.2 and v0.1 are the pushed `ram-shadow-v0.4`, `ram-shadow-v0.3`, `ram-shadow-v0.2` and `ram-shadow-v0.1`) on top of
+sunnypilot release-mici v2026.002.002. Install on the comma with `installer.comma.ai/jeffschanz1/ram-shadow-v0.5` once
+pushed (v0.4: `.../ram-shadow-v0.4`). v0.3 made the cap target follow the lead's 2 s filtered speed with its own 4 mph hysteresis,
 graded the lead-deceleration threshold by time gap, kept the cap out after a driver accel press until traffic clears,
 added a range-collapse (cut-in) coast trigger, and appended 35 log fields. v0.4 (`logicVersion` 40) starts a cap only
 after its entry test on the lead has held for 1.0 s without a break (`capEntryHeldS`), shortens the cap hold's time
 limit from 60 s to 30 s after the last press, and fixes the log: two candidate coast triggers are logged and act on
 nothing (`rawConditions` bits 4 and 5), `leadSwitchCount` no longer counts range flicker, a brake that ends an episode
-is logged as `driverBrake`, and discarded offsets are counted (`offsetDiscardCount`).
+is logged as `driverBrake`, and discarded offsets are counted (`offsetDiscardCount`). v0.5 (`logicVersion` 50) reads
+the truck's blinker and uses it twice: the cut-in (range-collapse) coast trigger is off while the blinker is on and for
+2 s after, and no traffic cap starts while it is on or for 3 s after (a running cap is left alone). An upward move of
+the target waits 2 s instead of 6 s after a downward one while the lead is pulling away at 1.0 m/s or more. The lead's
+relative speed is no longer limited to -10 m/s.
 The shadow computes what a
 cruise-button traffic cap and early coast would do and writes it to `longitudinalPlanSP.ramShadow`
 every planner cycle (20 Hz in rlog, 2 Hz in qlog). It sends nothing to the truck.
@@ -44,10 +48,13 @@ On the device the interpreter with pycapnp is `/usr/local/venv/bin/python3` (wha
     cd /data/openpilot && PYTHONPATH=/data/openpilot /usr/local/venv/bin/python3 tools/ram_shadow/predrive_check.py
 
 Imports the real planner stack on the device, confirms the schema carries `ramShadow`, reports the kill-file
-state, runs the planner through the 2000 synthetic cycles of the safety test's scenario (100 s of driving, a few
-seconds to run, no CAN) and prints the shadow's `errorCount` (must be 0), `computeTimeUs`, state histogram and a
-coverage line. With the shadow on it fails unless the run reached trafficCap, earlyCoast, restore, a cap started
-with the 1.0 s entry wait met, and both log-only `rawConditions` bits (4 and 5). Exit code 0 means go. Then, with the truck running but parked, `tmux a`
+state, runs the planner through the 2500 synthetic cycles of the safety test's scenario (125 s of driving, a few
+seconds to run on a laptop and roughly 20 s on the comma, no CAN) and prints the shadow's `errorCount` (must be 0),
+`computeTimeUs`, state histogram and two coverage lines. With the shadow on it fails unless the run reached trafficCap,
+earlyCoast, restore, a cap started with the 1.0 s entry wait met, both log-only `rawConditions` bits (4 and 5), and
+the v0.5 paths: the blinker input, a range collapse held back by the blinker (`rawConditions` bit 6), a cap start held
+back by the blinker (bit 7) with the cap starting when the hold ends, and an upward move let through by the opening
+rule (`moveBlockMask` bit 7). Exit code 0 means go. Then, with the truck running but parked, `tmux a`
 should show plannerd with no traceback.
 
 ## Reading the log
@@ -71,7 +78,8 @@ or `rawTrigger` is one of the two new values, so its extractor and every `tools/
 first such row. Nothing on the comma is affected (the device loads the branch's own `custom.capnp`). From v0.3 on
 `shadow_csv.flatten` writes the raw number of an enum value its schema does not know instead of raising, so a v0.3
 checkout reading a later log keeps every row; a number in the `state`, `reason`, `rawTrigger` or `lastExitCause`
-column means "newer than this checkout". `logicVersion` is 0 on v0.1 and v0.2 logs, 31 on v0.3 and 40 on v0.4.
+column means "newer than this checkout". `logicVersion` is 0 on v0.1 and v0.2 logs, 31 on v0.3, 40 on v0.4 and 50
+on v0.5.
 
 v0.4 appends two fields (`capEntryHeldS`, `offsetDiscardCount`) and no enum value, so a v0.3 checkout reads a v0.4
 log without trouble; it only lacks the two columns. Reading the v0.4 columns:
@@ -89,6 +97,22 @@ log without trouble; it only lacks the two columns. Reading the v0.4 columns:
 - `lastExitCause` is `driverBrake` from v0.4 when the brake is pressed on the exit cycle or within 0.5 s after an
   exit logged as `cruiseOff` or `cancel`; v0.3 logged whichever signal arrived first.
 - `capGateMask` bit 4 (accel hold) is clear on disengaged rows from v0.4, like `capHoldActive`.
+
+v0.5 appends one field (`blinkerOn`) and no enum value, so a v0.4 or v0.3 checkout reads a v0.5 log; it only lacks
+the column. Reading the v0.5 columns:
+
+- `blinkerOn` is the left or right blinker from `carState`, the input behind both blinker rules. It reads 0 on every
+  older log, whatever the blinker did.
+- `rawConditions` bit 6 (64, `cutInBlinkerHeld`): the range-collapse condition was present and the blinker rule held it
+  back (blinker on, or off for less than 2 s). Bit 3 is clear on such a row and `cutInHeldS` does not run.
+- `rawConditions` bit 7 (128, `capBlinkerHeld`): no cap is running, one would start on this row, and only the blinker
+  rule keeps it out (blinker on, or off for less than 3 s). The row reads `state` idle with `reason` `leadNotSlower`,
+  or `restore`, like the rows of the entry wait. The bit sits in `rawConditions` because `capGateMask` is full. As
+  before, use `rawConditions & 15` for "any raw trigger"; bits 4 to 7 start nothing.
+- `moveBlockMask` bit 7 (128, `openWait`) is not a block: the target moved up on this row because of the opening rule
+  (the lead pulling away at 1.0 m/s or more, 2 s since the last downward move, less than the usual 6 s).
+- `leadOne_vRel`, `leadTwo_vRel` and `closing` can now read beyond 10 m/s of approach. On v0.4 and older logs they
+  stop at -10 (and 10), and such a row added to `inputsClamped`.
 
 Schema caveat: `ramShadow` is field `@8` of this fork's `LongitudinalPlanSP`. If upstream sunnypilot later
 adds its own `@8`, logs from that branch would decode here as nonsense and this fork's logs would decode
