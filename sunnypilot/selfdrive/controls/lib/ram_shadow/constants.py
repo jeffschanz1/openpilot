@@ -116,10 +116,12 @@ DWELL_UP_S = 3.0                # [feasibility C] a slower restore than drop is 
 REVERSAL_DWELL_UP_S = 6.0       # [drive 2] an upward target move must wait this long after the last downward move, across
                                 # states. Replay showed coast drops of 7 to 9 mph undone by a full restore 1 to 2 s later,
                                 # then another coast (236 to 291 s, 400 to 406 s): three reversals in 50 s.
-REVERSAL_DWELL_UP_OPEN_S = 2.0  # [batch 6] the opening rule: inside trafficCap or restore, while the lead is valid and its filtered
-OPEN_CLOSING_MS = 1.0           # closing speed is at or under minus OPEN_CLOSING_MS (it pulls away at 1.0 m/s or more), an upward
-                                # move after a downward one waits REVERSAL_DWELL_UP_OPEN_S in place of REVERSAL_DWELL_UP_S, and
-                                # an upward first set of the state is held only that long. Route 71 at 811 s on video: a close
+REVERSAL_DWELL_UP_OPEN_S = 2.0  # [batch 6] the opening rule's wait: while the lead is opening (see OPEN_CLOSING_MS just below), an
+                                # upward move after a downward one waits this long in place of REVERSAL_DWELL_UP_S.
+OPEN_CLOSING_MS = 1.0           # [batch 6] the opening rule's test: inside trafficCap or restore, the lead is "opening" while it
+                                # is valid and its filtered closing speed is at or under minus this (it pulls away at 1.0 m/s
+                                # or more). Then an upward move after a downward one waits REVERSAL_DWELL_UP_OPEN_S, and an
+                                # upward first set of the state is held only that long. Route 71 at 811 s on video: a close
                                 # cut-in, the coast walked the virtual dash 71 to 59, the car pulled away at 1.0 to 1.8 m/s and
                                 # the cap that took over wanted 67 to 69 at once, but the number stayed at 59 for 6 s. Replay
                                 # over 92 routes (docs/v0.6_recommendations.md section 4.3): seconds with the cap target 3 mph or
@@ -230,7 +232,7 @@ DRIVER_PRESS_HOLDOFF_S = 1.5    # [drive 1] Jeff's own decel runs come at 4 to 5
                                 # and a 5 s holdoff kept the shadow paused through exactly the situations it is for. Still far
                                 # above ICBM's 0.4 s re-entry; the resumed target uses the new cluster speed as the driver target.
 
-# --- logging (v0.3, v0.4) ------------------------------------------------------------------
+# --- logging (v0.3 to v0.5) ------------------------------------------------------------------
 LOGIC_VERSION = 50              # logged as logicVersion: 30 = v0.3.0 (the build before its review, never driven), 31 = v0.3 with
                                 # the review fixes, the first v0.3 on the truck. 38 and 39 = v0.4 in the making (38 the cap entry
                                 # wait, 39 with the 30 s hold limit; never driven). 40 = v0.4: both, plus the logging fixes. 47, 48, 49 = v0.5 in the making (47 the blinker input and

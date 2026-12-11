@@ -9,7 +9,7 @@ sub-struct) and the ICBM outputs computed from longitudinalPlanSP are byte-ident
   B. shadow param off
   C. shadow code absent (update_and_fill replaced by a no-op), i.e. the tree before this feature
   D. shadow raising an exception every cycle (fail-safe path)
-  E. the v0.3 and v0.4 logging block raising every cycle (it has its own guard: the decision data of the row must survive)
+  E. the logging block (the v0.3 and v0.4 fields, and v0.5's blinkerOn) raising every cycle (it has its own guard: the decision data of the row must survive)
 
 Native modules missing on the test machine are replaced by stubs (tests/stubs.py); on device the real ones load.
 """

@@ -116,8 +116,9 @@ the column. Reading the v0.5 columns:
   7 start nothing.
 - `moveBlockMask` bit 7 (128, `openWait`) is not a block: the target moved up on this row because of the opening rule
   (the lead pulling away at 1.0 m/s or more, 2 s since the last downward move, less than the usual 6 s).
-- `leadOne_vRel`, `leadTwo_vRel` and `closing` can now read beyond 10 m/s of approach. On v0.4 and older logs they
-  stop at -10 (and 10), and such a row added to `inputsClamped`.
+- `leadOne_vRel`, `leadTwo_vRel` and `closing` can now read beyond 10 m/s of approach. On v0.4 and older logs the two
+  `vRel` columns stop at -10 and `closing` stops at 10 (the old upper limit of `vRel` was 150, so only an approach was
+  cut off), and such a row added to `inputsClamped`.
 
 Schema caveat: `ramShadow` is field `@8` of this fork's `LongitudinalPlanSP`. If upstream sunnypilot later
 adds its own `@8`, logs from that branch would decode here as nonsense and this fork's logs would decode
