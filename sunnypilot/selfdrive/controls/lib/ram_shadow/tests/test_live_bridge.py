@@ -119,7 +119,9 @@ def test_a_stale_picture_is_refused():
   w.run(0.4, plan_stall=True)                              # the message that carries the step arrives 0.4 s old ...
   assert not w.frames
   w.run(3., plan_stall=False)
-  assert not w.frames or w.bridge.seq_acted == 1           # ... only a fresh pair of messages is a request
+  assert len(w.taps()) == 1 and w.bridge.seq_acted == 1    # ... and the request, made of fresh messages, is acted on once
+  # (the freshness rule itself is tested at the step, test_s5_request_freshness_at_the_step: this world never
+  # delivers an old message, and the assert that stood here could not fail, review S5)
 
 
 @pytest.mark.parametrize("direction", [0, 2, -7, 127])
@@ -550,3 +552,83 @@ def test_tap_bridge_reads_standstill_from_the_module_and_from_the_wheels(tmp_pat
        "pandaStates": []})
     tb.before_apply(CS, CC, CC_SP, sm, ns(CS=ns(button_counter=0, button_states={})), 2_000_000_000, False)
   assert [s.standstill for s in seen] == [False, True, True]
+
+
+# ---- review S5: four limits that no test could catch. Each test here fails when its limit is taken away, and only
+# that limit (results/live_cap_build/fixup_notes.md has the mutation runs)
+def test_s5_accel_in_flight_one_tap_of_room_takes_one_tap():
+  """The row at its simplest: R minus 1, one accel tap sent and not yet answered, a second request. (With
+  BR_UNCONFIRMED_S at 0 nothing failed before. The slow-module runs above are the closed-loop form.)"""
+  b = engaged(below=1)                                     # R 65, dash 64
+  assert b.tap(+1, lands=False)
+  n = len(b.raised())
+  assert not b.tap(+1) and len(b.raised()) == n
+  assert b.core.refusals == 1 and b.core.refusal_mask == 1 << B.BR_ROW_ACCEL_IN_FLIGHT
+
+
+@pytest.mark.parametrize("age,fresh", [(0.0, True), (0.19, True), (0.21, False), (1.0, False), (5.0, False), (-0.01, False),
+                                       (float("nan"), False), (float("inf"), False)])
+def test_s5_request_freshness_at_the_step(age, fresh):
+  """Section 7.2 item 2: a message older than 0.2 s when card read it asks for nothing. The World of live_sim.py never
+  delivers an old message, and the assert this replaces could not fail."""
+  b = engaged()
+  n = len(b.raised())
+  b.step(ask=-1, age=age)
+  b.run(0.3)
+  assert (len(b.raised()) > n) is fresh
+  if not fresh:
+    assert b.core.refusals == 1 and b.core.last_refusal == B.BR_ROW_STALE and b.core.seq_acted == 0
+  assert b.core.seq_faults == 0 and b.core.latch == B.BL_NONE
+
+
+def test_s5_a_fresh_message_right_after_a_stale_one_is_not_a_request():
+  """Both messages of the pair must be fresh: plus one against a stale baseline is refused, and the next plus one
+  between two fresh messages is a request again."""
+  b = engaged()
+  n = len(b.raised())
+  b.step(msg=True, age=0.5)                                # an old message, same sequence number
+  b.step(ask=-1, age=0.01)                                 # the very next message: fresh, plus one
+  b.run(0.5)
+  assert len(b.raised()) == n and b.core.refusals == 1 and b.core.last_refusal == B.BR_ROW_STALE
+  assert b.tap(-1) and b.core.refusals == 1
+
+
+def open_tap(direction=-1, raised=2):
+  b = engaged(below=1 if direction > 0 else 0)
+  n = len(b.raised()) + raised
+  b.step(ask=direction)
+  while len(b.raised()) < n:
+    b.step()
+  return b, n
+
+
+def test_s5_a_40_ms_card_step_ends_the_tap_on_the_gap_rule_alone():
+  """7.3 item 3, 'more than 25 ms between two card steps', with the other two timing rules out of the way: the wheel
+  counter advanced by exactly one in the late step, and the tap is 60 ms old. (The 200 ms stall test trips the gap
+  rule, the counter rule and the 150 ms rule together.)"""
+  b, n = open_tap()
+  t0 = b.raised()[-2][0]
+  assert b.step(dt=0.04, adv=1) == 0
+  assert b.t - t0 < L.BR_TAP_MAX_S - 0.05
+  b.run(1.)
+  assert len(b.raised()) == n and b.core.timing_ended == 1 and b.core.latch == B.BL_NONE
+
+
+def test_s5_a_20_ms_card_step_does_not_end_the_tap():
+  b, n = open_tap()
+  assert b.step(dt=0.02, adv=1) == -1
+  b.run(1.)
+  assert len(b.raised()) == n - 2 + L.BR_STEPS_PER_TAP_MAX and b.core.timing_ended == 0
+
+
+def test_s5_a_slow_wheel_counter_ends_the_tap_on_the_150_ms_rule_alone():
+  """7.3 item 3, 'more than 150 ms since the first frame', alone: card steps every 10 ms without a gap and the wheel
+  counter advances by one each time, but only every 50 ms."""
+  b = engaged()
+  n0 = len(b.raised())
+  b.step(ask=-1, adv=0)
+  for i in range(100):
+    b.step(adv=1 if i % 5 == 0 else 0)
+  r = b.raised()[n0:]
+  assert 3 <= len(r) <= 4 and r[-1][0] - r[0][0] <= L.BR_TAP_MAX_S + 1e-6
+  assert b.core.timing_ended == 1 and b.core.step_gap_max <= 0.0101 and b.core.latch == B.BL_NONE
