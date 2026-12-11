@@ -1545,9 +1545,33 @@ class TestBlinkerHoldsCutIn:
     policy.update(ShadowInputs(t=1., cruise_enabled=True, v_ego=30., v_cluster=32., v_driver=32.))
     assert policy._blinker_t == -1e9
 
-  def test_a_policy_without_the_input_behaves_as_before(self):
-    """blinker_on defaults to False, so inputs recorded before v0.5 (the replay caches) replay as v0.4."""
+  def test_a_policy_without_the_input_behaves_as_before(self, monkeypatch):
+    """blinker_on defaults to False, so inputs recorded before v0.5 (the replay caches) carry no blinker and neither
+    blinker rule can act on them. A differential (v0.5 review nit 6): over a drive with a cap, the cut-in slide and
+    the coast it starts, every decision is the same, field for field, as with both blinker rules switched off. The
+    control is the same drive with the blinker on, which the rules do change, and which with the rules off is the
+    plain drive again: the input reaches nothing but the two rules."""
     assert ShadowInputs(t=0.).blinker_on is False
+
+    def drive(**kw):
+      _, step = _policy_steps(v_set_mph=72)
+      ds = [step(C.DT_PLANNER, self.V, self.V - 3.4, lead_d_rel=37., **self.KW, **kw) for _ in range(120)]
+      ds += self._slide(step, **kw)
+      ds += [step(C.DT_PLANNER, self.V, self.V - 3.4, lead_d_rel=18., **self.KW, **kw) for _ in range(120)]
+      return ds
+
+    plain = drive()                            # no blinker_on argument at all: the field's default
+    assert len(plain) == 290
+    assert any(x.state == State.trafficCap for x in plain)
+    assert any(x.state == State.earlyCoast and x.reason == Reason.coastCutIn for x in plain)
+    assert not any(x.raw_conditions & (T.RAW_CUTIN_BLINKER | T.RAW_CAP_BLINKER) for x in plain)
+    signalled = drive(blinker_on=True)
+    assert signalled != plain
+    assert not any(x.state == State.trafficCap or x.reason == Reason.coastCutIn for x in signalled)
+    monkeypatch.setattr(C, "CUTIN_BLINKER_HOLD_S", -1.)
+    monkeypatch.setattr(C, "CAP_BLINKER_HOLD_S", -1.)
+    assert drive() == plain                    # rules off, no blinker: nothing changes on a drive without the input
+    assert drive(blinker_on=True) == plain     # rules off, blinker on: the input has no other reader
 
 
 class TestBlinkerHoldsCapStart:
