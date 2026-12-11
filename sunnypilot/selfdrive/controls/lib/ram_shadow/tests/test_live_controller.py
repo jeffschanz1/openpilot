@@ -512,6 +512,10 @@ def test_controller_is_at_least_as_strict_as_the_bridge():
   assert L.LIVE_TAP_EXPIRE_S >= L.BR_OWN_TAP_WINDOW_S
   assert L.LIVE_REQUEST_DASH_STEADY_S >= L.BR_DASH_SETTLE_S + 0.05 - 1e-9   # steady on card's clock first, both waits on that clock
   assert not hasattr(L, "BR_UNCONFIRMED_S")                     # review S2: an unanswered accel tap counts with no time limit
+  # review S1: the controller releases an ignored decel tap later than the bridge, and fewer of them in a drive
+  assert L.LIVE_DOWN_RELEASE_AGE_S >= L.BR_DOWN_RELEASE_AGE_S + 1.0 and L.LIVE_DOWN_RELEASE_QUIET_S >= L.BR_DOWN_RELEASE_QUIET_S + 0.5
+  assert L.LIVE_DOWN_RELEASE_MAX_DRIVE < L.BR_DOWN_RELEASE_MAX_DRIVE
+  assert L.BR_DOWN_RELEASE_AGE_S >= 60.0 and L.BR_DOWN_RELEASE_QUIET_S >= 5.0   # the conservative reading of "settled"
   assert L.LIVE_TAPS_UP_UNDER_GAS == L.BR_ACCEL_UNDER_GAS
   assert len([x for x in L.TEST_SCRIPT if x]) == L.BR_TEST_MAX_TAPS
   assert L.ARM_WORDS == {"test": L.ARM_TEST, "once": L.ARM_ONCE, "keep": L.ARM_KEEP} and L.ARM_NONE == 0
@@ -675,6 +679,140 @@ def test_his_press_empties_the_decel_count_on_both_sides():
   w.press("resume")
   w.run(3.)
   assert w.dash == 61 == w.out.d == w.bridge.R and w.core._down_unanswered == 0 and not w.bridge._down_open
+
+
+# ------------------------------------------------------------------------------------------ review S1 (v2.4)
+def episodes(n, gap_s=40., cap_s=60., on_step=None, lead_mph=62.):
+  """The reviewer's probe (docs/live_cap_v0_review_findings.md, S1 of 2026-12-11): one engagement, D 70, a lead at
+  62 mph that goes and comes back n times, and a camera unit that ignores the first decel tap of every cap.
+  Returns the world and, per episode, the dash at the end of the cap."""
+  w = World(v_mph=65., dash=70, lead=Lead(d_rel=40., v_mph=lead_mph))
+  if on_step is not None:
+    step = w.step
+
+    def stepped():
+      r = step()
+      on_step(w)
+      return r
+    w.step = stepped
+  w.run(75.)
+  depths = []
+  for _ in range(n):
+    w.lead = None
+    w.run(gap_s)
+    w.lead = Lead(d_rel=40., v_mph=lead_mph)
+    w.drop_taps = 1
+    w.run(cap_s)
+    depths.append(w.dash)
+  return w, depths
+
+
+def test_one_ignored_decel_tap_per_cap_does_not_make_the_cap_fade_out():
+  """Twelve cap episodes in one engagement, one ignored decel tap in each. Before the release the cap depth went
+  65, 65, 65, 65, 65, 66, 67, 68, 69, 70 and from the tenth episode there was no cap at all, with no message."""
+  last = dict(dash=None, t=0.)
+
+  def check(w):
+    # the converse rule: the bridge never counts more than the controller does. Judged at every card step in which
+    # the dash has stood for 0.2 s: the bridge classifies a landing 0.1 s after it, a moment after the controller
+    # has, and the controller asks for nothing in that time (review F3)
+    if w.dash != last["dash"]:
+      last.update(dash=w.dash, t=w.t)
+    if w.t - last["t"] >= 0.2:
+      assert len(w.bridge._down_open) <= w.core._unconfirmed_down(), w.t
+
+  w, depths = episodes(12, on_step=check)
+  assert depths == [65] * 12, depths
+  assert w.core.down_released == 12 - 1 and w.bridge.down_released == 12 - 1      # the last one is still counted
+  assert w.core._down_unanswered == 1 == len(w.bridge._down_open) == len(w.core._down_t)
+  assert w.out.d == 70 == w.bridge.R and w.out.state == LC.LS_CAPPING and not w.core.cap_off_drive
+  assert w.bridge.refusals == 0 and w.bridge.latch == BL_NONE and not w.bridge.stopped
+  assert w.core.hard_latch == LC.SC_NONE and not w.core.eng_stopped and w.core.stop_cause == LC.SC_NONE and not any_message(w)
+  assert w.core.n_miss == 12 and min(r["dash"] for r in w.trace) == 65 and max(r["dash"] for r in w.trace) == 70
+  w.lead = None
+  w.run(60.)
+  assert w.dash == 70 and w.core._down_unanswered == 0 and not w.bridge._down_open
+
+
+def test_the_release_needs_an_old_tap_and_the_dash_settled_at_d_and_the_bridge_releases_first():
+  seen = []
+
+  def watch(w):
+    seen.append((w.t, w.dash, len(w.bridge._down_open), w.core._down_unanswered))
+
+  w = World(v_mph=65., dash=70, lead=Lead(d_rel=40., v_mph=62.))
+  step = w.step
+  w.step = lambda: (step(), watch(w))[0]
+  w.run(75.)
+  w.lead = None
+  w.run(30.)                                               # restored to 70
+  assert w.dash == 70 and w.core._down_unanswered == 0
+  w.lead = Lead(d_rel=40., v_mph=62.)
+  w.drop_taps = 1
+  w.run(200.)                                              # a long cap: the tap is far older than 62 s, the dash is under D
+  assert w.dash == 65 and w.core._down_unanswered == 1 == len(w.bridge._down_open) and w.core.down_released == 0
+  w.lead = None
+  t_gone = w.t
+  w.run(40.)
+  assert w.dash == 70 and w.core._down_unanswered == 0 and w.core.down_released == 1 == w.bridge.down_released
+  t_back = next(t for t, dash, _, _ in seen if t > t_gone and dash == 70)
+  t_br = next(t for t, _, nb, _ in seen if t > t_gone and nb == 0)
+  t_ct = next(t for t, _, _, nc in seen if t > t_gone and nc == 0)
+  assert t_br == pytest.approx(t_back + L.BR_DOWN_RELEASE_QUIET_S, abs=0.03)
+  assert t_ct == pytest.approx(t_back + L.LIVE_DOWN_RELEASE_QUIET_S, abs=0.11) and t_ct > t_br + 0.5
+  # ... and a tap that is not old yet waits for its age, with the dash long settled at D. The age is that of the
+  # entry left in the list, which is the LAST decel tap of the cap and not the ignored one: every landing took the
+  # oldest entry off (the conservative way round, see LiveCore._down_t and BridgeCore._down_open)
+  w = World(v_mph=65., dash=70, lead=Lead(d_rel=40., v_mph=62.))
+  w.run(75.)
+  w.lead = None
+  w.run(30.)
+  w.lead = Lead(d_rel=40., v_mph=62.)
+  w.drop_taps = 1
+  w.run(14.)                                               # a short cap, then the road is clear again
+  assert w.dash == 65 and w.core._down_unanswered == 1
+  t_last = w.core.last_down_t
+  assert w.core._down_t == [t_last] and w.bridge._down_open == [pytest.approx(t_last + 0.02, abs=0.031)]
+  w.lead = None
+  w.run(t_last + L.BR_DOWN_RELEASE_AGE_S + 0.5 - w.t)      # 60.5 s after it: the dash has stood at 70 for half a minute
+  assert w.dash == 70 and w.core._down_unanswered == 1 and w.core.down_released == 0
+  assert w.bridge._down_open == [] and w.bridge.down_released == 1      # the bridge has let it go already
+  w.run(2.0)
+  assert w.core._down_unanswered == 0 and w.core.down_released == 1 and w.core._down_t == []
+
+
+def test_a_released_tap_that_lands_after_all_is_a_change_nobody_asked_for():
+  w, depths = episodes(1, gap_s=40., cap_s=60.)
+  w.lead = None
+  w.run(40.)
+  assert w.dash == 70 and w.core.down_released == 1 == w.bridge.down_released
+  n = len(w.frames)
+  w.dash -= 1                                              # the unit executes the old press after all
+  w.run(30.)
+  assert w.core.eng_stopped and w.core.stop_cause == LC.SC_UNKNOWN_CHANGE and w.bridge.stopped and w.out.d == 70
+  assert len(w.frames) == n and any_message(w)             # no corrective tap, and he is told
+
+
+def test_after_the_drives_allowance_of_released_taps_the_cap_is_off_for_the_drive_with_the_message(monkeypatch):
+  monkeypatch.setattr(L, "LIVE_DOWN_RELEASE_MAX_DRIVE", 2)
+  w, depths = episodes(3)
+  assert depths == [65, 65, 65] and w.core.down_released == 2 and not w.core.cap_off_drive and not any_message(w)
+  w.lead = None
+  i0 = len(w.outs)
+  w.run(40.)                                               # the third ignored tap comes up for release: none is left
+  assert w.dash == 70 and w.core.cap_off_drive and w.core.stop_cause == LC.SC_DOWN_IGNORED_DRIVE == 22
+  assert any_message(w, i0) and w.core.down_released == 2 and w.core._down_unanswered == 1
+  assert w.out.state == LC.LS_CAP_OUT and w.core.hard_latch == LC.SC_NONE and not w.core.eng_stopped
+  n = len(w.frames)
+  w.lead = Lead(d_rel=40., v_mph=62.)
+  w.run(120.)
+  assert len(w.frames) == n and w.dash == 70               # no cap for the rest of the drive
+  w.brake = True                                           # ... also in the next engagement
+  w.run(1.)
+  w.brake, w.enabled = False, True
+  w.run(120.)
+  assert len(w.frames) == n and w.dash == 70 and w.core.cap_off_drive
+  assert w.bridge.refusals == 0 and w.bridge.latch == BL_NONE
 
 
 # ------------------------------------------------------------------------------------------ review F3

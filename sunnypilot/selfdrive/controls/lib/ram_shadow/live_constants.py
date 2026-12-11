@@ -80,6 +80,19 @@ LIVE_UNKNOWN_LATCH_N = 2        # a second unknown dash change in one drive is a
 # Review S2: an accel tap that was never seen to land counts against D for the rest of the engagement (the bridge
 # counts it against R the same way). When that leaves the dash under D with no tap up left to ask for, the engagement
 # is stopped with the message. There is no constant for it: the count has no time limit.
+# Review F1: a decel tap that was never seen to land counts against the offset and the floor the same way. Review S1
+# (2026-12-11, v2.4): that count is released again, one tap at a time, when the tap is old and the dash is settled
+# back at D, so a camera unit that ignores a tap now and then does not make the cap fade out over a long engagement:
+LIVE_DOWN_RELEASE_AGE_S = 62.0  # ... the oldest entry of the list of decel taps not seen to land was asked for at least
+                                # this long ago (bridge: 60 s from its first frame). A landing always takes the OLDEST
+                                # entry off the list, so with one ignored tap the entry left is the LAST decel tap of
+                                # that cap: the wait is counted from the newest tap that could still be out ...
+LIVE_DOWN_RELEASE_QUIET_S = 6.0 # ... and the dash has read D, unchanged, with no tap asked for and none waiting, for this
+                                # long (bridge: 5 s at R). Both numbers are above the bridge's so that the bridge has
+                                # always released first and the controller never asks for a tap the bridge refuses
+LIVE_DOWN_RELEASE_MAX_DRIVE = 15   # at most this many released in one drive (bridge: 20). With the limit reached and
+                                # one more old tap to release, the cap is off for the drive with the message (stop
+                                # cause 22): a unit that ignored 16 taps down is not one to go on tapping at
 LIVE_DROP_AFTER_TAP_S = 2.0     # ACC dropping or faulting this soon after a tap, not by the driver, is a hard latch
 LIVE_DRIVER_DROP_S = 1.0        # an ACC drop within this long of a brake press or a physical cancel is the driver's
 LIVE_BUDGET_TAPS = 30           # cap budget: this many cap taps ...
@@ -130,6 +143,19 @@ BR_RATE_WINDOW_S = 1.03         # the "per second" of the two limits above, on t
                                 # apart on the bus (found by the independent oracle, tests/test_live_oracles.py)
 # (review S2: there is no BR_UNCONFIRMED_S any more. An own accel tap that has not been seen to land counts against R
 # until R is taken again, with no time limit.)
+# Review S1 (2026-12-11, v2.4): an own decel tap not seen to land is released from the count of the offset and floor
+# rows when ALL of this holds. The entry at the head of the list (see BridgeCore._down_open: a landing always takes
+# the oldest entry off, so the entries left are never older than the taps that are really still out) is at least
+# BR_DOWN_RELEASE_AGE_S old. The dash reads R and has not changed for BR_DOWN_RELEASE_QUIET_S. No own tap of either
+# direction had a frame in that time and none is open or waiting. The bridge is not stopped or latched.
+# What it keeps of review F1: with a camera unit that answers a tap within BR_DOWN_RELEASE_AGE_S of its first frame,
+# or never, own taps cannot take the dash under R minus BR_OFFSET_MAX_MPH or under BR_FLOOR_MPH, whatever the
+# controller asks, because every tap that can still land is still counted. A unit that answers LATER than that (the
+# measured answer time is 0.08 s) can exceed the two limits by at most BR_DOWN_RELEASE_MAX_DRIVE mph in a whole drive,
+# and its first late landing is an unknown change that stops the engagement, the second a latch.
+BR_DOWN_RELEASE_AGE_S = 60.0
+BR_DOWN_RELEASE_QUIET_S = 5.0
+BR_DOWN_RELEASE_MAX_DRIVE = 20  # taps released in one drive, at most. After that the count of review F1 has no release
 BR_OWN_TAP_WINDOW_S = 2.0       # a dash change this soon after an own tap is that tap's (or a misread)
 BR_BUDGET_60S = 45
 BR_BUDGET_600S = 200

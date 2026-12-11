@@ -103,7 +103,11 @@ class BridgeCore:
     self._unshown = []                  # [t, dir] of own taps of the last BR_OWN_TAP_WINDOW_S not yet seen on the dash
     self._up_open = []                  # start time of every own accel tap not yet SEEN to land. No time limit (review
                                         # S2): emptied only when R is taken (engagement, or 1.5 s after a physical press)
-    self._down_open = []                # the same for own decel taps (review F1), against the offset and floor rows
+    self._down_open = []                # the same for own decel taps (review F1), against the offset and floor rows.
+                                        # Oldest first. A landing takes the OLDEST entry off, whichever tap it was, so
+                                        # the entries left are never older than the taps really still out; the release
+                                        # of review S1 (by age, in step()) rests on that
+    self.down_released = 0              # decel taps released from that count in this drive (review S1)
     self._last_frame_t = -1e9           # last step in which the level was raised
     self.unknown_n = 0
     self.seq_faults = 0
@@ -180,10 +184,26 @@ class BridgeCore:
 
   def _unconfirmed_down(self) -> int:
     """Own decel taps that have not been seen to land (review F1, the mirror of _unconfirmed_up). Each one counts
-    against the offset row and the floor row as if it had landed, for as long as R stands: with a module that
-    answers late, a controller that keeps asking cannot take the dash further than R minus the offset, or under
-    the floor, by taps that are still on their way."""
+    against the offset row and the floor row as if it had landed, for as long as R stands or until it is released
+    (_release_down, review S1): with a module that answers late, a controller that keeps asking cannot take the
+    dash further than R minus the offset, or under the floor, by taps that are still on their way."""
     return len(self._down_open)
+
+  def _release_down(self, now: float, dash: int, eng: bool, settled: bool, btn_recent: bool) -> None:
+    """Review S1 (live_constants, at BR_DOWN_RELEASE_AGE_S). A decel tap the module never answered would otherwise
+    count until the driver presses a button or engages again, and a unit that ignores one tap now and then makes
+    the cap fade out in silence over a long engagement. Released here: the oldest entries that are old enough,
+    only while the dash is settled back at R with nothing of the bridge's own in flight, at most
+    BR_DOWN_RELEASE_MAX_DRIVE in a drive. From carState, the clock and the constants only; the request has no say."""
+    if not (self._down_open and eng and self.R is not None and settled and dash == self.R and self._dash_ref == dash
+            and not btn_recent and not self._r_pending and self.latch == BL_NONE and not self.stopped and self.armed
+            and self._tap is None and self._start is None
+            and (now - self._dash_t) >= L.BR_DOWN_RELEASE_QUIET_S and (now - self._last_frame_t) >= L.BR_DOWN_RELEASE_QUIET_S):
+      return
+    while (self._down_open and (now - self._down_open[0]) >= L.BR_DOWN_RELEASE_AGE_S
+           and self.down_released < L.BR_DOWN_RELEASE_MAX_DRIVE):
+      self._down_open.pop(0)
+      self.down_released += 1
 
   def _row(self, s: BridgeStep, direction: int):
     """The first row of section 7.1 that forbids a tap in this direction now, or None. From carState, the clock
@@ -310,6 +330,8 @@ class BridgeCore:
           self._unshown = []
           self._up_open = []
           self._down_open = []
+
+    self._release_down(now, dash, eng, settled, btn_recent)   # review S1, before this step's request is judged
 
     # ---- the request (section 7.2)
     want = self._request(s) if s.req_new else 0

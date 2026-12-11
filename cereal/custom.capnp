@@ -699,7 +699,9 @@ struct RamShadowLog {
   liveStopCause @140 :UInt8;        # live_controller.SC_*: 1 two missed taps, 2 misread tap, 3 dash above D, 4 unknown change
                                     # twice, 5 unknown change, 6 ACC drop after a tap, 7 ACC drop, 8 ACC fault after a tap,
                                     # 9 ICBM on, 10 exception, 11 budget, 12 budget off for the drive, 13 planner gap,
-                                    # 14 disarm, 15 to 17 tap test (driver, missed, ended wrong), 18 metric
+                                    # 14 disarm, 15 to 17 tap test (driver, missed, ended wrong), 18 metric, 19 and 20 not
+                                    # used, 21 an accel tap never answered left the dash under D (engagement stopped),
+                                    # 22 the drive's allowance of ignored decel taps is used up (cap off for the drive)
   liveCapEnvMask @141 :UInt16;      # one bit per FAILING row of the cap envelope (live_controller.CE_*)
   liveRestoreEnvMask @142 :UInt16;  # one bit per FAILING row of the restore envelope (live_controller.RE_*)
   liveDashMph @143 :Int16;          # the real dash set speed, whole mph

@@ -556,6 +556,134 @@ def test_a_decel_tap_seen_to_land_blocks_nothing():
   assert not b.tap(-1) and b.core.last_refusal == B.BR_ROW_OFFSET
 
 
+# ---- review S1 (2026-12-11, v2.4): an ignored decel tap is released once the dash is settled back at R
+def test_an_ignored_decel_tap_is_released_when_it_is_old_and_the_dash_is_settled_at_r():
+  b = engaged()                                            # R 65, dash 65
+  t0 = b.t
+  assert b.tap(-1, lands=False) and b.core._down_open and b.kw["dash"] == 65
+  b.run(L.BR_DOWN_RELEASE_AGE_S - 2.0 - (b.t - t0))        # 58 s after the request: still counted
+  assert len(b.core._down_open) == 1 and b.core.down_released == 0
+  b.run(2.5)                                               # 60 s after its first frame: released
+  assert b.core._down_open == [] and b.core.down_released == 1
+  assert b.core.R == 65 and b.core.refusals == 0 and b.core.latch == B.BL_NONE and not b.core.stopped
+  # ten taps fit again, and the eleventh does not
+  assert all(b.tap(-1) for _ in range(10)) and b.kw["dash"] == 55 and not b.tap(-1)
+  assert b.core.last_refusal == B.BR_ROW_OFFSET
+
+
+def test_no_release_while_the_dash_is_under_r_however_old_the_tap():
+  b = engaged(below=7)                                     # R 65, dash 58
+  assert b.tap(-1, lands=False)
+  b.run(300.)
+  assert len(b.core._down_open) == 1 and b.core.down_released == 0
+  assert b.tap(-1, lands=False) and b.tap(-1) and not b.tap(-1)   # as before: two more fit, not three
+
+
+def test_the_release_waits_for_the_dash_to_have_stood_at_r_and_for_the_bridge_to_have_been_quiet():
+  # the dash comes back to R (somebody's taps up, here the test moving it inside the settle rules) late: the old tap
+  # is released only BR_DOWN_RELEASE_QUIET_S after the dash last changed
+  b = engaged()
+  assert b.tap(-1, lands=False)                            # ignored
+  assert b.tap(-1) and b.kw["dash"] == 64                  # one that lands
+  b.run(70.)
+  assert len(b.core._down_open) == 1                       # old enough, but the dash is not at R
+  assert b.tap(+1) and b.kw["dash"] == 65                  # the bridge's own tap up brings it back (tap() runs 1.4 s)
+  t_back = b.t - 1.2
+  assert len(b.core._down_open) == 1
+  b.run(L.BR_DOWN_RELEASE_QUIET_S - 1.2 - 0.3)             # 0.3 s short of the quiet time after the dash changed
+  assert len(b.core._down_open) == 1, b.t - t_back
+  b.run(0.6)
+  assert b.core._down_open == [] and b.core.down_released == 1
+  # an own tap in the quiet time, seen to land or not, starts the wait again: the bridge is not quiet
+  b = engaged()
+  assert b.tap(-1, lands=False)
+  b.run(L.BR_DOWN_RELEASE_AGE_S - 4.0)
+  assert b.tap(-1, lands=False)                            # a second ignored tap 57 s after the first
+  b.run(2.0)                                               # the first is 60 s old now, the last frame 3 s ago
+  assert len(b.core._down_open) == 2
+  b.run(2.5)
+  assert len(b.core._down_open) == 1 and b.core.down_released == 1    # the first only: the second is 6 s old
+
+
+@pytest.mark.parametrize("what", ["stopped", "latched", "button", "disarmed", "acc off"])
+def test_nothing_is_released_while_the_bridge_is_out_or_the_driver_is_at_the_buttons(what):
+  b = engaged()
+  assert b.tap(-1, lands=False)
+  b.run(50.)
+  if what == "stopped":
+    b.core.stopped = True
+  elif what == "latched":
+    b.core._set_latch(B.BL_BUDGET)
+  elif what == "disarmed":
+    b.core.armed = False
+  hold = dict(button=True) if what == "button" else dict(enabled=False) if what == "acc off" else {}
+  b.run(30., **hold)
+  if what in ("button", "acc off"):
+    assert len(b.core._down_open) == 1 and b.core.down_released == 0
+    b.run(6., button=False, enabled=True)
+    assert b.core._down_open == [] and b.core.down_released == 0     # emptied by the R rule, not by a release
+  else:
+    assert len(b.core._down_open) == 1 and b.core.down_released == 0
+
+
+def test_at_most_twenty_taps_are_released_in_a_drive():
+  b = engaged()
+  for k in range(3):
+    for _ in range(10):
+      assert b.tap(-1, lands=False)
+    assert not b.tap(-1) and b.core.last_refusal == B.BR_ROW_OFFSET     # ten ignored taps: the count alone refuses
+    b.run(L.BR_DOWN_RELEASE_AGE_S + 1.0)
+    assert len(b.core._down_open) == (0 if k < 2 else 10)
+  assert b.core.down_released == L.BR_DOWN_RELEASE_MAX_DRIVE == 20
+  b.run(600.)
+  assert len(b.core._down_open) == 10 and not b.tap(-1) and b.kw["dash"] == 65
+  # a new engagement empties the list as ever, and the drive's allowance stays used up
+  b.run(1., enabled=False)
+  b.run(6., enabled=True)
+  assert b.core._down_open == [] and b.tap(-1, lands=False)
+  b.run(L.BR_DOWN_RELEASE_AGE_S + 6.0)
+  assert len(b.core._down_open) == 1 and b.core.down_released == 20
+
+
+@pytest.mark.parametrize("latency", [50.0, 55.0, 59.0])
+def test_with_the_release_a_slow_module_still_never_ends_under_r_minus_10_or_the_floor(latency):
+  """Review F1 again, with the release of S1 in place: a unit that answers inside BR_DOWN_RELEASE_AGE_S of the
+  tap's first frame. No tap that can still land has been released, so the limits hold exactly."""
+  for dash, low in ((65, 55), (52, 50)):
+    w = decel_flood(latency, dash=dash)
+    w.run(200.)
+    assert w.bridge.R == dash and not w._landing
+    assert min(r["dash"] for r in w.trace) >= low and max(r["dash"] for r in w.trace) == dash
+    assert w.bridge.down_released == 0 and w.bridge.stopped
+
+
+def test_a_unit_that_ignores_every_tap_never_moves_the_dash_and_gets_thirty_taps_in_a_drive():
+  w2 = ready(Script([(0, 0)] * 3 + [(k, -1) for k in range(1, 4000) for _ in range(11)]), dash=65)
+  w2.drop_taps = 10 ** 9
+  w2.run(900.)
+  down = [t for t, d, _, _ in w2.taps() if d < 0]
+  assert len(down) == L.BR_OFFSET_MAX_MPH + L.BR_DOWN_RELEASE_MAX_DRIVE == 30
+  assert {r["dash"] for r in w2.trace} == {65} and w2.bridge.down_released == 20 and len(w2.bridge._down_open) == 10
+  assert w2.bridge.latch == B.BL_NONE and not w2.bridge.stopped
+  # never more than ten out at a time: a tap starts only when fewer than ten earlier ones are younger than the release age
+  for i, t in enumerate(down):
+    assert sum(1 for x in down[:i] if t - x < L.BR_DOWN_RELEASE_AGE_S - 0.1) <= L.BR_OFFSET_MAX_MPH - 1, (i, t)
+
+
+@pytest.mark.parametrize("latency", [61.0, 75.0, 200.0])
+def test_a_unit_that_answers_later_than_the_release_age_is_bounded_and_stops_the_engagement(latency):
+  """Outside what F1 can keep once taps are released (live_constants, at BR_DOWN_RELEASE_AGE_S): a unit that
+  executes a button press more than a minute late. The excess over R minus 10 is at most the drive's allowance, and
+  the first late landing is an unknown change that stops the engagement."""
+  w = decel_flood(latency)
+  w.run(600.)
+  assert not w._landing and w.bridge.stopped
+  lo = min(r["dash"] for r in w.trace)
+  assert 65 - L.BR_OFFSET_MAX_MPH - L.BR_DOWN_RELEASE_MAX_DRIVE <= lo < 65 - L.BR_OFFSET_MAX_MPH
+  if latency == 61.0:
+    assert lo == 54 and w.bridge.down_released == 1        # one tap released at 60 s, the first landing at 61 s stops it
+
+
 # ---- review S3: standstill and low speed
 @pytest.mark.parametrize("direction", [-1, +1])
 def test_no_tap_in_either_direction_at_a_standstill(direction):

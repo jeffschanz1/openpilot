@@ -38,7 +38,8 @@ SK_NONE, SK_PAUSE, SK_CAP_OUT, SK_ENGAGEMENT, SK_HARD_LATCH, SK_DISARMED = range
 # liveStopCause
 (SC_NONE, SC_TWO_MISSED, SC_MISREAD, SC_DASH_ABOVE_D, SC_UNKNOWN_TWICE, SC_UNKNOWN_CHANGE, SC_ACC_DROP_AFTER_TAP,
  SC_ACC_DROP, SC_ACC_FAULT_AFTER_TAP, SC_ICBM_ON, SC_EXCEPTION, SC_BUDGET, SC_BUDGET_DRIVE, SC_PLANNER_GAP, SC_DISARM,
- SC_TEST_DRIVER, SC_TEST_MISSED, SC_TEST_END_WRONG, SC_METRIC, SC_BUTTON, SC_GAS, SC_UP_UNANSWERED) = range(22)
+ SC_TEST_DRIVER, SC_TEST_MISSED, SC_TEST_END_WRONG, SC_METRIC, SC_BUTTON, SC_GAS, SC_UP_UNANSWERED,
+ SC_DOWN_IGNORED_DRIVE) = range(23)
 # liveTapPurpose
 TP_NONE, TP_CAP, TP_RESTORE, TP_WATCHDOG, TP_TEST, TP_CAP_WATCHDOG = range(6)
 
@@ -144,6 +145,10 @@ class LiveCore:
     self._fault_prev = False
     self._up_unanswered = 0         # accel taps of this engagement written off without ever being seen to land (review S2)
     self._down_unanswered = 0       # the same for decel taps (review F1)
+    self._down_t = []               # request time of every decel tap not seen to land, waiting or written off, oldest
+                                    # first. A landing takes the OLDEST entry off (the bridge keeps its list the same
+                                    # way), so len() is always the count _unconfirmed_down() gives. For review S1
+    self.down_released = 0          # written-off decel taps released from the count in this drive (review S1)
     # dash reading
     self._dash_raw = None
     self._dash_same = 0
@@ -217,6 +222,7 @@ class LiveCore:
     self._outcome.clear()
     self._up_unanswered = 0
     self._down_unanswered = 0
+    self._down_t = []
 
   def _resolve(self, t: float, tap, landed: bool) -> None:
     """One tap's result. Misses are judged in the order the taps were sent, not in the order their results became
@@ -254,7 +260,8 @@ class LiveCore:
   def _unconfirmed_down(self) -> int:
     """Decel taps not seen to land, counted the same way (review F1). The bridge holds each of its own against the
     offset and floor rows as if it had landed, so this side does too and never asks for the tap the bridge would
-    refuse. Nothing has to stop for it: a tap down is never owed, the cap is only shallower by the count."""
+    refuse. Nothing has to stop for it: a tap down is never owed, the cap is only shallower by the count. The
+    written-off ones are released again in update() once the dash is settled back at D (review S1)."""
     return sum(1 for p in self.pending if p.dir < 0) + self._down_unanswered
 
   # ------------------------------------------------------------------------------------------ dash attribution
@@ -274,6 +281,8 @@ class LiveCore:
     cand = fresh[-1] if fresh else (same[0] if same else None)
     if abs(delta) == 1 and cand is not None:
       self.pending.remove(cand)
+      if sign < 0 and self._down_t:
+        self._down_t.pop(0)           # the oldest entry, whichever tap it was (see _down_t)
       self.n_conf += 1
       if cand.missed:
         self.n_late += 1              # it landed after all: the count is put right, a latch it caused stays
@@ -420,6 +429,7 @@ class LiveCore:
             self.chosen = dash
             self._up_unanswered = 0     # the number is his again: the bridge takes R and empties its own counts here too
             self._down_unanswered = 0
+            self._down_t = [p.t for p in self.pending if p.dir < 0]
     D = self.D
 
     # ---- missed taps
@@ -437,6 +447,29 @@ class LiveCore:
           self._up_unanswered += 1    # never seen to land: it keeps counting against D (see _unconfirmed_up)
         else:
           self._down_unanswered += 1  # ... and against the offset and the floor (see _unconfirmed_down)
+
+    # ---- review S1: written-off decel taps are released, oldest first, once the dash is settled back at D
+    # A decel tap the module never answered would otherwise count against the offset and the floor until the driver
+    # presses a button or engages again, and one ignored tap now and then makes the cap fade out in silence. A tap is
+    # released when it was asked for LIVE_DOWN_RELEASE_AGE_S ago or more and the dash has read D, unchanged, with no
+    # tap asked for and none waiting, for LIVE_DOWN_RELEASE_QUIET_S. Both numbers are above the bridge's
+    # (BR_DOWN_RELEASE_*), and the bridge times its own from the tap's first frame, which comes after the request:
+    # the bridge has always released first. A released tap that lands after all is a change nobody asked for and
+    # stops the engagement (section 5). At most LIVE_DOWN_RELEASE_MAX_DRIVE are released in a drive; one more turns
+    # the cap off for the drive with the message, because nothing here goes on tapping at a unit that ignores taps.
+    if (self._down_unanswered > 0 and self._down_t and eng and D is not None and settled and dash == D and not self.pending
+        and not btn_recent and not bad_cycle and li.armed and self.hard_latch == SC_NONE and not self.eng_stopped
+        and (card_t - self._dash_chg_t) >= L.LIVE_DOWN_RELEASE_QUIET_S and (t - self.last_tap_t) >= L.LIVE_DOWN_RELEASE_QUIET_S):
+      while self._down_unanswered > 0 and self._down_t and (t - self._down_t[0]) >= L.LIVE_DOWN_RELEASE_AGE_S:
+        if self.down_released >= L.LIVE_DOWN_RELEASE_MAX_DRIVE:
+          if not self.cap_off_drive:
+            self.cap_off_drive = True
+            self.stop_cause = SC_DOWN_IGNORED_DRIVE
+            self._message(t, again_next_engagement=False)
+          break
+        self._down_t.pop(0)
+        self._down_unanswered -= 1
+        self.down_released += 1
 
     # ---- a planner cycle that came late, or a clock that jumped: no request, cap taps out for a full window
     if bad_cycle and eng:
@@ -643,6 +676,7 @@ class LiveCore:
     self.last_tap_t = t
     if direction < 0:
       self.last_down_t = t
+      self._down_t.append(t)
     else:
       self.last_up_t = t
       if purpose == TP_WATCHDOG:
