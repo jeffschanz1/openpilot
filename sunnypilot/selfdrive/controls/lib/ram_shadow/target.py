@@ -90,8 +90,12 @@ RAW_SPEED_DROP, RAW_TIGHT_GAP = 1 << 4, 1 << 5
 # v0.5, log only: the range-collapse condition was present this cycle and the blinker rule held it back
 # (CUTIN_BLINKER_HOLD_S). Bit 3 is clear on such a cycle. Nothing but the log reads this bit.
 RAW_CUTIN_BLINKER = 1 << 6
-# v0.5, log only: a cap would start this cycle (entry test, entry wait and accel hold all pass) and only the blinker
-# rule keeps it out (CAP_BLINKER_HOLD_S). capGateMask has no free bit, so it is logged here.
+# v0.5, log only: the cap start test passes this cycle (entry test, entry wait and accel hold) while the blinker is on
+# or was on less than CAP_BLINKER_HOLD_S ago, on an engaged cycle with no cap running. That is all the bit records. It
+# is also set through a driver pause, a coast and under the minimum speed, where no cap could have started anyway
+# (three rows in four on the 92 routes, v0.5 review finding 1). "The blinker alone kept a cap out" is this bit on a
+# row that reads idle with reason leadNotSlower, or restore: analysis should read it on those rows only.
+# capGateMask has no free bit, so it is logged here.
 RAW_CAP_BLINKER = 1 << 7
 # coastGateMask
 CG_NO_LEAD, CG_TIME_GAP, CG_LEAD_FASTER, CG_LOW_PROB = 1 << 0, 1 << 1, 1 << 2, 1 << 3
@@ -810,8 +814,10 @@ class ShadowPolicy:
     self._update_accel_hold(inp, d, engaged)
     self._update_cap_wanted(inp, d)
     d.cap_gate_mask = self._cap_gates(inp, d)   # log only
-    # log only (v0.5): a cap is not running, it would start this cycle, and the blinker rule alone keeps it out.
-    # Evaluated on every engaged cycle, also through a driver pause or under the minimum speed, like bits 4 and 5.
+    # log only (v0.5): no cap is running, the cap start test passes and the blinker is recent. Evaluated on every
+    # engaged cycle whatever the state machine does next, so it is also set through a driver pause, a coast or under
+    # the minimum speed, like bits 4 and 5. Only on an idle / leadNotSlower row or a restore row does it mean that the
+    # blinker rule alone kept a cap out (v0.5 review finding 1).
     if (engaged and self.state != State.trafficCap and self._blinker_recent(inp, C.CAP_BLINKER_HOLD_S)
         and self._cap_ready(inp, d)):
       d.raw_conditions |= RAW_CAP_BLINKER

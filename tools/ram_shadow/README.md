@@ -105,10 +105,15 @@ the column. Reading the v0.5 columns:
   older log, whatever the blinker did.
 - `rawConditions` bit 6 (64, `cutInBlinkerHeld`): the range-collapse condition was present and the blinker rule held it
   back (blinker on, or off for less than 2 s). Bit 3 is clear on such a row and `cutInHeldS` does not run.
-- `rawConditions` bit 7 (128, `capBlinkerHeld`): no cap is running, one would start on this row, and only the blinker
-  rule keeps it out (blinker on, or off for less than 3 s). The row reads `state` idle with `reason` `leadNotSlower`,
-  or `restore`, like the rows of the entry wait. The bit sits in `rawConditions` because `capGateMask` is full. As
-  before, use `rawConditions & 15` for "any raw trigger"; bits 4 to 7 start nothing.
+- `rawConditions` bit 7 (128, `capBlinkerHeld`): no cap is running, the cap start test passes (entry test, 1.0 s entry
+  wait, no accel hold) and the blinker is recent (on, or off for less than 3 s). That is all it records. It is set on
+  every engaged row where that holds, so also through a driver pause (`pausedOverride`), during a coast (`earlyCoast`)
+  and under the minimum speed, where no cap could have started anyway: on the 92 replayed routes that is three of
+  every four rows with the bit (1,575 rows: 153 idle, 227 restore, 643 pausedOverride, 552 earlyCoast). "The blinker
+  rule alone kept a cap out" is bit 7 on a row with `state` idle and `reason` `leadNotSlower`, or `state` restore.
+  Count and score it on those rows only; a count over all rows comes out about four times too high. The bit sits in
+  `rawConditions` because `capGateMask` is full. As before, use `rawConditions & 15` for "any raw trigger"; bits 4 to
+  7 start nothing.
 - `moveBlockMask` bit 7 (128, `openWait`) is not a block: the target moved up on this row because of the opening rule
   (the lead pulling away at 1.0 m/s or more, 2 s since the last downward move, less than the usual 6 s).
 - `leadOne_vRel`, `leadTwo_vRel` and `closing` can now read beyond 10 m/s of approach. On v0.4 and older logs they

@@ -600,9 +600,12 @@ struct RamShadowLog {
                                     # rawTrigger and triggerHeldS only ever name bits 0 to 3.
                                     # v0.5, log only: bit6 the range-collapse condition was present and the blinker rule held it
                                     # back (blinker on, or off for less than CUTIN_BLINKER_HOLD_S); bit3 is clear on such a row;
-                                    # bit7 a cap is not running and would start this cycle (capGateMask bits 0 to 2 and 4 clear,
-                                    # capEntryHeldS at CAP_ENTER_PERSIST_S) and only the blinker rule keeps it out (blinker on, or
-                                    # off for less than CAP_BLINKER_HOLD_S). It belongs with capGateMask, which has no free bit
+                                    # bit7 no cap is running, the cap start test passes (capGateMask bits 0 to 2 and 4 clear,
+                                    # capEntryHeldS at CAP_ENTER_PERSIST_S) and the blinker is recent (on, or off for less than
+                                    # CAP_BLINKER_HOLD_S). Set on every engaged row where that holds, also through a driver pause,
+                                    # a coast or under the minimum speed, where no cap could start anyway. "Only the blinker rule
+                                    # kept a cap out" is bit7 on a row with state idle and reason leadNotSlower, or state restore:
+                                    # read it on those rows only. It belongs with capGateMask, which has no free bit
   coastGateMask @104 :UInt16;       # which coast tests failed or held the policy this cycle, see bits below
   capGateMask @105 :UInt8;          # what kept the cap out, or limits its target, see bits below
   moveBlockMask @106 :UInt16;       # why the target or a tap did not move, see bits below
