@@ -1,0 +1,299 @@
+"""
+The tap bridge on its own (docs/live_cap_design.md sections 7.2, 7.3 and 7.4, and the fault injection of section 13
+item 6). The limits of section 7.1 against a controller that is wrong on purpose are judged by the independently
+written oracles in test_live_oracles.py; this file covers what a request is, tap timing, and the faults.
+"""
+import dataclasses
+
+import pytest
+
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import live_constants as L
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import live_bridge as B
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import live_controller as LC
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.tests.live_sim import World, Lead, DT_CARD
+
+
+class Script:
+  """A controller that publishes exactly what the test tells it to: a list of (seq, dir) per planner cycle, the
+  last one repeated. armed, session and dash can be overridden."""
+
+  def __init__(self, seqs, session=77, armed=True, dash=None):
+    self.seqs, self.session, self.armed, self.dash = list(seqs), session, armed, dash
+    self.i = 0
+
+  def __call__(self, world, out):
+    seq, direction = self.seqs[min(self.i, len(self.seqs) - 1)]
+    self.i += 1
+    session = self.session(self.i) if callable(self.session) else self.session
+    return dataclasses.replace(out, armed=self.armed, session_id=session, tap_seq=seq, tap_dir=direction,
+                               tap_dash=world.dash if self.dash is None else self.dash)
+
+
+def ready(script, dash=65, v_mph=65., **kw):
+  """A world past the engagement age with a dash below... nothing: R is the dash. The script starts after 6 s."""
+  w = World(v_mph=v_mph, dash=dash, lead=None, controller=lambda world, out: dataclasses.replace(out, armed=True, session_id=77), **kw)
+  w.freeze_v = True
+  w.run(6.)
+  assert w.bridge.R == dash and not w.frames
+  w.controller = script
+  return w
+
+
+def one_down():
+  return Script([(0, 0)] * 3 + [(1, -1)])
+
+
+# ------------------------------------------------------------------------------------------ section 7.2
+def test_one_step_of_the_sequence_number_is_one_tap_of_five_frames():
+  w = ready(one_down())
+  w.run(3.)
+  assert [(d, n) for _, d, n, _ in w.taps()] == [(-1, 5)] and w.dash == 64
+  assert w.bridge.seq_acted == 1 and w.bridge.session_acted == 77 and w.bridge.refusals == 0
+  t0, _, _, t1 = w.taps()[0]
+  assert t1 - t0 == pytest.approx(0.08, abs=1e-6)          # five wheel frames at 50 Hz
+  assert w.bridge.R == 65                                  # an own tap never moves R
+
+
+def test_a_repeated_request_is_not_a_second_tap():
+  w = ready(Script([(0, 0)] * 3 + [(1, -1)] * 400))
+  w.run(15.)
+  assert len(w.taps()) == 1 and w.bridge.seq_faults == 0
+
+
+def test_the_first_message_only_sets_the_baseline():
+  w = World(v_mph=65., dash=65, lead=None, controller=Script([(41, -1)]))   # the bridge has seen nothing before 41
+  w.freeze_v = True
+  w.run(12.)
+  assert not w.frames and w.bridge.seq_faults == 0 and w.bridge.refusals == 0
+
+
+@pytest.mark.parametrize("seqs,faults", [
+  ([(0, 0)] * 3 + [(2, -1)], 1),                           # a jump of two
+  ([(5, 0)] * 3 + [(4, -1)], 2),                           # 0 to 5 (the bridge saw 0 before the script), then backwards
+  ([(5, 0)] * 3 + [(0, -1)], 2),                           # 0 to 5, then a failed planner cycle that publishes zeros
+  ([(0, 0)] * 3 + [(7, -1), (8, -1)], 1),                  # a jump, then plus one: the plus one is a request again
+])
+def test_any_other_step_asks_for_nothing_and_is_a_counted_fault(seqs, faults):
+  w = ready(Script(seqs))
+  w.run(3.)
+  assert w.bridge.seq_faults == faults
+  assert len(w.taps()) == (1 if seqs[-1] == (8, -1) else 0)
+
+
+def test_three_sequence_faults_latch_the_bridge():
+  w = ready(Script([(0, 0)] * 3 + [(2, -1), (4, -1), (6, -1), (7, -1), (8, -1)]))
+  w.run(5.)
+  assert w.bridge.seq_faults == 3 and w.bridge.latch == B.BL_SEQ_FAULTS and not w.frames
+
+
+def test_a_planner_restart_is_a_new_session_and_only_a_baseline():
+  sess = lambda i: 77 if i < 5 else 78                     # noqa: E731
+  w = ready(Script([(0, 0)] * 4 + [(0, 0), (0, 0), (1, -1)], session=sess))
+  w.run(3.)
+  assert w.bridge.seq_faults == 1                          # the change itself is counted and asks for nothing
+  assert [(d, n) for _, d, n, _ in w.taps()] == [(-1, 5)]  # plus one inside the new session is a request
+
+
+def test_session_zero_and_unarmed_messages_ask_for_nothing():
+  w = ready(Script([(0, 0)] * 3 + [(1, -1)], session=0))
+  w.run(3.)
+  assert not w.frames
+  w = ready(Script([(0, 0)] * 3 + [(1, -1)], armed=False))
+  w.run(3.)
+  assert not w.frames and w.bridge.refusal_mask & (1 << B.BR_ROW_STALE)
+
+
+def test_the_request_says_armed_but_card_did_not_read_the_file():
+  w = ready(one_down())
+  w.armed = False                                          # the bridge's own vote (section 4.4)
+  w.run(3.)
+  assert not w.frames and w.bridge.refusal_mask == 1 << B.BR_ROW_NOT_ARMED
+
+
+def test_a_stale_picture_is_refused():
+  w = ready(Script([(0, 0)] * 3 + [(1, -1)], dash=66))     # computed against another dash value
+  w.run(3.)
+  assert not w.frames and w.bridge.last_refusal == B.BR_ROW_STALE
+  w = ready(one_down())
+  w.run(0.14)
+  w.run(0.4, plan_stall=True)                              # the message that carries the step arrives 0.4 s old ...
+  assert not w.frames
+  w.run(3., plan_stall=False)
+  assert not w.frames or w.bridge.seq_acted == 1           # ... only a fresh pair of messages is a request
+
+
+@pytest.mark.parametrize("direction", [0, 2, -7, 127])
+def test_a_direction_that_is_not_one_tap_is_refused(direction):
+  w = ready(Script([(0, 0)] * 3 + [(1, direction)]))
+  w.run(3.)
+  assert not w.frames
+
+
+def test_refusals_are_counted_apart_from_anything_the_controller_counts():
+  w = ready(Script([(0, 0)] * 3 + [(1, +1)]))              # an accel tap with the dash at R: the ceiling
+  w.run(3.)
+  assert not w.frames and w.bridge.refusals == 1 and w.bridge.refusal_mask == 1 << B.BR_ROW_CEILING
+  assert w.bridge.latch == B.BL_NONE and w.bridge.timing_ended == 0 and w.bridge.seq_faults == 0
+
+
+# ------------------------------------------------------------------------------------------ section 7.3, timing
+def frames_then(w, n, limit_s=20.):
+  """Step until n pressed frames have reached the bus."""
+  t_end = w.t + limit_s
+  while len(w.frames) < n:
+    assert w.t < t_end, f"only {len(w.frames)} of {n} frames after {limit_s} s"
+    w.step()
+
+
+def test_a_card_stall_after_frame_two_ends_the_tap_for_good():
+  w = ready(one_down())
+  frames_then(w, 2)
+  w.card_stall_steps = 20                                  # 200 ms
+  w.run(5.)
+  assert len(w.frames) == 2 and w.bridge.timing_ended == 1    # never resumed: one tap cannot become two short ones
+  assert w.bridge.latch == B.BL_NONE
+
+
+def test_a_wheel_counter_that_skips_ends_the_tap():
+  w = ready(one_down())
+  frames_then(w, 2)
+  w.counter_skip = 1
+  w.run(5.)
+  assert len(w.frames) == 2 and w.bridge.timing_ended == 1
+
+
+def test_three_taps_ended_by_timing_latch_the_bridge():
+  w = ready(Script([(0, 0)] * 3 + [(1, -1)] * 40 + [(2, -1)] * 40 + [(3, -1)] * 40 + [(4, -1)]))
+  for k in range(3):
+    frames_then(w, 2 * (k + 1))
+    w.card_stall_steps = 10
+    w.run(1.5)
+  w.run(5.)
+  assert w.bridge.timing_ended == 3 and w.bridge.latch == B.BL_TIMING
+  assert len(w.frames) == 6
+
+
+def test_a_stalled_planner_mid_tap_does_not_stretch_or_repeat_it():
+  w = ready(one_down())
+  frames_then(w, 2)
+  w.run(10., plan_stall=True)
+  assert [(d, n) for _, d, n, _ in w.taps()] == [(-1, 5)]  # ended on the bridge's own count
+
+
+@pytest.mark.parametrize("k", [1, 2, 3, 4])
+def test_a_physical_press_on_each_frame_of_a_tap_stops_it_in_that_step(k):
+  w = ready(one_down())
+  frames_then(w, k)
+  w.button = "accel"
+  w.run(0.2)
+  w.button = None
+  w.run(5.)
+  assert len(w.frames) <= k + 1                            # at worst the frame of the step that saw his press
+  assert w.bridge.timing_ended == 0 and w.bridge.latch == B.BL_NONE
+  assert w.bridge.R == w.dash                              # the number is his
+
+
+def test_no_tap_starts_in_a_step_without_a_wheel_counter_step():
+  w = ready(one_down())
+  w.run(3.)
+  first = next(r for r in w.trace if r["frame"])
+  i = w.trace.index(first)
+  assert w.trace[i - 1]["counter"] != first["counter"]     # the first frame left in the step the counter advanced
+
+
+def test_a_request_that_meets_no_counter_step_lapses():
+  w = ready(one_down())
+  w.wheel_stop = True                                      # no wheel frame, so no counter step ever comes
+  w.run(3.)
+  assert not w.frames and w.bridge.refusal_mask & (1 << B.BR_ROW_TIMING)
+
+
+def test_two_taps_keep_their_release_time():
+  w = ready(Script([(0, 0)] * 3 + [(1, -1)] * 4 + [(2, -1)]))      # the second request only 0.2 s after the first
+  w.run(3.)
+  assert len(w.taps()) == 1 and w.bridge.refusal_mask & ((1 << B.BR_ROW_RATE) | (1 << B.BR_ROW_BUSY))
+  assert not w.bridge.gate.latched                         # refused by the first half before the gate had to
+
+
+# ------------------------------------------------------------------------------------------ faults and latches
+def test_blocked_frames_latch():
+  w = ready(Script([(0, 0)] * 3 + [(1, -1)] * 40 + [(2, +1)]))
+  frames_then(w, 3)
+  w.tx_blocked += 1                                        # pandaStates.safetyTxBlocked moved during the tap
+  w.run(5.)
+  assert w.bridge.latch == B.BL_TX_BLOCKED and len(w.taps()) == 1 and len(w.frames) <= 4
+
+
+def test_tx_blocked_long_after_a_tap_is_not_ours():
+  w = ready(one_down())
+  w.run(5.)
+  w.tx_blocked += 3
+  w.run(1.)
+  assert w.bridge.latch == B.BL_NONE
+
+
+def test_selfdrived_asking_for_a_button_itself_latches():
+  core = B.BridgeCore(L.ARM_ONCE)
+  core.step(B.BridgeStep(now=1.0, icbm_button=True))
+  assert core.latch == B.BL_ICBM
+
+
+def test_a_tap_in_a_step_with_a_cancel_frame_is_removed_by_the_gate_and_latches():
+  w = ready(one_down())
+  frames_then(w, 1)
+  n = len(w.frames)
+  w.cc_cancel = True                                       # sunnypilot cancels ACC while the tap is open
+  w.run(0.1)
+  assert len(w.frames) == n                                # the first half stopped raising the level at once
+  w.run(3., cc_cancel=False)
+  assert len(w.frames) == n and not w.bridge.gate.latched  # ... so the gate never had to act
+
+
+def test_metric_units_never_tap():
+  core = B.BridgeCore(L.ARM_ONCE)
+  s = B.BridgeStep(now=0., enabled=True, dash=65, v_ego_mph=65., metric=True)
+  out = []
+  for i in range(1200):
+    s = dataclasses.replace(s, now=i * DT_CARD, counter=(i // 2) & 0xF, req_new=(i % 5 == 0), req_age=0.01, req_armed=True,
+                            req_session=5, req_seq=(i // 100), req_dir=-1, req_dash=65)
+    out.append(core.step(s))
+  assert not any(out) and core.refusal_mask == 1 << B.BR_ROW_ACC
+
+
+def test_test_word_limits_hold_against_a_flooding_script():
+  """Section 14 (R7): under the test word a wrong script cannot send more than eight taps or go 3 mph down."""
+  seqs = [(0, 0)] * 3
+  for k in range(1, 400):
+    seqs += [(k, -1 if (k // 6) % 2 == 0 else +1)] * 22
+  w = ready(Script(seqs), word=L.ARM_TEST)
+  w.run(400.)
+  assert len(w.taps()) == L.BR_TEST_MAX_TAPS == 8
+  assert min(r["dash"] for r in w.trace) == 65 - L.BR_TEST_OFFSET_MAX_MPH and max(r["dash"] for r in w.trace) == 65
+  assert w.bridge.refusal_mask & (1 << B.BR_ROW_TEST) and w.bridge.refusal_mask & (1 << B.BR_ROW_OFFSET)
+
+
+def test_bridge_budget_latches_a_sawing_script(monkeypatch):
+  seqs = [(0, 0)] * 3
+  for k in range(1, 2000):
+    seqs += [(k, -1 if k % 2 else +1)] * 12
+  w = ready(Script(seqs))
+  w.run(120.)
+  assert w.bridge.latch == B.BL_BUDGET and len(w.taps()) == L.BR_BUDGET_60S
+  n = len(w.frames)
+  w.run(120.)
+  assert len(w.frames) == n                                # latched for the drive
+  assert min(r["dash"] for r in w.trace) >= 64 and max(r["dash"] for r in w.trace) <= 65
+
+
+def test_the_real_controller_sees_a_bridge_that_is_off_as_missed_taps_and_hard_latches():
+  """Section 10: a bridge latch (or a bridge that card switched off after an exception) is silent in card. The
+  controller sees taps that are not confirmed, hard latches after two and raises the message."""
+  w = World(v_mph=62., dash=70, lead=Lead(40., 60.))
+  w.run(7.5)
+  w.bridge._set_latch(B.BL_GATE)
+  w.run(10.)
+  assert w.core.hard_latch == LC.SC_TWO_MISSED and any(o.message for o in w.outs)
+  assert w.bridge.refusals >= 2 and w.bridge.refusal_mask == 1 << B.BR_ROW_LATCHED
+  seq = w.core.seq
+  w.run(30.)
+  assert w.core.seq == seq

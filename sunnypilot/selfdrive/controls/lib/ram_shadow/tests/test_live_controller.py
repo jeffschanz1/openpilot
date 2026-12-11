@@ -1,0 +1,484 @@
+"""
+The live traffic cap controller in closed loop (docs/live_cap_design.md section 13, items 5, 6 and 7, and the
+re-review findings R1 to R3): the real controller core, the real bridge core and frame gate, and the small world of
+tests/live_sim.py. Every scenario also asserts the design's converse rule: the real controller never asks for a tap
+the bridge refuses.
+"""
+import pytest
+
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import live_constants as L
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import live_controller as LC
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.live_bridge import BL_NONE
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.tests.live_sim import World, Lead, MPH
+
+
+def capped(lead_mph=60., dash=70, v_mph=62., seconds=30., **kw):
+  """A world that has been following a slower lead long enough for the cap to have settled."""
+  w = World(v_mph=v_mph, dash=dash, lead=Lead(40., lead_mph), **kw)
+  w.run(seconds)
+  assert w.out.state == LC.LS_CAPPING and w.out.d == dash and w.dash < dash, (w.out.state, w.dash)
+  return w
+
+
+def clean(w, taps_ok=True):
+  """Nothing went wrong on the tap path, and the controller never asked for what the bridge refuses (R2)."""
+  assert w.bridge.refusals == 0, list(w.bridge.refusal_log)
+  assert w.bridge.latch == BL_NONE and not w.bridge.gate.latched and w.bridge.gate.removed_frames == 0
+  assert w.core.hard_latch == LC.SC_NONE and w.core.n_miss == 0
+  assert all(n == L.BR_FRAMES_PER_TAP and (t1 - t0) <= L.BR_TAP_MAX_S for t0, _, n, t1 in w.taps())
+  assert w.core.n_req == w.core.n_conf == len(w.taps())
+
+
+def any_message(w, i0=0):
+  return any(o.message for o in w.outs[i0:])
+
+
+# ------------------------------------------------------------------------------------------ the normal case
+def test_cap_then_restore_to_the_drivers_number():
+  w = capped()
+  assert w.dash == 63                          # lead at 60 plus 3
+  assert w.out.t_live == 63 and w.out.chosen == 70
+  assert all(d == -1 for _, d, _, _ in w.taps())
+  starts = [t for t, _, _, _ in w.taps()]
+  assert all(b - a >= L.LIVE_DOWN_INTERVAL_S - 0.02 for a, b in zip(starts, starts[1:], strict=False))   # one tap per second
+  w.lead = None
+  w.run(40.)
+  assert w.dash == 70 and w.out.state == LC.LS_WAITING and w.out.d == 70
+  ups = [t for t, d, _, _ in w.taps() if d > 0]
+  assert len(ups) == 7 and all(b - a >= L.LIVE_UP_INTERVAL_S - 0.02 for a, b in zip(ups, ups[1:], strict=False))
+  assert ups[0] - max(t for t, d, _, _ in w.taps() if d < 0) >= L.LIVE_RESTORE_DWELL_S - 0.1
+  assert not any_message(w)
+  clean(w)
+
+
+def test_no_cap_in_the_first_seconds_and_none_without_the_speed_band():
+  w = World(v_mph=62., dash=70, lead=Lead(40., 60.))
+  w.run(4.9)
+  assert not w.frames                          # engagement age 5 s, speed band 55 mph for 5 s
+  w = World(v_mph=52., dash=70, lead=Lead(40., 45.))
+  w.freeze_v = True
+  w.run(40.)
+  assert not w.frames and w.out.cap_env_mask & LC.CE_BAND     # never reached 55 mph: no live cap
+  clean(w)
+
+
+def test_set_speed_under_55_is_never_capped():
+  w = World(v_mph=52., dash=54, lead=Lead(30., 40.))
+  w.freeze_v = True
+  w.v = 56. * MPH
+  w.run(40.)
+  assert not w.frames and w.out.cap_env_mask & LC.CE_D_MIN
+
+
+def test_the_offset_and_the_floor_bound_the_cap():
+  w = World(v_mph=62., dash=70, lead=Lead(40., 45.))
+  w.freeze_v = True                            # the truck stays at 62 while the lead reads 45: the policy wants far less
+  w.run(60.)
+  assert w.dash == 60 and min(r["dash"] for r in w.trace) == 60     # 10 mph under D and no further
+  clean(w)
+  w = World(v_mph=57., dash=56, lead=Lead(40., 40.))
+  w.freeze_v = True
+  w.run(60.)
+  assert w.dash == 50 and min(r["dash"] for r in w.trace) == 50     # the 50 mph floor
+  clean(w)
+
+
+# ------------------------------------------------------------------------------------------ section 6, every exit
+def test_dip_under_50_ends_the_cap_and_the_restore_follows_the_truck_back_up():
+  """The review's own scenario (blocker 1): set 70, capped, the jam takes the truck under the band, the jam clears.
+  v1 left the dash where it was for ever."""
+  w = capped(lead_mph=57., seconds=40.)
+  low = w.dash
+  assert low == 60
+  w.lead.v_mph = 30.
+  w.run(25.)                                   # the truck slows to 30 behind the lead
+  assert w.v / MPH < 35. and w.out.state != LC.LS_CAPPING
+  assert w.dash >= low                         # no tap down under 50 mph
+  w.lead = None                                # the jam clears: stock ACC takes the truck back to its set speed
+  w.run(120.)
+  assert w.dash == 70 and w.out.d == 70        # ... and the restore walked the dash to D ahead of the truck
+  assert all(r["dash"] <= 70 for r in w.trace)
+  assert not any_message(w)
+  clean(w)
+
+
+def test_restore_is_paced_by_the_truck_and_never_taps_down():
+  w = capped(lead_mph=57., seconds=40.)
+  n_down = sum(1 for _, d, _, _ in w.taps() if d < 0)
+  w.lead.v_mph = 30.
+  w.run(25.)
+  w.lead = None
+  i0 = len(w.trace)
+  w.run(120.)
+  for r in w.trace[i0:]:
+    if r["frame"] > 0:
+      # never more than the margin ahead of the truck, or the watchdog's 8 mph once the dash has waited 30 s
+      assert r["dash"] - r["v_mph"] <= L.LIVE_WATCHDOG_MAX_OVER_MPH + 1.01, r
+  assert sum(1 for _, d, _, _ in w.taps() if d < 0) == n_down                 # the live restore sent no decel tap
+
+
+def test_budget_stop_restores_then_cap_off_for_the_drive_on_the_third(monkeypatch):
+  monkeypatch.setattr(L, "LIVE_BUDGET_TAPS", 3)
+  monkeypatch.setattr(L, "LIVE_BUDGET_OUT_S", 25.)
+  w = World(v_mph=66., dash=70, lead=Lead(40., 60.))
+  w.freeze_v = True
+  w.run(12.)
+  assert w.core.budget_stops == 1 and w.dash == 67          # three taps, then the stop
+  w.run(14.)
+  assert w.dash == 70 and not any_message(w)                # restored by taps that the cap budget does not count
+  w.run(120.)
+  assert w.core.budget_stops == 3 and w.core.cap_off_drive
+  assert any_message(w)                                     # the third stop shows the message
+  n = len(w.frames)
+  w.run(60.)
+  assert w.dash == 70 and len([f for f in w.frames[n:] if f[1] < 0]) == 0     # restored, then quiet
+  clean(w)
+
+
+def test_blinker_stops_taps_down_and_not_taps_up():
+  w = World(v_mph=62., dash=70, lead=Lead(40., 60.))
+  w.run(7.5)
+  d0 = w.dash
+  assert 63 < d0 < 70                           # in the middle of the way down
+  w.run(6., blinker=True)
+  assert w.dash in (d0, d0 - 1)                 # at most the tap already in flight
+  assert not any(r["frame"] < 0 and r["blinker"] for r in w.trace)
+  w.lead = None                                 # traffic clears with the blinker still on: the way back up is open
+  w.run(30.)
+  assert w.dash == 70 and any(r["frame"] > 0 and r["blinker"] for r in w.trace)
+  clean(w)
+
+
+def test_stale_model_ends_the_cap_and_restores():
+  w = capped()
+  w.run(3., md_ok=False)
+  assert w.out.state != LC.LS_CAPPING
+  w.run(60.)
+  assert w.dash == 69                           # no model input is needed for the way back: the pace rule takes it to
+                                                # 65 behind the lead at 60, then the watchdog to 8 mph above the truck
+  n = len(w.frames)
+  w.md_ok = True
+  w.run(30.)
+  assert any(d < 0 for _, d in w.frames[n:])    # and the cap may come back when the inputs do
+  clean(w)
+
+
+def test_gas_pauses_taps_down_and_the_number_comes_back_under_the_pedal():
+  """Revision 2026-12-10 (question 15, route 19 at 706 s): the driver passes on the gas with the number held down."""
+  w = capped()
+  assert w.dash == 63
+  w.run(12., gas=True)
+  assert w.dash == 70 and all(d > 0 for t, d in w.frames if t > w.trace[-1]["t"] - 12.)
+  assert not any(r["frame"] < 0 and r["gas"] for r in w.trace)
+  n = len(w.frames)
+  w.run(1.9, gas=False)
+  assert len(w.frames) == n                     # taps down wait 2 s after the pedal
+  clean(w)
+
+
+def test_gas_blocks_every_tap_with_the_switch_off(monkeypatch):
+  monkeypatch.setattr(L, "LIVE_TAPS_UP_UNDER_GAS", False)
+  monkeypatch.setattr(L, "BR_ACCEL_UNDER_GAS", False)
+  w = capped()
+  n = len(w.frames)
+  w.run(12., gas=True)
+  assert len(w.frames) == n and w.dash == 63
+  clean(w)
+
+
+def test_driver_plus_press_while_capped_makes_the_dash_his_number():
+  w = capped()
+  w.press("accel")
+  w.run(5.)
+  assert w.dash == 64 and w.out.d == 64 and w.out.chosen == 64     # question 1: the earlier 70 is forgotten
+  assert w.out.state in (LC.LS_LOCKOUT, LC.LS_PAUSED) and w.bridge.R == 64
+  n = len(w.frames)
+  w.run(50.)
+  assert len(w.frames) == n                     # lockout: no cap for 60 s after a speed button
+  assert not any_message(w)
+  clean(w)
+
+
+def test_driver_press_during_a_tap_ends_it_within_the_step():
+  w = World(v_mph=62., dash=70, lead=Lead(40., 60.))
+  while not w.frames:
+    assert w.t < 130.
+    w.step()
+  w.step()
+  w.button = "decel"                            # his thumb lands on the second frame of the first tap
+  w.step()
+  n = len(w.frames)
+  assert n <= 3
+  w.run(0.3)
+  w.button = None
+  w.run(5.)
+  assert len(w.frames) == n                     # never resumed, and quiet afterwards
+  assert w.out.d == w.dash and w.bridge.R == w.dash and w.core.hard_latch == LC.SC_NONE
+  assert w.bridge.latch == BL_NONE
+
+
+def test_brake_while_capped_forgets_D_and_says_nothing():
+  w = capped()
+  w.run(1., brake=True)
+  assert not w.enabled and w.out.d == 0
+  n = len(w.frames)
+  w.run(3., brake=False)
+  w.run(20., enabled=True)
+  assert w.out.d == 63 and w.dash == 63         # question 2: RES returns to the lowered number and that is D
+  assert len([f for f in w.frames[n:] if f[1] > 0]) == 0
+  assert not any_message(w) and w.core.hard_latch == LC.SC_NONE
+
+
+def test_cancel_ends_the_cap_for_that_engagement_only():
+  w = capped()
+  w.press("cancel")
+  assert not w.enabled
+  w.run(3.)
+  i0 = len(w.outs)
+  w.dash = 70                                   # he sets his number again as he re-engages
+  w.run(40., enabled=True)
+  assert w.core.hard_latch == LC.SC_NONE and not any_message(w)
+  assert any(o.state == LC.LS_CAPPING for o in w.outs[i0:])       # a resume re-arms the cap (question 3)
+
+
+# ------------------------------------------------------------------------------------------ attribution and latches
+def test_two_missed_taps_hard_latch_with_the_message_and_no_corrective_tap():
+  w = World(v_mph=62., dash=70, lead=Lead(40., 60.))
+  w.run(7.5)
+  d0 = w.dash
+  w.drop_taps = 2
+  w.run(8.)
+  assert w.core.hard_latch == LC.SC_TWO_MISSED and w.out.state == LC.LS_HARD_LATCHED
+  assert w.core.n_miss == 2 and any_message(w)
+  assert w.dash == d0 and w.core.n_req == (70 - d0) + 2     # two taps unanswered, and no third one was sent
+  d1 = w.dash
+  n = len(w.frames)
+  w.lead = None
+  w.run(60.)
+  assert len(w.frames) == n and w.dash == d1    # the dash stays low, the screen said so
+  assert w.out.dash == d1 and w.out.chosen == 70
+
+
+def test_one_missed_tap_is_retried_from_the_real_dash():
+  w = World(v_mph=62., dash=70, lead=Lead(40., 60.))
+  w.run(7.5)
+  w.drop_taps = 1
+  w.run(20.)
+  assert w.dash == 63 and w.core.n_miss == 1 and w.core.hard_latch == LC.SC_NONE
+  assert w.bridge.refusals == 0
+
+
+def test_misread_tap_latches_both_sides_at_once():
+  w = World(v_mph=62., dash=70, lead=Lead(40., 60.))
+  w.misread = lambda dash, dr: (dash // 5) * 5 if dash % 5 else dash - 5     # read as a hold: next multiple of 5 down
+  w.run(12.)
+  assert w.dash == 65 and len(w.taps()) == 1    # one tap, 5 mph, and nothing after it
+  assert w.core.hard_latch == LC.SC_MISREAD and any_message(w)
+  assert w.bridge.latch != BL_NONE              # the bridge latched by its own misread row (R6)
+  w.misread = None
+  w.lead = None
+  w.run(30.)
+  assert w.dash == 65 and len(w.taps()) == 1    # no corrective tap
+
+
+def test_unknown_dash_change_stops_the_engagement_and_never_moves_D():
+  """R3: an earlier wording made D the dash, which turned a capped 62 into "his" number in silence."""
+  w = capped()
+  n = len(w.frames)
+  i0 = len(w.outs)
+  w.dash -= 1                                   # the truck changes its own number: no tap, no button
+  w.run(30.)
+  assert w.out.state == LC.LS_ENG_STOPPED and w.out.d == 70 and w.out.chosen == 70
+  assert w.core.unknown_n == 1 and w.bridge.unknown_n == 1 and w.bridge.R == 70 and w.bridge.stopped
+  assert len(w.frames) == n and any_message(w, i0)
+  assert w.core.hard_latch == LC.SC_NONE
+  # a new engagement is a fresh start, and the message is shown once more at it
+  w.press("cancel")
+  w.run(2.)
+  i1 = len(w.outs)
+  w.run(1., enabled=True)
+  assert any_message(w, i1) and not w.core.eng_stopped
+  w.run(10.)
+  w.dash += 1                                   # a second one in the same drive is a hard latch
+  w.run(2.)
+  assert w.core.hard_latch == LC.SC_UNKNOWN_TWICE and w.bridge.latch != BL_NONE
+
+
+def test_acc_drop_the_driver_did_not_cause():
+  w = capped()
+  w.run(4.)                                     # more than 2 s after the last tap
+  i0 = len(w.outs)
+  w.enabled = False                             # ACC drops: no brake, no cancel button
+  w.run(3.)
+  assert any_message(w, i0) and w.core.hard_latch == LC.SC_NONE and w.out.chosen == 70
+  i1 = len(w.outs)
+  w.run(2., enabled=True)
+  assert any_message(w, i1)                     # and again at the next engagement, the guaranteed showing
+  # within 2 s of a tap it is a hard latch, in both processes
+  w = World(v_mph=62., dash=70, lead=Lead(40., 60.))
+  w.run(6.3)
+  assert w.frames
+  w.enabled = False
+  w.run(3.)
+  assert w.core.hard_latch == LC.SC_ACC_DROP_AFTER_TAP and w.bridge.latch != BL_NONE
+
+
+def test_acc_fault_after_a_tap_and_unusable_acc():
+  w = World(v_mph=62., dash=70, lead=Lead(40., 60.))
+  w.run(6.3)
+  w.acc_faulted = True
+  w.run(1.)
+  assert w.core.hard_latch == LC.SC_ACC_FAULT_AFTER_TAP and w.bridge.latch != BL_NONE
+  for attr, bad in (("non_adaptive", True), ("available", False), ("cc_enabled", False), ("cs_ok", False)):
+    w = World(v_mph=62., dash=70, lead=Lead(40., 60.))
+    setattr(w, attr, bad)
+    w.run(30.)
+    assert not w.frames, attr
+
+
+def test_icbm_on_is_a_hard_latch_with_the_message():
+  w = World(v_mph=62., dash=70, lead=Lead(40., 60.))
+  w.icbm_on = True
+  w.run(30.)
+  assert not w.frames and w.core.hard_latch == LC.SC_ICBM_ON and any_message(w)
+
+
+def test_planner_gap_keeps_cap_taps_out_for_a_full_window():
+  w = World(v_mph=62., dash=70, lead=Lead(40., 60.))
+  w.run(0.3)
+  w.run(0.25, plan_stall=True)                  # plannerd off the CPU for 250 ms right after engaging (pre-work item 6)
+  w.run(55., plan_stall=False)
+  assert not w.frames and w.out.cap_env_mask & LC.CE_BUDGET
+  w.run(15.)
+  assert w.frames and all(d < 0 for _, d in w.frames)
+  clean(w)
+
+
+def test_mid_drive_disarm_with_the_dash_low_shows_the_message_and_stops():
+  w = capped()
+  n, i0 = len(w.frames), len(w.outs)
+  w.armed = False                               # a keep file removed while driving, seen by both processes
+  w.run(30.)
+  assert len(w.frames) == n and w.out.state == LC.LS_DISARMED and any_message(w, i0)
+  w = World(v_mph=62., dash=70, lead=None)
+  w.run(10.)
+  i0 = len(w.outs)
+  w.run(5., armed=False)
+  assert not any_message(w, i0)                 # nothing to say when the number is his
+
+
+def test_watchdog_walks_the_dash_up_behind_a_steady_lead_and_is_counted_as_held_back(monkeypatch):
+  """Section 6 item 4 (R4): after a cap-out behind a steady lead the pace rule waits correctly and the watchdog then
+  walks the dash up, as far as 8 mph above the truck (the design's "within 8 mph of the dash", read per tap)."""
+  monkeypatch.setattr(L, "LIVE_BUDGET_TAPS", 5)
+  w = World(v_mph=60., dash=70, lead=Lead(40., 60.))
+  w.run(16.)
+  assert w.core.budget_stops == 1 and w.dash == 65
+  w.run(14.)
+  assert w.dash == 65                           # truck at 60, dash at 65: the pace rule waits
+  w.run(19.)
+  # one tap every 2 s while the dash is at most 8 mph above the truck: 65 to 69 with the truck held at 60
+  assert w.dash == 69 and w.core.wd_lead == 4 and w.core.wd_near == 0
+  ups = [t for t, d, _, _ in w.taps() if d > 0]
+  assert all(b - a >= L.LIVE_WATCHDOG_INTERVAL_S - 0.05 for a, b in zip(ups, ups[1:], strict=False))
+  clean(w)
+
+
+def test_two_cycle_dash_transition_is_one_change():
+  """Section 5: a 1 mph press now and then lands over two cycles. The classifier waits for the dash to settle."""
+  w = World(v_mph=62., dash=70, lead=None)
+  w.run(10.)
+  w.button = "accel"                            # the world moves the dash 1 on the press ...
+  w.run(0.05)
+  w.dash += 1                                   # ... and the truck adds a second step a cycle later, same press
+  w.run(0.05)
+  w.button = None
+  w.run(5.)
+  assert w.out.d == 72 and w.core.unknown_n == 0 and w.core.hard_latch == LC.SC_NONE and w.bridge.R == 72
+
+
+# ------------------------------------------------------------------------------------------ the tap test (section 14)
+def test_tap_test_script_runs_once_and_ends_where_it_started():
+  w = World(word=L.ARM_TEST, v_mph=65., dash=65, lead=None)
+  w.run(60.)
+  taps = w.taps()
+  assert [d for _, d, _, _ in taps] == [-1, +1, -1, -1, -1, +1, +1, +1]
+  t0 = taps[0][0] - 100.
+  assert L.TEST_STEADY_S + L.LIVE_ENGAGE_AGE_S - 0.1 <= t0 <= L.TEST_STEADY_S + L.LIVE_ENGAGE_AGE_S + 0.5
+  gaps = [round(b[0] - a[0], 1) for a, b in zip(taps, taps[1:], strict=False)]
+  assert gaps == [5.0, 5.0, 1.1, 1.1, 5.0, 1.1, 1.1], gaps
+  dashes = sorted({r["dash"] for r in w.trace})
+  assert dashes == [62, 63, 64, 65] and w.dash == 65
+  assert w.out.state == LC.LS_TEST_DONE and w.core.test_done and w.core.hard_latch == LC.SC_NONE
+  w.lead = Lead(40., 55.)                       # the test word never runs the cap
+  w.run(60.)
+  assert len(w.taps()) == 8
+  clean(w)
+
+
+def test_once_never_runs_the_tap_script():
+  w = World(word=L.ARM_ONCE, v_mph=65., dash=65, lead=None)
+  w.run(60.)
+  assert not w.frames
+
+
+def test_tap_test_stops_when_the_first_tap_moves_more_than_one():
+  w = World(word=L.ARM_TEST, v_mph=65., dash=67, lead=None)
+  w.misread = lambda dash, dr: 65
+  w.run(40.)
+  assert len(w.taps()) == 1 and w.dash == 65 and w.core.hard_latch == LC.SC_MISREAD     # an accel tap is never tried
+
+
+def test_tap_test_stops_when_the_dash_does_not_move():
+  w = World(word=L.ARM_TEST, v_mph=65., dash=65, lead=None)
+  w.drop_taps = 1
+  w.run(40.)
+  assert len(w.taps()) == 1 and w.core.hard_latch == LC.SC_TEST_MISSED
+
+
+@pytest.mark.parametrize("what", ["button", "gas", "brake"])
+def test_tap_test_stops_on_anything_the_driver_does(what):
+  w = World(word=L.ARM_TEST, v_mph=65., dash=65, lead=None)
+  w.run(17.)
+  assert len(w.taps()) == 1
+  if what == "button":
+    w.press("accel")
+  else:
+    w.run(0.3, **{what: True})
+    setattr(w, what, False)
+  w.run(30., enabled=True)
+  assert len(w.taps()) == 1 and w.core.hard_latch == LC.SC_TEST_DRIVER
+
+
+def test_tap_test_waits_for_an_empty_road_at_speed():
+  w = World(word=L.ARM_TEST, v_mph=65., dash=65, lead=Lead(50., 65.))
+  w.run(40.)
+  assert not w.frames
+  w = World(word=L.ARM_TEST, v_mph=50., dash=50, lead=None)
+  w.run(40.)
+  assert not w.frames
+
+
+# ------------------------------------------------------------------------------------------ the controller alone
+def test_a_hard_latched_core_never_asks_again():
+  w = capped()
+  seq = w.core.seq
+  w.core.latch_exception(w.t)
+  w.lead = None
+  w.run(60.)
+  assert w.core.seq == seq and w.out.state == LC.LS_HARD_LATCHED and w.out.stop_cause == LC.SC_EXCEPTION
+
+
+def test_controller_is_at_least_as_strict_as_the_bridge():
+  """Section 7.1: every rule the bridge holds, the controller holds at least as tightly."""
+  assert L.LIVE_FLOOR_MPH >= L.BR_FLOOR_MPH and L.LIVE_BAND_LEAVE_MPH >= L.BR_FLOOR_MPH
+  assert L.LIVE_OFFSET_MAX_MPH <= L.BR_OFFSET_MAX_MPH
+  assert L.LIVE_ENGAGE_AGE_S >= L.BR_ENGAGE_AGE_S and L.LIVE_ENGAGE_SETTLE_S >= L.BR_SETTLE_S
+  assert L.LIVE_BUTTON_QUIET_S >= L.BR_BUTTON_QUIET_S
+  assert L.LIVE_REQUEST_MIN_S >= L.BR_MIN_GAP_S + 0.1 + 0.05     # a tap is 0.1 s long and may start 0.05 s late
+  assert min(L.LIVE_DOWN_INTERVAL_S, L.LIVE_UP_INTERVAL_S) >= 1.0 >= 1.0 / L.BR_MAX_UP_PER_S
+  assert L.LIVE_BUDGET_TAPS + L.LIVE_OFFSET_MAX_MPH <= L.BR_BUDGET_60S
+  assert L.LIVE_CONFIRM_UP_S >= L.BR_UNCONFIRMED_S and L.LIVE_TAP_EXPIRE_S >= L.BR_OWN_TAP_WINDOW_S
+  assert L.LIVE_TAPS_UP_UNDER_GAS == L.BR_ACCEL_UNDER_GAS
+  assert len([x for x in L.TEST_SCRIPT if x]) == L.BR_TEST_MAX_TAPS
+  assert L.ARM_WORDS == {"test": L.ARM_TEST, "once": L.ARM_ONCE, "keep": L.ARM_KEEP} and L.ARM_NONE == 0
