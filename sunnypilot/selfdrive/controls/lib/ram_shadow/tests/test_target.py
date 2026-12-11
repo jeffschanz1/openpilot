@@ -828,16 +828,22 @@ class TestCapFollowsLead:
     # (as soon as the filtered lead speed is one hysteresis width above the old target's lead speed)
     assert 53 + C.CAP_TARGET_HYST_MPH - 1e-6 <= d.v_shadow_target / MPH <= 57.5 + 1e-6, d.v_shadow_target / MPH
 
-  def test_cap_moves_up_while_the_truck_sits_under_its_set_speed(self):
+  def test_cap_moves_up_while_the_truck_sits_under_its_set_speed(self, monkeypatch):
     """The closed-loop case of recommendations section 5: live, a truck held by a 53 mph set speed runs at or under
     53. v0.2's rule (lower of ego and lead, plus 3) then asked for at most 56, inside a 4 mph hysteresis, and the
-    cap could not rise when the lead pulled away. The lead's own speed drives the target now."""
-    _, step = _policy_steps()
-    d = step(3, 50, 50)
-    assert abs(d.v_shadow_target / MPH - 53) < 0.2
-    d = step(15, 52, 58)      # truck pinned 1 mph under the 53 target, lead pulling away
-    assert d.state == State.trafficCap
-    assert abs(d.v_shadow_target / MPH - (52 + C.CAP_EGO_MARGIN_MPH)) < 0.2, d.v_shadow_target / MPH
+    cap could not rise when the lead pulled away. The lead's own speed drives the target now.
+    v0.5: this lead opens at 6 mph, so the opening rule lets the move go at DWELL_UP_S (3 s) after the cap's first
+    set, when the 2 s filter has the lead at 54.1 and the target wanted is 57.1; the rest of the way to the ego
+    limit (58) is inside the hysteresis. With the rule off the move waits the full reversal dwell and lands on 58,
+    as in v0.3 and v0.4."""
+    for open_ms, lo, hi in ((C.OPEN_CLOSING_MS, 53 + C.CAP_TARGET_HYST_MPH, 57.2), (1e9, 57.8, 58.2)):
+      monkeypatch.setattr(C, "OPEN_CLOSING_MS", open_ms)
+      _, step = _policy_steps()
+      d = step(3, 50, 50)
+      assert abs(d.v_shadow_target / MPH - 53) < 0.2
+      d = step(15, 52, 58)      # truck pinned 1 mph under the 53 target, lead pulling away
+      assert d.state == State.trafficCap
+      assert lo <= d.v_shadow_target / MPH <= hi and d.v_shadow_target / MPH <= 52 + C.CAP_EGO_MARGIN_MPH + 1e-6, (open_ms, d.v_shadow_target / MPH)
 
   def test_coast_ramp_and_restore_keep_the_narrow_hysteresis(self, monkeypatch):
     """CAP_HYST_MPH still paces the coast ramp: the first deepening move comes at 3 mph, not at the cap's 4."""
@@ -1634,6 +1640,89 @@ class TestBlinkerHoldsCapStart:
     ds = self._run(step, 2.0, blinker_on=True)
     assert next(i for i, x in enumerate(ds) if x.state == State.trafficCap) == self.N_WAIT - 1
     assert not any(x.raw_conditions & T.RAW_CAP_BLINKER for x in ds)
+
+
+class TestOpeningRule:
+  """v0.5: inside trafficCap or restore, while the lead pulls away at OPEN_CLOSING_MS or more, an upward move after a
+  downward one waits REVERSAL_DWELL_UP_OPEN_S in place of REVERSAL_DWELL_UP_S. Set speed 72, truck pinned at 62 mph
+  behind a 60 mph lead: the cap's first target (63) is a downward move. Then the lead runs at 68 and the cap wants
+  67 or more about 1.4 s later."""
+
+  def _rise(self, v_rel_after):
+    """Seconds from the cap's downward first set to its first upward move, and the decisions after the first set."""
+    _, step = _policy_steps(v_set_mph=72)
+    t_down, ds = None, []
+    for i in range(int(round(12. / C.DT_PLANNER))):
+      if t_down is None:
+        d = step(C.DT_PLANNER, 62, 60)
+        if d.state == State.trafficCap:
+          t_down, v0 = i, d.v_shadow_target
+          assert v0 < 72 * MPH
+        continue
+      d = step(C.DT_PLANNER, 62, 68, lead_v_rel=v_rel_after)
+      ds.append(d)
+      assert d.state == State.trafficCap
+      if d.v_shadow_target > v0 + 0.1:
+        return len(ds) * C.DT_PLANNER, ds
+    raise AssertionError("the cap target never moved up")
+
+  def test_up_move_waits_two_seconds_while_the_lead_opens(self):
+    # the plain dwell for an upward move (DWELL_UP_S, 3 s) still applies, so the move comes about 3 s after the
+    # downward one, where v0.4 held it for 6 s
+    s, ds = self._rise(2.0)
+    assert C.DWELL_UP_S - 0.11 <= s <= C.DWELL_UP_S + 0.11 and s < C.REVERSAL_DWELL_UP_S, s
+    assert ds[-1].move_block_mask & T.MB_OPEN_WAIT and not (ds[-1].move_block_mask & T.MB_REVERSAL)
+    assert ds[-1].closing <= -C.OPEN_CLOSING_MS
+    assert not any(x.move_block_mask & T.MB_OPEN_WAIT for x in ds[:-1])
+
+  def test_a_lead_that_opens_slowly_keeps_the_long_wait(self):
+    s, ds = self._rise(C.OPEN_CLOSING_MS - 0.2)
+    assert C.REVERSAL_DWELL_UP_S - 0.11 <= s <= C.REVERSAL_DWELL_UP_S + 0.11, s
+    assert not any(x.move_block_mask & T.MB_OPEN_WAIT for x in ds)
+    assert any(x.move_block_mask & T.MB_REVERSAL for x in ds)
+
+  def test_switched_off_it_is_v04(self, monkeypatch):
+    monkeypatch.setattr(C, "OPEN_CLOSING_MS", 1e9)
+    s, ds = self._rise(2.0)
+    assert C.REVERSAL_DWELL_UP_S - 0.11 <= s <= C.REVERSAL_DWELL_UP_S + 0.11, s
+    assert not any(x.move_block_mask & T.MB_OPEN_WAIT for x in ds)
+
+  def test_the_short_wait_itself_is_kept(self, monkeypatch):
+    monkeypatch.setattr(C, "DWELL_UP_S", 0.)          # leave only the reversal wait
+    s, ds = self._rise(4.0)
+    assert C.REVERSAL_DWELL_UP_OPEN_S - 0.06 <= s <= C.REVERSAL_DWELL_UP_OPEN_S + 0.11, s
+    assert any(x.move_block_mask & T.MB_REVERSAL for x in ds[:-1])
+
+  def test_only_upward_moves_in_cap_and_restore(self):
+    policy = ShadowPolicy()
+    policy._move_dir, policy._move_t, policy._lead_opening = -1, 100., True
+    mid = ShadowInputs(t=100. + (C.REVERSAL_DWELL_UP_OPEN_S + C.REVERSAL_DWELL_UP_S) / 2.)
+    for state, blocked in ((State.trafficCap, False), (State.restore, False), (State.earlyCoast, True),
+                           (State.idle, True), (State.pausedOverride, True)):
+      policy.state = state
+      policy._open_wait_used = False
+      assert policy._reversal_blocked(mid, +1) == blocked, state
+      assert policy._open_wait_used == (not blocked)
+    policy.state = State.trafficCap
+    assert policy._reversal_blocked(ShadowInputs(t=100. + C.REVERSAL_DWELL_UP_OPEN_S - 0.1), +1)
+    assert not policy._reversal_blocked(mid, -1)                       # same direction as the last move
+    policy._open_wait_used = False
+    assert not policy._reversal_blocked(ShadowInputs(t=100. + C.REVERSAL_DWELL_UP_S + 0.1), +1)
+    assert not policy._open_wait_used                                  # the long wait had passed anyway: not flagged
+    policy._move_dir = +1                                              # a downward move after an upward one: unchanged
+    assert policy._reversal_blocked(ShadowInputs(t=100. + C.REVERSAL_DWELL_DOWN_S - 0.1), -1)
+    assert not policy._reversal_blocked(ShadowInputs(t=100. + C.REVERSAL_DWELL_DOWN_S + 0.1), -1)
+    policy._lead_opening, policy._move_dir = False, -1
+    assert policy._reversal_blocked(mid, +1)
+
+  def test_opening_needs_a_valid_lead(self):
+    policy, step = _policy_steps(v_set_mph=72)
+    step(1.0, 62, 68, lead_v_rel=2.0)
+    assert policy._lead_opening
+    step(C.DT_PLANNER, 62, 68, lead_v_rel=2.0, lead_d_rel=C.LEAD_MAX_DIST_M + 5.)
+    assert not policy._lead_opening
+    step(1.0, 62, 68, lead_v_rel=-(C.OPEN_CLOSING_MS + 1.0))
+    assert not policy._lead_opening
 
 
 def test_policy_is_deterministic_and_pure():

@@ -26,6 +26,7 @@ sys.path.insert(0, REPO_ROOT)
 
 RAW_SPEED_DROP, RAW_TIGHT_GAP = 1 << 4, 1 << 5     # rawConditions bits 4 and 5 (log only, cereal/custom.capnp @103)
 RAW_CUTIN_BLINKER, RAW_CAP_BLINKER = 1 << 6, 1 << 7   # rawConditions bits 6 and 7 (v0.5, log only)
+MB_OPEN_WAIT = 1 << 7                                 # moveBlockMask bit 7 (v0.5, log only)
 REQUIRED_STATES = ('trafficCap', 'earlyCoast', 'restore')
 # v0.5 paths the scenario must reach: (key of the counts dict, what it counts, message when it was never reached)
 V05_PATHS = (
@@ -36,6 +37,8 @@ V05_PATHS = (
    "rawConditions bit 7 (cap start held back by the blinker, v0.5) never set on the synthetic scenario"),
   ("cap_entries_after_blinker", "cap entries on the row after bit 7",
    "no traffic cap started on the cycle the blinker hold ended (v0.5)"),
+  ("open_wait_rows", "moveBlockMask bit 7 rows",
+   "moveBlockMask bit 7 (upward move let past the reversal wait by the opening rule, v0.5) never set on the synthetic scenario"),
 )
 
 
@@ -121,6 +124,7 @@ def main() -> int:
       v05["cutin_blinker_rows"] += bool(raw & RAW_CUTIN_BLINKER)
       v05["cap_blinker_rows"] += bool(raw & RAW_CAP_BLINKER)
       v05["cap_entries_after_blinker"] += bool(state == 'trafficCap' and prev_state != 'trafficCap' and prev_raw & RAW_CAP_BLINKER)
+      v05["open_wait_rows"] += bool(int(sh.moveBlockMask) & MB_OPEN_WAIT)
       prev_raw = raw
       if state == 'trafficCap' and prev_state != 'trafficCap':
         cap_entries += 1

@@ -116,6 +116,17 @@ DWELL_UP_S = 3.0                # [feasibility C] a slower restore than drop is 
 REVERSAL_DWELL_UP_S = 6.0       # [drive 2] an upward target move must wait this long after the last downward move, across
                                 # states. Replay showed coast drops of 7 to 9 mph undone by a full restore 1 to 2 s later,
                                 # then another coast (236 to 291 s, 400 to 406 s): three reversals in 50 s.
+REVERSAL_DWELL_UP_OPEN_S = 2.0  # [batch 6] the opening rule: inside trafficCap or restore, while the lead is valid and its filtered
+OPEN_CLOSING_MS = 1.0           # closing speed is at or under minus OPEN_CLOSING_MS (it pulls away at 1.0 m/s or more), an upward
+                                # move after a downward one waits REVERSAL_DWELL_UP_OPEN_S in place of REVERSAL_DWELL_UP_S, and
+                                # an upward first set of the state is held only that long. Route 71 at 811 s on video: a close
+                                # cut-in, the coast walked the virtual dash 71 to 59, the car pulled away at 1.0 to 1.8 m/s and
+                                # the cap that took over wanted 67 to 69 at once, but the number stayed at 59 for 6 s. Replay
+                                # over 92 routes (docs/v0.6_recommendations.md section 4.3): seconds with the cap target 3 mph or
+                                # more under the truck and the lead not closing 78 to 46, moves 1.75 to 1.76 per ACC minute,
+                                # reversals unchanged, no exit line moves. Flat from 2 to 3 s of wait; at 0.5 m/s reversals
+                                # start to move, at 1.5 m/s the gain is half. The weakest evidence of the v0.5 changes (one video
+                                # event and a replay metric). OPEN_CLOSING_MS of 1e9 switches the rule off.
 REVERSAL_DWELL_DOWN_S = 3.0     # [drive 2] a downward move inside trafficCap or restore after an upward one waits this long.
                                 # The first target of a newly entered state is never held downward, so entering earlyCoast
                                 # (or a cap below a just-restored target) is immediate and coast timing is unchanged.
@@ -220,11 +231,11 @@ DRIVER_PRESS_HOLDOFF_S = 1.5    # [drive 1] Jeff's own decel runs come at 4 to 5
                                 # above ICBM's 0.4 s re-entry; the resumed target uses the new cluster speed as the driver target.
 
 # --- logging (v0.3, v0.4) ------------------------------------------------------------------
-LOGIC_VERSION = 49              # logged as logicVersion: 30 = v0.3.0 (the build before its review, never driven), 31 = v0.3 with
+LOGIC_VERSION = 50              # logged as logicVersion: 30 = v0.3.0 (the build before its review, never driven), 31 = v0.3 with
                                 # the review fixes, the first v0.3 on the truck. 38 and 39 = v0.4 in the making (38 the cap entry
                                 # wait, 39 with the 30 s hold limit; never driven). 40 = v0.4: both, plus the logging fixes. 47, 48, 49 = v0.5 in the making (47 the blinker input and
                                 # the cut-in trigger held back under it, 48 with the relative-speed range fix, 49 with no cap start
-                                # under a blinker; never driven). 0 is what a v0.1 or v0.2 log reads, so it is
+                                # under a blinker; never driven). 50 = v0.5: those three plus the opening rule. 0 is what a v0.1 or v0.2 log reads, so it is
                                 # never a valid version. Bump it with every change to the logic or to a constant in this file:
                                 # tests/test_logging.py pins the pair (LOGIC_VERSION, constants CRC) and fails otherwise.
 LOG_LEAD_JUMP_M = 4.0           # [batch 3, batch 4] smallest range step that is logged as a lead switch, and the one-cycle step

@@ -98,7 +98,7 @@ def _event(service, mono_ns):
   return e
 
 
-N_CYCLES_FULL = 2340   # 117 s: all four phases of the Scenario below
+N_CYCLES_FULL = 2500   # 125 s: all four phases of the Scenario below
 
 
 class Scenario:
@@ -125,7 +125,9 @@ class Scenario:
   collapse at 52 s without a blinker started one. From 110.0 to 112.0 s there is no lead (the cap ends, a restore
   begins), the blinker is on from 111.0 to 113.0 s, and at 112.0 s a slower lead is back: the cap entry wait is met
   at 113.0 s, the blinker rule keeps the cap out for CAP_BLINKER_HOLD_S more (rawConditions bit 7), and the cap starts
-  about 116.0 s."""
+  about 116.0 s, with a first target under the restore's, a downward move. From 117.0 s that lead pulls away, 52 to
+  66 mph in 4 s, faster than the truck follows: the cap wants a higher target about 3.5 s after its downward move,
+  inside REVERSAL_DWELL_UP_S, and the opening rule lets it go (moveBlockMask bit 7)."""
 
   def __init__(self, n_cycles=400):
     self.n = n_cycles
@@ -148,7 +150,10 @@ class Scenario:
       return True, max(20., 45. - 25. * (t - 101.5) / 1.5), 52. * MPH, 0.
     if t < 112.0:
       return False, 0., 0., 0.
-    return True, 30., 52. * MPH, 0.
+    if t < 117.0:
+      return True, 30., 52. * MPH, 0.
+    ramp = min(t - 117.0, 4.0)
+    return True, 30. + 3. * (t - 117.0), (52. + 14. * ramp / 4.0) * MPH, (1.5 if t < 121.0 else 0.)
 
   @staticmethod
   def _phase2_lead(t):

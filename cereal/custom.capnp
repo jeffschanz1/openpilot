@@ -577,7 +577,7 @@ struct RamShadowLog {
   # ---- v0.3 logging additions (append-only; every field reads 0 / none / false on a v0.1 or v0.2 log)
   # version
   logicVersion @92 :UInt16;         # 0 = v0.1 or v0.2 (tell apart by initData.gitBranch); 30 = v0.3 before its review (never driven), 31 = v0.3;
-                                    # 38, 39 = v0.4 in the making (never driven), 40 = v0.4; 47, 48, 49 = v0.5 in the making (never driven)
+                                    # 38, 39 = v0.4 in the making (never driven), 40 = v0.4; 47, 48, 49 = v0.5 in the making (never driven), 50 = v0.5
   constantsCrc @93 :UInt32;         # zlib.crc32 of the sorted "NAME=repr(value)" lines of the numeric constants, computed once
 
   # episodes (an episode is one stay in trafficCap, earlyCoast or restore)
@@ -659,6 +659,8 @@ struct RamShadowLog {
   #   6 target limited by ego plus CAP_EGO_MARGIN_MPH (v0.3), 7 target limited by the driver's set speed
   # moveBlockMask bits: 0 hysteresis, 1 dwell, 2 reversal dwell, 3 upward first set held at the virtual dash,
   #   4 upward move refused inside a coast, 5 policy floor clamp, 6 yield to a lower SLA/SCC target,
+  #   7 (v0.5, not a block) an upward move went through by the opening rule: the lead was pulling away at
+  #   OPEN_CLOSING_MS or more, REVERSAL_DWELL_UP_OPEN_S had passed and REVERSAL_DWELL_UP_S had not; bits 1 and 2 are clear then,
   #   8 scheduler tap gap, 9 scheduler cadence cap, 10 scheduler accel not allowed, 11 scheduler floor
 
   struct LeadSnapshot {

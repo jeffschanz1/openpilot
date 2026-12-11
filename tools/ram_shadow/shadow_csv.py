@@ -140,7 +140,7 @@ MASK_BITS = {
   "coastGateMask": ("noLead", "timeGap", "leadFaster", "lowProb", "decelUnder", "closingUnder", "predUnder",
                     "persistence", "driverPause", "belowMinSpeed", "farThreshold"),
   "capGateMask": ("noLead", "timeGap", "notEnterGap", "cleared", "accelHold", "lostTimer", "egoLimit", "driverLimit"),
-  "moveBlockMask": ("hysteresis", "dwell", "reversal", "firstSetHeld", "coastNoUp", "floor", "yield", None,
+  "moveBlockMask": ("hysteresis", "dwell", "reversal", "firstSetHeld", "coastNoUp", "floor", "yield", "openWait",   # 7: v0.5
                     "tapGap", "cadence", "accelNotAllowed", "schedFloor"),
 }
 

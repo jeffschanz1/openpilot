@@ -231,6 +231,18 @@ def test_shadow_was_actually_active(runs):
   for t_on in (101.0, 111.0):
     i_on = int(round(t_on / H.DT))
     assert rows[i_on]['blinkerOn'] and all(r['state'] == 'trafficCap' for r in rows[i_on - 5:i_on + 8]), t_on
+  # v0.5, the opening rule. The cap that starts at i_cap sets its first target under the restore's (a downward move).
+  # From 117 s the lead pulls away; the cap's target moves up between REVERSAL_DWELL_UP_OPEN_S and REVERSAL_DWELL_UP_S
+  # after that downward move, on a row with the lead opening at OPEN_CLOSING_MS or more, flagged by moveBlockMask
+  # bit 7 with the reversal bit clear. v0.4 held this move until 6 s had passed.
+  assert rows[i_cap]['shadowTargetMph'] < rows[i_cap - 1]['shadowTargetMph']
+  opened = [i for i, r in enumerate(rows) if r['moveBlockMask'] & T.MB_OPEN_WAIT and i > i_cap]
+  assert len(opened) == 1, opened
+  i_up = opened[0]
+  assert C.REVERSAL_DWELL_UP_OPEN_S <= (i_up - i_cap) * H.DT < C.REVERSAL_DWELL_UP_S, (i_up - i_cap) * H.DT
+  assert rows[i_up]['state'] == 'trafficCap' and rows[i_up]['shadowTargetMph'] > rows[i_up - 1]['shadowTargetMph']
+  assert rows[i_up]['closing'] <= -C.OPEN_CLOSING_MS and not (rows[i_up]['moveBlockMask'] & T.MB_REVERSAL)
+  assert all(rows[i]['shadowTargetMph'] == rows[i_cap]['shadowTargetMph'] for i in range(i_cap, i_up))
   # the other v0.4 log fields moved: offsets were thrown away and counted, the brake relabel has nothing to do here
   assert rows[-1]['offsetDiscardCount'] >= 3 and 'driverBrake' not in {r['lastExitCause'] for r in rows}
   # the cap's exits and the coast's exits that were reached, as logged

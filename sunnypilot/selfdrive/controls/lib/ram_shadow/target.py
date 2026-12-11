@@ -103,6 +103,10 @@ KG_ACCEL_HOLD, KG_LOST_TIMER, KG_EGO_LIMIT, KG_DRIVER_LIMIT = 1 << 4, 1 << 5, 1 
 # moveBlockMask, policy half (the scheduler's bits 8 to 11 are in virtual_press.py)
 MB_HYSTERESIS, MB_DWELL, MB_REVERSAL, MB_FIRST_SET_HELD = 1 << 0, 1 << 1, 1 << 2, 1 << 3
 MB_COAST_NO_UP, MB_FLOOR, MB_YIELD = 1 << 4, 1 << 5, 1 << 6
+# v0.5, log only, not a block: an upward move (or an upward first set) went through this cycle because the opening rule
+# let it past the reversal wait (REVERSAL_DWELL_UP_OPEN_S had passed, REVERSAL_DWELL_UP_S had not). Bits 1 and 2 are
+# clear on such a row.
+MB_OPEN_WAIT = 1 << 7
 
 _BRAKE_RELABELS = (ExitCause.cruiseOff, ExitCause.cancel)   # log only: exits a brake press turns into driverBrake (v0.4)
 
@@ -320,6 +324,8 @@ class ShadowPolicy:
     self._accel_press_t = -1e9
     self._cap_wanted_s = 0.         # consecutive seconds _cap_wanted() has been true, for CAP_ENTER_PERSIST_S (v0.4)
     self._blinker_t = -1e9          # last cycle the blinker was on, engaged or not (v0.5)
+    self._lead_opening = False      # this cycle: valid lead pulling away at OPEN_CLOSING_MS or more (v0.5, set in _derive)
+    self._open_wait_used = False    # log only: the opening rule released a reversal wait this cycle
     self._last_t = None
     # ---- log-only bookkeeping (v0.3 logging). Written here and in _fill_log, never read by a decision. The three
     # counters outlive a kill-switch rebuild of the policy through copy_counters().
@@ -429,6 +435,7 @@ class ShadowPolicy:
       if self._lead_was_valid:
         self._lead_invalid_t = inp.t
     self._lead_was_valid = d.lead_valid
+    self._lead_opening = bool(d.lead_valid and d.closing <= -C.OPEN_CLOSING_MS)   # v0.5, for _reversal_blocked
 
     # The gap being held, for the range-collapse trigger: the largest range to a valid lead over the last
     # CUTIN_WINDOW_S. Samples leave by age, so a lead that has been gone for the whole window leaves no reference
@@ -679,11 +686,22 @@ class ShadowPolicy:
 
   def _reversal_blocked(self, inp: ShadowInputs, direction: int) -> bool:
     """A move opposite to the last one must wait REVERSAL_DWELL_UP_S (up after down) or REVERSAL_DWELL_DOWN_S
-    (down after up) since that move, whatever state made it. Same-direction moves are not affected."""
+    (down after up) since that move, whatever state made it. Same-direction moves are not affected.
+    The opening rule (v0.5): inside trafficCap or restore, while the lead is valid and pulling away at
+    OPEN_CLOSING_MS or more, an upward move waits only REVERSAL_DWELL_UP_OPEN_S. The long wait is there so a coast
+    is not undone by a restore a second later while the traffic ahead is still slow; with the lead driving away
+    it held the set speed down on an opening road (route 71 at 815 s). Tested on the cycle the move is asked for,
+    so a lead that stops opening gets the long wait back. Downward moves and earlyCoast are not affected."""
     if self._move_dir == 0 or direction == self._move_dir:
       return False
+    since = inp.t - self._move_t
+    if direction > 0 and self._lead_opening and self.state in (State.trafficCap, State.restore):
+      blocked = since < C.REVERSAL_DWELL_UP_OPEN_S
+      if not blocked and since < C.REVERSAL_DWELL_UP_S:
+        self._open_wait_used = True   # log only
+      return blocked
     dwell = C.REVERSAL_DWELL_UP_S if direction > 0 else C.REVERSAL_DWELL_DOWN_S
-    return (inp.t - self._move_t) < dwell
+    return since < dwell
 
   def _record_move(self, inp: ShadowInputs, v_from: float, v_to: float) -> None:
     if v_from > 0. and abs(v_to - v_from) >= 0.5 * unit_ms(inp.is_metric):
@@ -736,6 +754,8 @@ class ShadowPolicy:
     dwell = C.DWELL_UP_S if delta > 0. else C.DWELL_DOWN_S
     in_dwell = (inp.t - self._target_changed_t) < dwell
     in_reversal = self._reversal_blocked(inp, direction)
+    if in_dwell:
+      self._open_wait_used = False   # log only: the plain dwell still holds the move, the opening rule released nothing
     if in_dwell or in_reversal:
       d.rate_limited = True
       d.move_block_mask |= (MB_DWELL if in_dwell else 0) | (MB_REVERSAL if in_reversal else 0)
@@ -779,6 +799,7 @@ class ShadowPolicy:
     d.v_driver_target = inp.v_driver
     self._check_time(inp.t)
     self._now = inp.t
+    self._open_wait_used = False   # log only
     self._derive(inp, d)
     if inp.blinker_on:
       self._blinker_t = inp.t
@@ -1000,6 +1021,8 @@ class ShadowPolicy:
   def _fill_log(self, d: ShadowDecision) -> None:
     """Log-only outputs that come from the policy's own state (v0.3 logging). Called once per update, last."""
     t = self._now
+    if self._open_wait_used:
+      d.move_block_mask |= MB_OPEN_WAIT
     d.episode_id = self._episode_id
     d.episode_age_s = max(0., t - self._episode_t) if d.state in ACTIVE_STATES else 0.
     d.episode_entry_reason = self._episode_entry_reason
