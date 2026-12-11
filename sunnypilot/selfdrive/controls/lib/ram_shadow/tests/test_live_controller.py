@@ -4,6 +4,8 @@ re-review findings R1 to R3): the real controller core, the real bridge core and
 tests/live_sim.py. Every scenario also asserts the design's converse rule: the real controller never asks for a tap
 the bridge refuses.
 """
+import dataclasses
+
 import pytest
 
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import live_constants as L
@@ -508,7 +510,7 @@ def test_controller_is_at_least_as_strict_as_the_bridge():
   assert min(L.LIVE_DOWN_INTERVAL_S, L.LIVE_UP_INTERVAL_S) >= 1.0 >= 1.0 / L.BR_MAX_UP_PER_S
   assert L.LIVE_BUDGET_TAPS + L.LIVE_OFFSET_MAX_MPH <= L.BR_BUDGET_60S
   assert L.LIVE_TAP_EXPIRE_S >= L.BR_OWN_TAP_WINDOW_S
-  assert (L.LIVE_REQUEST_DASH_STEADY_CYCLES - 1) * 0.05 >= L.BR_DASH_SETTLE_S + 0.04   # steady on card's clock first
+  assert L.LIVE_REQUEST_DASH_STEADY_S >= L.BR_DASH_SETTLE_S + 0.05 - 1e-9   # steady on card's clock first, both waits on that clock
   assert not hasattr(L, "BR_UNCONFIRMED_S")                     # review S2: an unanswered accel tap counts with no time limit
   assert L.LIVE_TAPS_UP_UNDER_GAS == L.BR_ACCEL_UNDER_GAS
   assert len([x for x in L.TEST_SCRIPT if x]) == L.BR_TEST_MAX_TAPS
@@ -673,6 +675,94 @@ def test_his_press_empties_the_decel_count_on_both_sides():
   w.press("resume")
   w.run(3.)
   assert w.dash == 61 == w.out.d == w.bridge.R and w.core._down_unanswered == 0 and not w.bridge._down_open
+
+
+# ------------------------------------------------------------------------------------------ review F3
+def slow_restore_with_bunched_cycles(burst):
+  """A restore with a module that answers after 1.6 s, so the next tap up is due the moment the last one is
+  confirmed. Each time the dash moves, plannerd runs `burst` extra cycles on the card steps that follow (cycles that
+  arrive bunched after a late one), each reading the newest carState."""
+  w = capped()
+  w.lead = None
+  w.latency = 1.6
+  seen = w.dash
+  while w.dash < 70:
+    w.step()
+    if w.dash != seen:
+      seen, w.plan_burst = w.dash, burst
+    assert w.t < 400.
+  w.run(5.)
+  return w
+
+
+@pytest.mark.parametrize("burst", [0, 3, 4, 8, 30])
+def test_bunched_planner_cycles_do_not_send_a_request_the_bridge_refuses(burst):
+  """Review F3. The controller waited four planner cycles of a steady dash before a request, the bridge 0.1 s on
+  card's clock, and four bunched cycles span 0.03 s: the bridge refused the request as stale, and a refused accel
+  request counts for good. Both waits are on card's clock now."""
+  w = slow_restore_with_bunched_cycles(burst)
+  assert w.dash == 70 and w.out.state == LC.LS_WAITING and w.core._up_unanswered == 0
+  assert w.bridge.refusals == 0, list(w.bridge.refusal_log)
+  assert w.core.n_miss == 0 and w.core.hard_latch == LC.SC_NONE and not any_message(w)
+
+
+def test_the_wait_before_a_request_is_measured_on_the_car_state_stamps():
+  """The core alone. A tap up is in flight; the dash answers 1.5 s later, in the first of a run of planner cycles
+  10 ms apart. The next request leaves only when the carState stamp is LIVE_REQUEST_DASH_STEADY_S past the stamp of
+  the first cycle that read the new value, however many cycles ran in between. With no stamp (the route simulator)
+  the core counts cycles of 0.05 s, which is the rule as it was."""
+  for stamps in (True, False):
+    w = capped()                                                   # D 70, the dash at 63, the truck at about 60
+    w.freeze_v = True
+    w.lead = None
+    core, seen = w.core, []
+    real = core.update
+
+    def grab(li, seen=seen, real=real):
+      seen.append(li)
+      return real(li)
+
+    core.update = grab
+    while not (core.pending and core.pending[-1].dir > 0):         # the restore's first tap up has just been asked for
+      w.step()
+      assert w.t < 200.
+    core.update = real
+    li0 = seen[-1]
+    n, dash = core.n_req, li0.dash
+    assert core.req_dir == 1 and dash <= 64
+
+    def cycle(t, card_t, d):
+      base = dataclasses.replace(li0.base, t=t, v_ego=66. * MPH)   # the truck is fast enough for the next step up
+      core.update(dataclasses.replace(li0, t=t, base=base, dash=d, dash_t=(card_t if stamps else None)))
+      return core.n_req - n
+
+    t = card_t = li0.t
+    for _ in range(30):                                            # 1.5 s, nothing moves
+      t, card_t = round(t + 0.05, 6), round(card_t + 0.05, 6)
+      assert cycle(t, card_t, dash) == 0
+    asked = []
+    for _ in range(20):                                            # the tap has landed; twenty cycles 10 ms apart
+      t, card_t = round(t + 0.01, 6), round(card_t + 0.01, 6)
+      asked.append(cycle(t, card_t, dash + 1))
+    assert core.n_conf >= 1 and core.hard_latch == LC.SC_NONE and not core.eng_stopped
+    # with stamps the 16th of them is 0.15 s after the first; without, the fourth cycle, as before
+    assert asked.index(1) == (15 if stamps else 3), asked
+
+
+def test_the_planner_hook_hands_the_core_the_car_state_stamp():
+  """On the truck the stamp is carState's logMonoTime, card's clock, the one the bridge times its own settle on."""
+  from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.tests import test_live_planner as P
+  seen = []
+
+  def mutate(planner):
+    core = planner.ram_shadow.live.core
+    real = core.update
+    core.update = lambda li: (seen.append(li), real(li))[1]
+
+  planner, _ = P.run(b"once", n=40, mutate=mutate)
+  assert planner.ram_shadow.live is not None and planner.ram_shadow.live.error_count == 0 and len(seen) == 40
+  for i, li in enumerate(seen):
+    assert li.dash_t == pytest.approx(1.0 + (i + P.SHIFT) * P.H.DT, abs=1e-9)
 
 
 # ------------------------------------------------------------------------------------------ review S3

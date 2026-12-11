@@ -59,11 +59,17 @@ LIVE_INPUT_MAX_AGE_S = 0.2      # carState, radarState and modelV2 must each be 
 LIVE_INPUT_BAD_CAP_OUT_S = 1.0  # stale or invalid radarState or modelV2 for longer than this ends the cap
 LIVE_PLANNER_GAP_S = 0.15       # a planner cycle longer than this: no request, cap taps out for LIVE_BUDGET_OUT_S
 LIVE_DASH_SETTLE_CYCLES = 2     # the dash must read the same for this many planner cycles before a change is classified
-LIVE_REQUEST_DASH_STEADY_CYCLES = 4   # ... and for this many before a tap is asked for. The bridge classifies a change
-                                # BR_DASH_SETTLE_S (0.1 s) after it on card's clock and refuses a request that comes
-                                # sooner; two cycles can be as little as 0.05 s. Found in the fix-up of review S2: with a
-                                # module that answers after 1.6 s the next request left in the cycle that confirmed the
-                                # last tap and was refused as stale, and a refused accel request now counts for good
+LIVE_REQUEST_DASH_STEADY_S = 0.15  # ... and for this long before a tap is asked for, ON CARD'S CLOCK: the stamp of the
+                                # carState this cycle read, minus the stamp of the carState in which the new value was
+                                # first seen (review F3; it was four planner cycles, and planner cycles that arrive
+                                # bunched after a late one can span far less than that). The bridge classifies a change
+                                # BR_DASH_SETTLE_S (0.1 s) after it on the same clock and refuses a request that comes
+                                # sooner. Found in the fix-up of review S2: with a module that answers after 1.6 s the
+                                # next request left in the cycle that confirmed the last tap and was refused as stale,
+                                # and a refused accel request now counts for good. 0.05 s more than the bridge's 0.1:
+                                # the planner first sees a change in a carState stamped at or after the card step in
+                                # which the bridge saw it, and the bridge's own clock reading of that step is taken a
+                                # moment after the stamp
 
 # --- taps, attribution and latches (sections 5, 8 and 10) -----------------------------------
 LIVE_CONFIRM_DOWN_S = 1.0       # the next tap down waits for confirmation or this long

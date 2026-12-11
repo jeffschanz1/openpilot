@@ -71,6 +71,8 @@ class LiveInputs:
   md_ok: bool = True                 # modelV2, the same
   inputs_clamped: int = 0
   icbm_on: bool = False              # ICBM param on, or selfdrived asking for a button itself
+  dash_t: float | None = None        # card's clock, s: logMonoTime of the carState this cycle read the dash from. None
+                                     # (the route simulator, which has no such stamp): a nominal clock, cycles times 0.05 s
 
 
 @dataclass
@@ -145,6 +147,8 @@ class LiveCore:
     # dash reading
     self._dash_raw = None
     self._dash_same = 0
+    self._dash_chg_t = 0.           # card's clock at the first cycle that read the present dash value (review F3)
+    self._cycles = 0
     self._dash_ref = None           # last settled value that has been classified
     self._retake_d = False
     # driver timers
@@ -382,10 +386,12 @@ class LiveCore:
     age = (t - self.eng_t) if eng else 0.
 
     # ---- the dash, settled, and whose change it was
+    self._cycles += 1
+    card_t = self._cycles * C.DT_PLANNER if li.dash_t is None else float(li.dash_t)
     if dash == self._dash_raw:
       self._dash_same = min(self._dash_same + 1, 1000)
     else:
-      self._dash_raw, self._dash_same = dash, 1
+      self._dash_raw, self._dash_same, self._dash_chg_t = dash, 1, card_t
     settled = self._dash_same >= L.LIVE_DASH_SETTLE_CYCLES and li.cs_ok and dash > 0
     if eng and settled:
       if self.D is None:
@@ -571,8 +577,9 @@ class LiveCore:
       direction = 1 if want > 0 else -1
       interval = interval_up if direction > 0 else L.LIVE_DOWN_INTERVAL_S
       ok = (t - self.last_tap_t) >= max(L.LIVE_REQUEST_MIN_S, interval) - 1e-9
-      # the bridge classifies a dash change BR_DASH_SETTLE_S after it and refuses a request that arrives sooner
-      ok = ok and self._dash_same >= L.LIVE_REQUEST_DASH_STEADY_CYCLES
+      # the bridge classifies a dash change BR_DASH_SETTLE_S after it and refuses a request that arrives sooner. Both
+      # waits are on card's clock (review F3): however the planner's cycles are spaced, this one ends after the bridge's
+      ok = ok and (card_t - self._dash_chg_t) >= L.LIVE_REQUEST_DASH_STEADY_S - 1e-6
       if purpose == TP_TEST:
         ok = ok and (up_ok if direction > 0 else self._test_down_ok(t, li, common_ok, ego, dash))
       else:

@@ -63,6 +63,7 @@ class World:
     self.cs_ok = True
     self.freeze_v = False                 # hold the truck's speed (tests that script the speed themselves)
     self.plan_stall = False               # plannerd publishes nothing
+    self.plan_burst = 0                   # plannerd runs this many extra cycles, one per card step (bunched after a late one)
     self.card_stall_steps = 0             # card skips this many steps (the clock runs on)
     self.counter_skip = 0                 # the wheel counter jumps by this much extra on the next step
     self.wheel_stop = False               # the wheel's button frame stops coming: the counter stands still
@@ -107,7 +108,7 @@ class World:
                     acc_faulted=self.acc_faulted, non_adaptive=self.non_adaptive, sp_enabled=self.cc_enabled,
                     cc_cancel=self.cc_cancel, cc_resume=self.cc_resume, speed_button=speed_btn,
                     cancel_button=self.button == "cancel", cs_ok=self.cs_ok, rs_ok=self.rs_ok, md_ok=self.md_ok,
-                    icbm_on=self.icbm_on)
+                    icbm_on=self.icbm_on, dash_t=self.t)
     out = self.core.update(li)
     if self.controller is not None:
       out = self.controller(self, out)
@@ -146,7 +147,9 @@ class World:
       self.v += max(-1.5 * DT_CARD, min(0.8 * DT_CARD, tgt - self.v))
     if self.lead is not None:
       self.lead.d_rel = max(5., self.lead.d_rel + (self.lead.v_mph * MPH - self.v) * DT_CARD * 0.0)   # range held
-    if self.i % PLAN_EVERY == 0 and not self.plan_stall:
+    if (self.i % PLAN_EVERY == 0 or self.plan_burst > 0) and not self.plan_stall:
+      if self.i % PLAN_EVERY != 0:
+        self.plan_burst -= 1
       self._plan_cycle()
     edge = self.button != self._btn_prev
     self._btn_prev = self.button

@@ -58,6 +58,7 @@ class LiveCapController:
     mono = sm.logMonoTime
     ref = max(int(mono.get(s, 0)) for s in LIVE_SERVICES)
     alive, valid = getattr(sm, 'alive', {}), getattr(sm, 'valid', {})
+    cs_mono = int(mono.get('carState', 0))
 
     def ok(s: str) -> bool:
       return bool(alive.get(s, False) and valid.get(s, False) and (ref - int(mono.get(s, 0))) <= L.LIVE_INPUT_MAX_AGE_S * 1e9)
@@ -68,7 +69,7 @@ class LiveCapController:
       non_adaptive=bool(CS.cruiseState.nonAdaptive), sp_enabled=bool(CC.enabled), cc_cancel=bool(CC.cruiseControl.cancel),
       cc_resume=bool(CC.cruiseControl.resume), speed_button=bool(inp.cruise_button_held or inp.cruise_button_released),
       cancel_button=bool(inp.cancel_pressed), cs_ok=ok('carState'), rs_ok=ok('radarState'), md_ok=ok('modelV2'),
-      inputs_clamped=int(msg.inputsClamped),
+      inputs_clamped=int(msg.inputsClamped), dash_t=(cs_mono * 1e-9 if cs_mono > 0 else None),
       icbm_on=(not bool(self.CP_SP.pcmCruiseSpeed)) or int(icbm.sendButton.raw) != 0)
 
   def _write(self, o, msg) -> None:
