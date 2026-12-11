@@ -98,13 +98,14 @@ def _event(service, mono_ns):
   return e
 
 
-N_CYCLES_FULL = 2500   # 125 s: all four phases of the Scenario below
+N_CYCLES_FULL = 2660   # 133 s: all five phases of the Scenario below
+N_CYCLES_V05 = 2500    # 125 s: phases 1 to 4, the scenario as v0.5 was built and reviewed. Phase 5 only appends to it.
 
 
 class Scenario:
   """Deterministic synthetic Ram drive. Call step(i) to get the message set for cycle i.
 
-  Phase 1, 0 to 20 s (the first 400 cycles, what most tests run; the pre-drive check runs all three phases): a lead that slows and
+  Phase 1, 0 to 20 s (the first 400 cycles, what most tests run; the pre-drive check runs all five phases): a lead that slows and
   pulls away, a gas dab, one "+" tap at 4 s. A short first episode (a cap from 2.0 s in v0.3; with the v0.4 entry
   wait the closing trigger's persistence is met on the same frame at 2.95 s and the coast goes first), the cap hold
   set by the tap and ended by the lead going away, an early coast on lead deceleration, a restore.
@@ -127,7 +128,29 @@ class Scenario:
   at 113.0 s, the blinker rule keeps the cap out for CAP_BLINKER_HOLD_S more (rawConditions bit 7), and the cap starts
   about 116.0 s, with a first target under the restore's, a downward move. From 117.0 s that lead pulls away, 52 to
   66 mph in 4 s, faster than the truck follows: the cap wants a higher target about 3.5 s after its downward move,
-  inside REVERSAL_DWELL_UP_S, and the opening rule lets it go (moveBlockMask bit 7)."""
+  inside REVERSAL_DWELL_UP_S, and the opening rule lets it go (moveBlockMask bit 7).
+  Phase 5, 125 s on (v0.4 review finding 3 and v0.5 review nit 9, the brake): the lead holds 66 mph at 54 m and the
+  cap of phase 4 runs on. The driver brushes the brake three times, each time ending a running cap, and stock ACC
+  comes back about a second later (no button event is modelled for the resume). The three presses differ in which
+  signal the planner sees first, as on the truck. At 126.0 s the brake switch comes one cycle before cruise goes off
+  (the policy's brake gate, exit cause driverBrake). At 128.5 s both come on the same cycle (the exit is cruiseOff and
+  the v0.4 relabel names it driverBrake on that row). At 131.0 s cruise goes off two cycles before the brake switch
+  (the row logs cruiseOff, and the relabel turns it into driverBrake when the brake arrives inside LOG_BRAKE_EXIT_S).
+  The truck's speed is left alone: a brush of the pedal, not a stop. Rows 0 to N_CYCLES_V05 - 1 are not changed by
+  this phase."""
+
+  # phase 5: (brake switch on, brake switch off, cruise off, cruise back on), seconds
+  BRAKES = ((126.0, 126.5, 126.05, 127.5), (128.5, 129.0, 128.5, 130.0), (131.1, 131.5, 131.0, 132.5))
+
+  @classmethod
+  def brake(cls, t):
+    """The brake switch (phase 5)."""
+    return any(b0 - 1e-6 <= t < b1 - 1e-6 for b0, b1, _, _ in cls.BRAKES)
+
+  @classmethod
+  def cruise_on(cls, t):
+    """Stock ACC engaged: always, except for about a second after each brake press of phase 5."""
+    return not any(c0 - 1e-6 <= t < c1 - 1e-6 for _, _, c0, c1 in cls.BRAKES)
 
   def __init__(self, n_cycles=400):
     self.n = n_cycles
@@ -154,6 +177,8 @@ class Scenario:
       return False, 0., 0., 0.
     if t < 117.0:
       return True, 30., 52. * MPH, 0.
+    if t >= 125.0:
+      return True, 54., 66. * MPH, 0.      # phase 5: where the ramp below has got to at 125.0 s, held
     ramp = min(t - 117.0, 4.0)
     return True, 30. + 3. * (t - 117.0), (52. + 14. * ramp / 4.0) * MPH, (1.5 if t < 121.0 else 0.)
 
@@ -243,7 +268,8 @@ class Scenario:
     CS.aEgo = 0.
     CS.vCruise = float(self.v_set * 3.6)
     CS.vCruiseCluster = float(self.v_set * 3.6)
-    CS.cruiseState.enabled = True
+    CS.cruiseState.enabled = self.cruise_on(t)
+    CS.brakePressed = self.brake(t)
     CS.cruiseState.available = True
     CS.cruiseState.speed = float(self.v_set)
     CS.cruiseState.speedCluster = float(self.v_set)

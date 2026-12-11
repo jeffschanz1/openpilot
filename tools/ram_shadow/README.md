@@ -48,7 +48,7 @@ On the device the interpreter with pycapnp is `/usr/local/venv/bin/python3` (wha
     cd /data/openpilot && PYTHONPATH=/data/openpilot /usr/local/venv/bin/python3 tools/ram_shadow/predrive_check.py
 
 Imports the real planner stack on the device, confirms the schema carries `ramShadow`, reports the kill-file
-state, runs the planner through the 2500 synthetic cycles of the safety test's scenario (125 s of driving, a few
+state, runs the planner through the 2660 synthetic cycles of the safety test's scenario (133 s of driving, a few
 seconds to run on a laptop and roughly 20 s on the comma, no CAN) and prints the shadow's `errorCount` (must be 0),
 `computeTimeUs`, state histogram and two coverage lines. With the shadow on it fails unless the run reached trafficCap,
 earlyCoast, restore, a cap started with the 1.0 s entry wait met, both log-only `rawConditions` bits (4 and 5), and

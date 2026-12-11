@@ -243,11 +243,49 @@ def test_shadow_was_actually_active(runs):
   assert rows[i_up]['state'] == 'trafficCap' and rows[i_up]['shadowTargetMph'] > rows[i_up - 1]['shadowTargetMph']
   assert rows[i_up]['closing'] <= -C.OPEN_CLOSING_MS and not (rows[i_up]['moveBlockMask'] & T.MB_REVERSAL)
   assert all(rows[i]['shadowTargetMph'] == rows[i_cap]['shadowTargetMph'] for i in range(i_cap, i_up))
-  # the other v0.4 log fields moved: offsets were thrown away and counted, the brake relabel has nothing to do here
-  assert rows[-1]['offsetDiscardCount'] >= 3 and 'driverBrake' not in {r['lastExitCause'] for r in rows}
+  # the other v0.4 log fields moved: offsets were thrown away and counted, the brake relabel has nothing to do in
+  # phases 1 to 4 (the same rows this line covered before phase 5 was appended)
+  i_p5 = H.N_CYCLES_V05
+  assert rows[-1]['offsetDiscardCount'] >= 3 and 'driverBrake' not in {r['lastExitCause'] for r in rows[:i_p5]}
+  # phase 5, the brake (v0.4 review finding 3, v0.5 review nit 9). The logged brake switch and cruise state are the
+  # scenario's, row for row. Each of the three presses ends a running cap: the rows are disabled with no tap wanted
+  # until stock ACC is back, one offset is thrown away and counted, and the cap restarts on the first engaged row
+  # (its entry wait kept counting while ACC was off).
+  assert [i for i, r in enumerate(rows) if r['brakePressed']] == [i for i in range(len(rows)) if H.Scenario.brake(i * H.DT)]
+  assert [i for i, r in enumerate(rows) if not r['cruiseEnabled']] == [i for i in range(len(rows)) if not H.Scenario.cruise_on(i * H.DT)]
+  assert len(H.Scenario.BRAKES) == 3 and sum(1 for r in rows if r['brakePressed']) >= 25
+  seen = []
+  for b0, _, c0, c1 in H.Scenario.BRAKES:
+    i_b, i_c, i_on = (int(round(t / H.DT)) for t in (b0, c0, c1))
+    i_exit = min(i_b, i_c)
+    assert i_exit >= i_p5 and i_on + 5 < len(rows)
+    assert rows[i_exit - 1]['state'] == 'trafficCap' and rows[i_exit - 1]['cruiseEnabled'] and not rows[i_exit - 1]['brakePressed']
+    assert rows[i_exit]['offsetDiscardCount'] == rows[i_exit - 1]['offsetDiscardCount'] + 1
+    for r in rows[i_exit:i_on]:
+      assert r['state'] == 'disabled' and r['reason'] in ('brakePressed', 'cruiseOff')
+      assert r['lastExitState'] == 'trafficCap' and r['intendedPress'] == 'none' and r['plannedTaps'] == 0
+    assert i_on in entries and rows[i_on]['episodeId'] == rows[i_exit - 1]['episodeId'] + 1
+    if i_b < i_c:
+      # the brake switch first, cruise still on: the policy's own brake gate, and the exit is a brake exit at once
+      assert rows[i_b]['reason'] == 'brakePressed' and rows[i_b]['cruiseEnabled'] and rows[i_b]['lastExitCause'] == 'driverBrake'
+      assert all(r['reason'] == 'cruiseOff' for r in rows[i_c:i_on])
+      seen.append('brakeGate')
+    elif i_b == i_c:
+      # both on one cycle: the cruise-off gate is first, so the exit is cruiseOff, relabelled on the same row
+      assert rows[i_b]['reason'] == 'cruiseOff' and rows[i_b]['brakePressed'] and rows[i_b]['lastExitCause'] == 'driverBrake'
+      seen.append('relabelSameRow')
+    else:
+      # cruise off first: the rows before the brake log cruiseOff, and the brake inside LOG_BRAKE_EXIT_S renames it
+      assert 0 < (i_b - i_c) * H.DT <= C.LOG_BRAKE_EXIT_S
+      assert all(r['reason'] == 'cruiseOff' and r['lastExitCause'] == 'cruiseOff' and not r['brakePressed'] for r in rows[i_c:i_b])
+      assert rows[i_b]['reason'] == 'cruiseOff' and rows[i_b]['lastExitCause'] == 'driverBrake'
+      seen.append('relabelLater')
+    assert all(r['lastExitCause'] == 'driverBrake' for r in rows[max(i_b, i_c):i_on + 5])
+  assert seen == ['brakeGate', 'relabelSameRow', 'relabelLater'], seen
   # the cap's exits and the coast's exits that were reached, as logged
   causes = {r['lastExitCause'] for r in rows}
   assert {'capToCoast', 'driverButton', 'driverGas', 'coastTriggerGoneToRestore', 'coastTriggerGoneToCap', 'restoreToCap'} <= causes, causes
+  assert {'driverBrake', 'cruiseOff'} <= causes, causes   # phase 5
 
 
 def test_param_off_disables(runs):
