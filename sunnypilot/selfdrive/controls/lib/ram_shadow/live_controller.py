@@ -17,10 +17,12 @@ Design rules restated where the code depends on them:
     2.0 s up) is a missed tap. Two in a row are a hard latch.
   - A change nobody asked for never moves D. It stops the taps for the engagement (5).
   - No failure path sends a corrective tap (10).
+  - A truck speed that is not a finite number is carState not valid: no tap in that cycle, nothing raised (4.2).
 """
 import copy
+import math
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import constants as C
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import live_constants as L
@@ -310,6 +312,15 @@ class LiveCore:
   def update(self, li: LiveInputs) -> LiveOutput:
     out = LiveOutput(armed=bool(li.armed), word=self.word, session_id=self.session_id, dash=li.dash)
     b = li.base
+    speed_ok = math.isfinite(b.v_ego)
+    if not speed_ok:
+      # Review N9. The core refuses such a speed itself (it raised on it; only shadow.py's sanitizer and the hook's
+      # catch-all stood in front). Read as carState not valid, the row both envelopes share: no dash change is
+      # classified and no tap of either kind is asked for in this cycle. The speed is taken as 0 for the rest of the
+      # cycle, which ends the speed band, so a cap also waits LIVE_BAND_ENTER_S again once the speed is back.
+      b = copy.copy(b)
+      b.v_ego = 0.
+      li = replace(li, base=b, cs_ok=False)
     t = li.t
     gap = C.DT_PLANNER if self._t_prev is None else (t - self._t_prev)
     self._t_prev = t
@@ -619,6 +630,8 @@ class LiveCore:
       want = 0
 
     requested = False
+    if not speed_ok:
+      want = 0                        # review N9, said twice: no request in a cycle whose speed is not a number
     if want != 0 and not waiting and not bad_cycle:
       direction = 1 if want > 0 else -1
       interval = interval_up if direction > 0 else L.LIVE_DOWN_INTERVAL_S

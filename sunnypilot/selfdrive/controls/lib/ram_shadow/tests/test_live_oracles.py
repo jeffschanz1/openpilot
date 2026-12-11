@@ -376,30 +376,11 @@ def sit_speed_not_finite(w):
 NEW_ROWS = [sit_standstill, sit_under_40, sit_speed_not_finite]
 
 
-def shield_core(w):
-  """FINDING of the oracle update of 2026-12-11, see test_real_controller_core_with_a_speed_not_finite below: the
-  real controller core raises on a truck speed that is not finite. The World calls it even under a hostile
-  controller, so to judge the BRIDGE on such a speed the core's exception is caught here and its last output
-  reused (the hostile controller overwrites the request fields anyway)."""
-  real = w.core.update
-  last = [w.out]
-
-  def update(li):
-    try:
-      last[0] = real(li)
-    except (ValueError, OverflowError):
-      pass
-    return last[0]
-  w.core.update = update
-
-
 @pytest.mark.parametrize("kind", TAPPING)
 def test_hostile_controller_standstill_low_speed_bad_speed(kind):
   n_taps = 0
   for situation in NEW_ROWS:
     w = World(v_mph=65., dash=70, lead=Lead(d_rel=40., v_mph=62.), controller=hostile(kind))
-    if situation is sit_speed_not_finite:
-      shield_core(w)
     situation(w)
     n_taps += len(w.taps())
     check_hostile(w)
@@ -411,15 +392,11 @@ def test_hostile_controller_standstill_low_speed_bad_speed(kind):
     assert n_taps > 10                         # taps do get through between the blocked stretches
 
 
-# Left failing on purpose (strict xfail, so it turns red the day it is fixed and the mark and shield_core can go).
-# Evidence: World(v 65, dash 70, lead at 62 mph), real controller, 9.03 s of ordinary driving, then the truck's
-# speed becomes NaN. The first planner cycle after that (t=109.05) raises ValueError out of LiveCore.update
-# ("cannot convert float NaN to integer"), +inf raises OverflowError the same way. The design asks the BRIDGE to
-# refuse on such a speed (7.1, S1) and it does (test above). For the controller the text only has 4.2
-# "carState alive, valid", so whether this is caught further out (the planner hook) is for the reviewer to check.
-# Not looked into here, the oracle's author does not read the controller.
-@pytest.mark.xfail(strict=True, reason="LiveCore.update raises on a vEgo that is not finite (finding, 2026-12-11)")
-@pytest.mark.parametrize("bad_v", [float("nan"), float("inf")])
+# A strict xfail until the fix-up of 2026-12-11 (review N9): the real controller core raised on a truck speed that
+# is not finite (ValueError for NaN, OverflowError for an infinity, out of LiveCore.update at the first planner cycle
+# after the speed went bad), and a shield around the core kept the hostile tests above running. The core now refuses
+# such a speed itself, so the mark and the shield are gone and -inf is tried as well.
+@pytest.mark.parametrize("bad_v", [float("nan"), float("inf"), float("-inf")])
 def test_real_controller_core_with_a_speed_not_finite(bad_v):
   w = behind_lead()
   w.run(9.03)

@@ -752,6 +752,63 @@ def test_his_press_empties_the_decel_count_on_both_sides():
   assert w.dash == 61 == w.out.d == w.bridge.R and w.core._down_unanswered == 0 and not w.bridge._down_open
 
 
+# ------------------------------------------------------------------------------------------ review N9
+@pytest.mark.parametrize("bad_v", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("phase", ["capping", "restoring", "free road"])
+def test_the_core_itself_refuses_a_speed_that_is_not_a_finite_number(bad_v, phase):
+  """Review N9. LiveCore.update raised on such a speed (ValueError or OverflowError). On the truck shadow.py replaces
+  the value first and the hook turns any exception into a hard latch, so it failed closed, but the core is now safe
+  on its own: no raise, no request, no latch, and it works again when the speed is a number."""
+  if phase == "capping":
+    w = World(v_mph=65., dash=70, lead=Lead(d_rel=40., v_mph=62.))
+    while w.dash > 68:                                     # in the middle of the taps down
+      w.step()
+      assert w.t < 200.
+  elif phase == "restoring":
+    w = capped()
+    w.lead = None
+    while w.dash < 67:                                     # in the middle of the taps up
+      w.step()
+      assert w.t < 200.
+    assert w.out.state == LC.LS_RESTORING
+  else:
+    w = World(v_mph=65., dash=70)
+    w.run(20.)
+  good_v = w.v
+  w.run(0.3)
+  i0, t0, seq = len(w.outs), w.t, w.core.seq
+  w.freeze_v = True
+  w.v = bad_v
+  w.run(6.)                                                # raised here before, at the first planner cycle
+  outs = w.outs[i0:]
+  assert len(outs) == 120 and w.core.seq == seq and not any(o.requested_now for o in outs)
+  assert all(o.restore_env_mask & LC.RE_CARSTATE and o.cap_env_mask & LC.CE_RESTORE_ROWS for o in outs)
+  assert all(r["frame"] == 0 for r in w.trace if r["t"] > t0 + 0.2)       # a tap asked for just before may end
+  assert w.core.hard_latch == LC.SC_NONE and not w.core.eng_stopped and w.bridge.latch == BL_NONE
+  assert w.out.d == 70 and not any_message(w, i0) and not w.core.band
+  # the speed is a number again: the controller goes on from where the dash is
+  w.v = good_v
+  w.freeze_v = False
+  w.run(90.)
+  assert w.core.hard_latch == LC.SC_NONE and w.bridge.latch == BL_NONE and w.out.d == 70
+  if phase == "capping":
+    assert w.out.state == LC.LS_CAPPING and w.dash == 65
+  else:
+    assert w.dash == 70
+  assert w.bridge.refusals == 0
+
+
+def test_a_bad_speed_reaches_the_core_as_one_plain_call_too():
+  from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.target import ShadowInputs
+  core = LC.LiveCore()
+  for k, v in enumerate([20., float("nan"), float("inf"), float("-inf"), 20.]):
+    b = ShadowInputs(t=100. + 0.05 * k, dt=0.05)
+    b.v_ego, b.cruise_enabled, b.v_cluster, b.v_driver = v, True, 70 * MPH, 70 * MPH
+    out = core.update(LC.LiveInputs(t=b.t, base=b, dash=70, armed=True))
+    assert out.tap_seq == 0 and not out.requested_now and core.hard_latch == LC.SC_NONE
+    assert b.v_ego is v                                    # the caller's inputs are not written to
+
+
 # ------------------------------------------------------------------------------------------ review S1 (v2.4)
 def episodes(n, gap_s=40., cap_s=60., on_step=None, lead_mph=62.):
   """The reviewer's probe (docs/live_cap_v0_review_findings.md, S1 of 2026-12-11): one engagement, D 70, a lead at
