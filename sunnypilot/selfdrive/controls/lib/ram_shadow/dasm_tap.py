@@ -21,7 +21,8 @@ What this module can and cannot do:
     of one message are looked at. Nothing it holds grows.
   - It switches itself off for the drive after DASM_ERROR_LIMIT faults, when the median of its own cost over
     DASM_BUDGET_WINDOW calls is above DASM_BUDGET_MEDIAN_US, or after DASM_SLOW_LIMIT calls slower than
-    DASM_SLOW_POLL_US. The state says which, and once off it does no work at all.
+    DASM_SLOW_POLL_US. The state says which, and once off it does no work at all and nothing switches it on again:
+    the controller keeps this one object for the life of the process, across a kill-file toggle too (review N3).
 
 Cost. A `can` message on this truck is about 60 frames and 1.5 kB, and five arrive per planner cycle. A message is
 decoded only if its raw bytes hold one of the two frames' headers: the address as a little-endian 32-bit word at

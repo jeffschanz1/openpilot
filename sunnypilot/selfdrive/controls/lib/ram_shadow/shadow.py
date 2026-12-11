@@ -231,9 +231,10 @@ class RamShadowController:
     # cycle (review N2: the reader slot is taken at process start, see dasm_tap._real_asked), and only if the shadow
     # is on at that moment: never on another car, never with the kill file present. A process that starts with the
     # kill file present has no tap for its whole life, also when the file is removed later (the dasm fields then stay
-    # 0, state off, until plannerd starts again). The tap is dropped when the shadow is switched off, and given up
-    # for the drive after DASM_ERROR_LIMIT faults in the guarded call below. dasm=False: no tap at all (offline
-    # replay). An object: that tap (tests).
+    # 0, state off, until plannerd starts again). While the shadow is switched off the tap is not polled; it is kept,
+    # with whatever state it had, for a later switch-on (review N3). It is given up for the life of the process after
+    # DASM_ERROR_LIMIT faults in the guarded call below. dasm=False: no tap at all (offline replay). An object: that
+    # tap (tests).
     self._dasm = None if (dasm is None or dasm is False) else dasm
     self._dasm_wanted = dasm is not False and dasm_tap is not None
     self._dasm_faults = 0
@@ -282,7 +283,9 @@ class RamShadowController:
       self._held_cycles[k] = 0
     self._cluster_units_prev = None
     self._t_prev = None
-    self._dasm = None   # the tap's socket is let go with it. A later switch-on opens no new one (review N2)
+    # The DASM tap is KEPT (review N3): it is not polled while the shadow is off, and a later switch-on goes on with
+    # the same tap in the state it was in. A tap that had switched itself off, or that the guard below gave up
+    # (_dasm_dead), stays off for the life of the process whatever the kill file does, and no new socket is opened.
 
   def _buttons(self, sm, inp: ShadowInputs, msg) -> None:
     ss_sp = sm['selfdriveStateSP']

@@ -98,7 +98,8 @@ bit 4 the distance setting, bit 5 target present), the age of each frame, and `d
 any of it: the shadow decides exactly as v0.5. `dasmTapState` says what the tap is doing: 1 running, 2 no socket,
 3 a fault (after three, off for the drive), 4 switched off because its own cost went over budget (median above 2 ms
 per planner cycle over 10 s, or three single calls over 10 ms), 0 off with the shadow. `dasmTapUs` is its cost on
-every row. The kill file switches the tap off with the rest. The subscriber is opened once, when plannerd starts,
+every row. The kill file switches the tap off with the rest, and removing it brings back the same tap in the state
+it had: a tap that had switched itself off (3 or 4) stays off until plannerd starts again. The subscriber is opened once, when plannerd starts,
 and never again in that process: msgq has 15 reader slots per queue, none is ever given back, and a 16th subscriber
 evicts all the others. So a plannerd that starts with the kill file present has no tap until it starts again, also
 if the file is removed in between. The pre-drive check runs the tap over a synthetic `can`

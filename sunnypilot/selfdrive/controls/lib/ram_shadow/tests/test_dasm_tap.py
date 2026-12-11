@@ -527,18 +527,34 @@ DASM_FIELDS = ("dasmRangeM", "dasmTargetKph", "dasmFlags", "dasmRangeAgeMs", "da
                "dasmTapEvents", "dasmTapDropped", "dasmTapUs", "dasmNeededDecel")
 
 
-def test_the_kill_file_drops_the_tap_and_another_car_never_has_one():
-  planner, rows = drive(60)
+def kill_toggle(planner, off_cycles=3, start=100):
+  """The kill file appears, the shadow runs off_cycles cycles switched off, the file goes. Returns the off rows."""
   rs = planner.ram_shadow
-  assert rs._dasm is not None and rows[-1]["dasmTapState"] == D.TS_RUNNING
   try:
     with open(KILL_FILE, "wb") as f:
       f.write(b"")
     rs._read_params(force=True)
-    off_rows = drive_more(planner, 3)
+    off_rows = drive_more(planner, off_cycles, start=start)
   finally:
     os.remove(KILL_FILE)
-  assert rs._dasm is None and all(not r["enabled"] and not any(r[f] for f in DASM_FIELDS) for r in off_rows)
+  rs._read_params(force=True)
+  return off_rows
+
+
+def test_the_kill_file_stops_the_tap_and_another_car_never_has_one():
+  planner, rows = drive(60)
+  rs = planner.ram_shadow
+  tap = rs._dasm
+  assert tap is not None and rows[-1]["dasmTapState"] == D.TS_RUNNING
+  calls = []
+  receive = tap._sock.receive
+  tap._sock.receive = lambda **kw: (calls.append(1), receive(**kw))[1]
+  off_rows = kill_toggle(planner)
+  # switched off: not one receive, every field 0. The tap itself is kept (review N3)
+  assert calls == [] and rs._dasm is tap
+  assert all(not r["enabled"] and not any(r[f] for f in DASM_FIELDS) for r in off_rows)
+  on_rows = drive_more(planner, 5, start=103)
+  assert calls and rs._dasm is tap and all(r["enabled"] and r["dasmTapState"] == D.TS_RUNNING for r in on_rows)
   # another car: the controller never gets as far as the tap
   planner = LongitudinalPlanner(H.make_cp("TOYOTA_COROLLA_TSS2"), H.make_cp_sp())
   assert planner.ram_shadow is not None and not planner.ram_shadow.platform_ok
@@ -563,7 +579,7 @@ def test_the_subscriber_is_opened_when_the_controller_is_built_and_never_in_a_cy
     os.remove(KILL_FILE)
   rs._read_params(force=True)
   rows = drive_more(planner, 20, start=123)
-  assert len(seen) == 1 and all(r["enabled"] for r in rows)
+  assert len(seen) == 1 and all(r["enabled"] and r["dasmTapState"] == D.TS_RUNNING for r in rows)
   second = LongitudinalPlanner(H.make_cp(), H.make_cp_sp())
   drive_more(second, 5)
   assert len(seen) == 1 and second.ram_shadow._dasm.sample.state == D.TS_NO_SOCKET
@@ -628,6 +644,49 @@ def drive_more(planner, n, start=100):
     with log.Event.from_bytes(dict(pm.sent)['longitudinalPlanSP']) as ev:
       rows.append(ev.longitudinalPlanSP.ramShadow.to_dict())
   return rows
+
+
+@pytest.mark.parametrize("how", ["errors", "budget", "slow", "no socket", "given up by the guard"])
+def test_a_tap_that_is_off_stays_off_across_a_kill_file_toggle(how, monkeypatch):
+  """Review N3: off for the life of the process. The toggle built a new tap before, with a new socket."""
+  seen = count_opens(monkeypatch)
+  planner, rows = drive(30)
+  rs = planner.ram_shadow
+  tap = rs._dasm
+  if how == "errors":
+    tap.errors = C.DASM_ERROR_LIMIT - 1
+    def bad_receive(**kw):
+      raise OSError("injected socket fault")
+    tap._sock.receive = bad_receive
+    want = D.TS_ERRORS
+  elif how == "budget":
+    tap._disable(D.TS_OVER_BUDGET)
+    want = D.TS_OVER_BUDGET
+  elif how == "slow":
+    tap.slow = C.DASM_SLOW_LIMIT - 1
+    ticks = iter([0, (C.DASM_SLOW_POLL_US + 1) * 1000])
+    tap._perf = lambda: next(ticks, 0)
+    want = D.TS_OVER_BUDGET
+  elif how == "no socket":
+    tap._disable(D.TS_NO_SOCKET)
+    want = D.TS_NO_SOCKET
+  else:
+    def boom():
+      raise RuntimeError("injected tap fault")
+    tap.poll = boom
+    want = D.TS_ERRORS
+  rows = drive_more(planner, 5, start=30)
+  assert rows[-1]["dasmTapState"] == want, rows[-1]["dasmTapState"]
+  for k in range(3):                                # three toggles: never a new tap, never a new socket, never running
+    kill_toggle(planner, start=40 + 10 * k)
+    rows = drive_more(planner, 5, start=45 + 10 * k)
+    assert all(r["enabled"] and r["dasmTapState"] == want for r in rows), [r["dasmTapState"] for r in rows]
+    assert not any(r[f] for r in rows for f in ("dasmRangeM", "dasmTargetKph", "dasmFlags", "dasmTapEvents", "dasmNeededDecel"))
+  assert len(seen) == 1                             # the one ask when the controller was built
+  if how == "given up by the guard":
+    assert rs._dasm is None and rs._dasm_dead
+  else:
+    assert rs._dasm is tap and tap._sock is None
 
 
 def test_no_tap_at_all_leaves_every_field_at_zero():
