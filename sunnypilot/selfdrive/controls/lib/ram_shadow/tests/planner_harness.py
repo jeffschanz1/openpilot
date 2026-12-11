@@ -123,7 +123,7 @@ class Scenario:
   from 101.5 s the range falls from 45 m to 20 m in 1.5 s behind a slower car, the truck's own lane change. The
   range-collapse condition is present and held back (rawConditions bit 6), so no coast starts, where the same
   collapse at 52 s without a blinker started one. From 110.0 to 112.0 s there is no lead (the cap ends, a restore
-  begins), the blinker is on from 111.0 to 113.0 s, and at 112.0 s a slower lead is back: the cap entry wait is met
+  begins), the blinker (the right one this time, the first window was the left) is on from 111.0 to 113.0 s, and at 112.0 s a slower lead is back: the cap entry wait is met
   at 113.0 s, the blinker rule keeps the cap out for CAP_BLINKER_HOLD_S more (rawConditions bit 7), and the cap starts
   about 116.0 s, with a first target under the restore's, a downward move. From 117.0 s that lead pulls away, 52 to
   66 mph in 4 s, faster than the truck follows: the cap wants a higher target about 3.5 s after its downward move,
@@ -135,9 +135,11 @@ class Scenario:
     self.v_ego = 60 * MPH
     self.toggle = 0
 
+  T_RIGHT_BLINKER = 110.0   # a blinker before this time is the left one, after it the right one
+
   @staticmethod
   def blinker(t):
-    """The truck's own blinker (phase 4)."""
+    """The truck's own blinker (phase 4), left or right."""
     return 101.0 <= t < 103.5 or 111.0 <= t < 113.0
 
   @staticmethod
@@ -246,7 +248,11 @@ class Scenario:
     CS.cruiseState.speed = float(self.v_set)
     CS.cruiseState.speedCluster = float(self.v_set)
     CS.gasPressed = gas
-    CS.leftBlinker = self.blinker(t)
+    # the first blinker window is the left blinker, the second the right one (v0.5 review nit 5): the shadow reads
+    # "left or right", so both halves of that read see a true value inside the byte-identity proof
+    blinker = self.blinker(t)
+    CS.leftBlinker = blinker and t < self.T_RIGHT_BLINKER
+    CS.rightBlinker = blinker and t >= self.T_RIGHT_BLINKER
     CS.gearShifter = "drive"
     CS.steeringAngleDeg = 2.0
     be = CS.init('buttonEvents', len(button_events))
