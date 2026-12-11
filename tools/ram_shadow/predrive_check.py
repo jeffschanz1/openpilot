@@ -56,6 +56,56 @@ def coverage_failures(states, speed_drop_rows, tight_gap_rows, cap_entries_after
   return out
 
 
+def live_cap_section(planner) -> list:
+  """Live traffic cap (docs/live_cap_design.md sections 13 item 13 and 14). Prints what the next start would arm, and
+  runs the real controller core, bridge core and frame gate in memory against the small world of tests/live_sim.py
+  (a cap behind a slower lead, then the restore): frame counts, the longest press, and the bridge's step time on this
+  machine. Nothing is published and nothing can reach the car from here. Returns the failures."""
+  failures = []
+  try:
+    from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import live_constants as L
+    from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.live_arming import read_arm_word
+    from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.tests.live_sim import World, Lead
+    word = read_arm_word(L.ARM_FILE)
+    name = {v: k for k, v in L.ARM_WORDS.items()}.get(word, "none")
+    live = getattr(planner.ram_shadow, "live", None) if planner.ram_shadow is not None else None
+    print(f"live cap: arming file {L.ARM_FILE} word={name} -> the next start of plannerd and card is "
+          f"{'ARMED (' + name + ')' if word else 'DISARMED'}; this check's planner ran {'armed' if live is not None else 'disarmed'}")
+    w = World(v_mph=62., dash=70, lead=Lead(40., 60.))
+    step_us = []
+    real_step = w.bridge.step
+
+    def timed(s):
+      t = time.perf_counter()
+      r = real_step(s)
+      step_us.append((time.perf_counter() - t) * 1e6)
+      return r
+
+    w.bridge.step = timed
+    w.run(30.)
+    w.lead = None
+    w.run(40.)
+    taps = w.taps()
+    worst_n = max((n for _, _, n, _ in taps), default=0)
+    worst_ms = max(((t1 - t0) * 1000. for t0, _, _, t1 in taps), default=0.)
+    print(f"live cap harness: taps={len(taps)} frames={len(w.frames)} longest press {worst_n} frames, {worst_ms:.0f} ms "
+          f"(limits {L.BR_FRAMES_PER_TAP}, {L.BR_TAP_MAX_S * 1000:.0f}); requests={w.core.n_req} confirmed={w.core.n_conf} "
+          f"missed={w.core.n_miss} bridge refusals={w.bridge.refusals} latch={w.bridge.latch} gate removed={w.bridge.gate.removed_frames}")
+    print(f"live cap bridge step us median={statistics.median(step_us):.0f} max={max(step_us):.0f} over {len(step_us)} steps "
+          f"(card runs one every 10000)")
+    if not taps or w.dash != 70:
+      failures.append("live cap harness: the cap and restore scenario did not run to the end")
+    if worst_n > L.BR_FRAMES_PER_TAP or worst_ms > L.BR_TAP_MAX_S * 1000. + 1e-6:
+      failures.append(f"live cap harness: a press of {worst_n} frames, {worst_ms:.0f} ms")
+    if w.bridge.refusals or w.bridge.latch or w.bridge.gate.latched or w.core.hard_latch or w.core.n_miss:
+      failures.append("live cap harness: a refusal, a latch or a missed tap in the clean scenario")
+    if max(step_us) > 2000.:
+      failures.append(f"live cap bridge step max {max(step_us):.0f} us is too slow for card's 10 ms step")
+  except Exception as e:
+    failures.append(f"live cap section raised {type(e).__name__}: {e}")
+  return failures
+
+
 def main() -> int:
   failures = []
   t0 = time.perf_counter()
@@ -153,6 +203,8 @@ def main() -> int:
     print("shadow is switched off (kill file or param): coverage of the scenario not judged")
   if max(compute) > 20000:
     failures.append(f"shadow compute max {max(compute)} us is too close to the 50 ms planner budget")
+
+  failures.extend(live_cap_section(planner))
 
   print(f"done in {time.perf_counter() - t0:.1f} s")
   if failures:

@@ -21,6 +21,26 @@ every planner cycle (20 Hz in rlog, 2 Hz in qlog). It sends nothing to the truck
 Code: `sunnypilot/selfdrive/controls/lib/ram_shadow/` (constants, target policy, virtual tap scheduler,
 controller). Design and provenance of every constant: `constants.py`.
 
+## Live traffic cap (branch `ram-live-cap-v0`, stage 0, DISARMED unless armed)
+
+This branch also carries the first live step of `docs/live_cap_design.md` (in the project folder, not in this repo): single
+accel and decel button taps that hold the set speed a few mph above slower traffic at highway speed and take it back to the
+driver's number. It is a laptop build. It has not been reviewed, pushed, installed or driven, and nothing may arm it on the
+truck before the review of hard rule 3 and Jeff's go-ahead for each stage of the design's section 14.
+
+- Disarmed is the default and needs nothing: with no file `/data/ram_live_cap_armed` when plannerd and card start, no live
+  object is built in either process, card's control step and the planner's outputs are what `ram-shadow-v0.5` publishes
+  (`test_no_actuation_change.py`, `test_live_card.py`), and every `live*` field of the log reads 0.
+- Arming is that file with one word, read once by each process when it starts: `test` (the scripted eight-tap test only),
+  `once` (the cap, this drive; card removes the file after 60 s and the drive stays armed), `keep` (until the file is removed,
+  which disarms within 3 s). The code never creates the file. The kill file below switches everything off, live cap included.
+- Code: `live_constants.py` (every number), `live_arming.py`, `live_policy.py` and `live_controller.py` (plannerd: the request),
+  `live_hook.py` (its glue in `shadow.py`), `live_bridge.py` and `live_frame_gate.py` (card: the bridge's own limits and the
+  frame gate). Outside this package: the hook in `selfdrive/car/card.py`, eight lines in `longitudinal_planner.py` and one
+  alert in `sunnypilot/selfdrive/selfdrived/events.py` ("Traffic cap off").
+- Log: `liveArmed`, `liveState`, `liveDMph`, `liveTMph`, `liveTapSeq` and the other `live*` columns of the CSV (comments in
+  `cereal/custom.capnp`); the bridge's own state is `carStateSP.ramLiveCapBridge`, written only when card was armed.
+
 ## Turning it off and on: the kill file
 
 The switch is the presence of `/data/ram_shadow_disabled`. It is checked every 3 s by the planner; while it

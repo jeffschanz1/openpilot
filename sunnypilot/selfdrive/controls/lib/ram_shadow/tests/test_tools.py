@@ -270,6 +270,13 @@ def test_predrive_check_reaches_every_path_and_reports_it(capsys):
   cov5 = next(line for line in out.splitlines() if line.startswith("coverage v0.5:"))
   nums5 = [int(x) for x in __import__("re").findall(r" (\d+)(?:,|$)", cov5)]
   assert len(nums5) == len(P.V05_PATHS) and all(n > 0 for n in nums5), cov5   # every v0.5 path was reached
+  # the live cap section: what the next start would arm (nothing, on a machine with no arming file), and the armed
+  # harness in memory with its frame counts, longest press and bridge step time
+  arm = next(line for line in out.splitlines() if line.startswith("live cap: arming file"))
+  assert "word=none" in arm and "DISARMED" in arm and "ran disarmed" in arm, arm
+  har = next(line for line in out.splitlines() if line.startswith("live cap harness:"))
+  assert "taps=14 frames=70 longest press 5 frames, 80 ms" in har and "bridge refusals=0 latch=0 gate removed=0" in har, har
+  assert any(line.startswith("live cap bridge step us median=") for line in out.splitlines())
 
   # the judgement itself: everything reached is clean, each missing item is named
   full = {'trafficCap': 5, 'earlyCoast': 5, 'restore': 5, 'idle': 5}
