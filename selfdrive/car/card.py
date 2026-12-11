@@ -24,6 +24,12 @@ from openpilot.selfdrive.car.helpers import convert_carControlSP, convert_to_cap
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_car_specific_params
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
 
+# Ram live traffic cap tap bridge (docs/live_cap_design.md section 3). Imported defensively: without it card is stock.
+try:
+  from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.live_bridge import make_tap_bridge
+except Exception:
+  make_tap_bridge = None
+
 REPLAY = "REPLAY" in os.environ
 
 EventName = log.OnroadEvent.EventName
@@ -182,6 +188,10 @@ class Car:
     self.is_metric = self.params.get_bool("IsMetric")
     self.experimental_mode = self.params.get_bool("ExperimentalMode")
 
+    # Ram live traffic cap: None unless the arming file armed it when card started (make_tap_bridge never raises).
+    # With None every line below that mentions ram_tap_bridge is skipped.
+    self.ram_tap_bridge = make_tap_bridge(self.CP, self.CP_SP) if make_tap_bridge is not None else None
+
     # card is driven by can recv, expected at 100Hz
     self.rk = Ratekeeper(100, print_delay_threshold=None)
 
@@ -261,6 +271,9 @@ class Car:
       cp_sp_send.carParamsSP = self.CP_SP_capnp
       self.pm.send('carParamsSP', cp_sp_send)
 
+    if self.ram_tap_bridge is not None:
+      self.ram_tap_bridge.fill_log(CS_SP)  # armed only, log only, never raises
+
     cs_sp_send = messaging.new_message('carStateSP')
     cs_sp_send.valid = CS.canValid
     cs_sp_send.carStateSP = CS_SP
@@ -279,7 +292,24 @@ class Car:
     if self.sm.all_alive(['carControl']):
       # send car controls over can
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
-      self.last_actuators_output, can_sends = self.CI.apply(CC, convert_carControlSP(CC_SP), now_nanos)
+      CC_SP_car = convert_carControlSP(CC_SP)
+      # Ram live traffic cap, first half: one accel or decel tap may be asked of the stock sender for this step.
+      # Any exception switches the hook off for the rest of the drive, before CI.apply.
+      bridge = self.ram_tap_bridge
+      if bridge is not None and bridge.alive:
+        try:
+          button = bridge.before_apply(CS, CC, CC_SP_car, self.sm, self.CI, now_nanos, self.is_metric)
+          if button is not None:
+            CC_SP_car.intelligentCruiseButtonManagement.sendButton = button
+        except Exception:
+          bridge.alive = False
+      self.last_actuators_output, can_sends = self.CI.apply(CC, CC_SP_car, now_nanos)
+      # second half: the frame gate, the identity on every frame that is not an accel or decel button frame
+      if bridge is not None and bridge.alive:
+        try:
+          can_sends = bridge.after_apply(can_sends)
+        except Exception:
+          bridge.alive = False
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 
       self.CC_prev = CC
@@ -306,6 +336,9 @@ class Car:
       # sunnypilot
       self.dynamic_experimental_control = self.params.get_bool("DynamicExperimentalControl")
       self.v_cruise_helper.read_custom_set_speed_params()
+
+      if self.ram_tap_bridge is not None:
+        self.ram_tap_bridge.params_tick()  # arming file housekeeping, never raises
 
       time.sleep(0.1)
 
