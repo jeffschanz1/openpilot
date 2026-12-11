@@ -95,7 +95,11 @@ def f32(v, lo: float = -F32_MAX, hi: float = F32_MAX) -> float:
 SPEED = (-10., 150.)      # m/s
 REL_SPEED = (-60., 60.)   # m/s, lead minus ego (v0.5). v0.1 to v0.4 put vRel through SPEED, so a closing speed above 10 m/s read
                           # exactly -10 in the policy input and in the log and was counted in inputsClamped: 38 engaged frames
-                          # in 92 routes, none of which could change a decision (every threshold on closing is 2.5 m/s or less)
+                          # in 92 routes. The wider range changed no decision on those 92 routes (replayed cycle for cycle),
+                          # but it can change one: the value feeds the 0.5 s closing filter, and a larger input takes the
+                          # filter over a threshold sooner and holds it there longer. In a fast approach the closing
+                          # condition can now come a cycle or two earlier and a closing coast can run up to about half a
+                          # second longer (v0.5 review finding 2: truck at 30 m/s, lead at 55 m, vRel -18 m/s for 1 s)
 ACCEL = (-50., 50.)       # m/s2
 DIST = (-10., 1000.)      # m
 PROB = (0., 1.)
