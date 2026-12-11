@@ -541,3 +541,30 @@ def test_an_accel_tap_that_lands_late_inside_its_window_costs_nothing():
   w.run(120.)
   assert w.dash == 70 and w.out.state == LC.LS_WAITING and w.core._up_unanswered == 0
   assert w.bridge.refusals == 0 and w.core.n_miss == 0 and not any_message(w)
+
+
+# ------------------------------------------------------------------------------------------ review S3
+def test_the_controller_asks_for_no_tap_up_at_low_speed_or_standstill():
+  """The bridge refuses an accel tap under 40 mph or at a standstill. The controller holds the same row at 42 mph, so
+  it never asks for one. The dash waits low while the truck is slow (the truck is far under the dash, which
+  section 6 counts as explained) and the restore runs when the truck is back at speed."""
+  w = capped()
+  w.lead = None
+  w.freeze_v = True
+  w.v = 41.9 * MPH                                                 # contrived: the truck far under a dash of 63
+  n = len(w.frames)
+  w.run(60.)
+  assert len(w.frames) == n and w.out.restore_env_mask & LC.RE_LOW_SPEED and w.out.state == LC.LS_RESTORING
+  w.v = 62. * MPH
+  w.run(5., standstill=True)                                       # the flag alone holds it too
+  assert len(w.frames) == n and w.out.restore_env_mask & LC.RE_LOW_SPEED
+  w.run(60., standstill=False)
+  assert w.dash >= 67 and all(d > 0 for _, d in w.frames[n:])
+  clean(w)
+
+
+def test_the_low_speed_pair_is_ordered():
+  assert L.LIVE_UP_MIN_MPH >= L.BR_ACCEL_MIN_MPH + 2
+  # the rule costs the real controller nothing: its own pace rules never ask for a tap up below this speed
+  assert L.LIVE_FLOOR_MPH - L.LIVE_WATCHDOG_MAX_OVER_MPH >= L.LIVE_UP_MIN_MPH
+  assert L.LIVE_FLOOR_MPH - (L.LIVE_RESTORE_MARGIN_MPH - 1) >= L.LIVE_UP_MIN_MPH

@@ -51,6 +51,7 @@ class World:
     self.gas = False
     self.brake = False
     self.blinker = False
+    self.standstill = False               # cruiseState.standstill as card sees it (the truck model never sets it)
     self.button = None                    # None, "accel", "decel", "cancel", "resume": a physical button held now
     self.cc_enabled = True
     self.cc_cancel = False
@@ -91,6 +92,7 @@ class World:
     b.gas_pressed, b.brake_pressed, b.cruise_enabled = self.gas, self.brake, self.enabled
     b.v_cluster = b.v_driver = self.dash * MPH
     b.blinker_on = self.blinker
+    b.standstill = self.standstill
     speed_btn = self.button in ("accel", "decel", "resume") or self._btn_release
     b.cruise_button_held = self.button in ("accel", "decel", "resume")
     b.cruise_button_released = self._btn_release
@@ -153,7 +155,7 @@ class World:
                dash=self.dash, button=self.button is not None or edge, cc_enabled=self.cc_enabled, cc_cancel=self.cc_cancel,
                cc_resume=self.cc_resume, counter=self.counter, armed=self.armed, frame=0, removed=0, stalled=False,
                lead_present=self.lead is not None, lead_v_mph=(self.lead.v_mph if self.lead is not None else 0.),
-               lead_d_rel=(self.lead.d_rel if self.lead is not None else 0.), word=self.word,
+               lead_d_rel=(self.lead.d_rel if self.lead is not None else 0.), word=self.word, standstill=self.standstill,
                rs_ok=self.rs_ok, md_ok=self.md_ok, cs_ok=self.cs_ok, icbm_on=self.icbm_on)
     if self.card_stall_steps > 0:
       self.card_stall_steps -= 1
@@ -165,7 +167,7 @@ class World:
     self._plan_seen = self._plan
     s = BridgeStep(now=t, counter=self.counter, enabled=self.enabled, available=self.available, acc_faulted=self.acc_faulted,
                    non_adaptive=self.non_adaptive, brake=self.brake, gas=self.gas, blinker=self.blinker, v_ego_mph=self.v / MPH,
-                   dash=self.dash, button=self.button is not None or edge, cancel_button=self.button == "cancel",
+                   standstill=self.standstill, dash=self.dash, button=self.button is not None or edge, cancel_button=self.button == "cancel",
                    cc_enabled=self.cc_enabled, cc_cancel=self.cc_cancel, cc_resume=self.cc_resume, tx_blocked=self.tx_blocked,
                    req_new=new, req_age=t - plan_t, req_armed=o.armed, req_session=o.session_id, req_seq=o.tap_seq,
                    req_dir=o.tap_dir, req_dash=o.tap_dash)

@@ -477,3 +477,76 @@ def test_a_tap_seen_to_land_blocks_nothing():
   b = engaged(below=3)
   assert b.tap(+1) and b.tap(+1) and b.tap(+1) and b.kw["dash"] == 65 and b.core.refusals == 0
   assert not b.tap(+1) and b.core.last_refusal == B.BR_ROW_CEILING
+
+
+# ---- review S3: standstill and low speed
+@pytest.mark.parametrize("direction", [-1, +1])
+def test_no_tap_in_either_direction_at_a_standstill(direction):
+  """The bridge had no standstill row: a wrong controller could send an accel frame with the truck held at a stop
+  and the dash below R. The flag alone refuses, whatever the speed signal says."""
+  b = engaged(below=2)
+  n = len(b.raised())
+  b.run(1., standstill=True)
+  assert not b.tap(direction) and len(b.raised()) == n and b.core.last_refusal == B.BR_ROW_LOW_SPEED
+  b.run(1., standstill=False)
+  assert b.tap(direction) and b.core.latch == B.BL_NONE
+
+
+def test_no_accel_tap_with_the_truck_under_the_accel_floor():
+  b = engaged(below=2)
+  for v, ok in ((0., False), (20., False), (L.BR_ACCEL_MIN_MPH - 0.1, False), (float("nan"), False), (L.BR_ACCEL_MIN_MPH, True)):
+    b.run(1., v_ego_mph=v)
+    assert b.tap(+1) is ok, v
+  assert b.core.refusal_mask & (1 << B.BR_ROW_LOW_SPEED) and b.kw["dash"] == 64
+  # the decel floor is its own row and is higher
+  b.run(1., v_ego_mph=45.)
+  assert not b.tap(-1) and b.core.last_refusal == B.BR_ROW_FLOOR
+
+
+def test_the_low_speed_row_itself_refuses_a_nan_speed(monkeypatch):
+  monkeypatch.setattr(B.math, "isfinite", lambda x: True)
+  b = engaged(below=2)
+  b.run(1., v_ego_mph=float("nan"))
+  assert not b.tap(+1) and b.core.last_refusal == B.BR_ROW_LOW_SPEED
+
+
+@pytest.mark.parametrize("direction", [-1, +1])
+def test_a_standstill_flag_ends_an_open_tap(direction):
+  b = engaged(below=2)
+  n = len(b.raised()) + 2
+  b.step(ask=direction)
+  while len(b.raised()) < n:
+    b.step()
+  b.run(1., standstill=True)
+  assert len(b.raised()) == n and b.core.timing_ended == 0
+
+
+def test_an_accepted_accel_request_lapses_if_the_truck_stops_before_the_wheel_frame():
+  b = engaged(below=2)
+  n = len(b.raised())
+  b.step(ask=+1, adv=0)                                    # accepted, waiting for a wheel-counter step
+  assert b.core._start is not None
+  b.step(adv=1, standstill=True)
+  assert b.core._start is None and len(b.raised()) == n and b.core.refusals == 1
+
+
+def test_tap_bridge_reads_standstill_from_the_module_and_from_the_wheels(tmp_path):
+  import types
+  from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.live_arming import Arming
+  arm = tmp_path / "armed"
+  arm.write_bytes(b"once")
+  tb = B.TapBridge(Arming(str(arm), str(tmp_path / "kill")))
+  seen = []
+  tb.core.step = lambda s: seen.append(s) or 0
+  ns = types.SimpleNamespace
+  for cruise_ss, wheel_ss in ((False, False), (True, False), (False, True)):
+    CS = ns(buttonEvents=[], accFaulted=False, brakePressed=False, gasPressed=False, leftBlinker=False, rightBlinker=False,
+            vEgo=29.0, canValid=True, standstill=wheel_ss,
+            cruiseState=ns(enabled=True, available=True, nonAdaptive=False, speedCluster=29.0, speed=29.0, standstill=cruise_ss))
+    CC = ns(enabled=True, cruiseControl=ns(cancel=False, resume=False))
+    CC_SP = ns(intelligentCruiseButtonManagement=ns(sendButton=B.SendButtonState.none))
+    sm = type("SM", (dict,), {"logMonoTime": {"longitudinalPlanSP": 1}})(
+      {"longitudinalPlanSP": ns(ramShadow=ns(liveArmed=True, liveSessionId=1, liveTapSeq=0, liveTapDir=0, liveTapDashMph=65)),
+       "pandaStates": []})
+    tb.before_apply(CS, CC, CC_SP, sm, ns(CS=ns(button_counter=0, button_states={})), 2_000_000_000, False)
+  assert [s.standstill for s in seen] == [False, True, True]

@@ -43,7 +43,8 @@ SK_NONE, SK_PAUSE, SK_CAP_OUT, SK_ENGAGEMENT, SK_HARD_LATCH, SK_DISARMED = range
 TP_NONE, TP_CAP, TP_RESTORE, TP_WATCHDOG, TP_TEST, TP_CAP_WATCHDOG = range(6)
 
 # liveRestoreEnvMask: one bit per failing row of section 4.2 (plus the rows every tap shares)
-RE_ACC, RE_BUTTON, RE_BRAKE, RE_GAS, RE_NOT_BELOW_D, RE_CARSTATE, RE_AGE, RE_STOPPED, RE_IN_FLIGHT, RE_SETTLE = (1 << i for i in range(10))
+(RE_ACC, RE_BUTTON, RE_BRAKE, RE_GAS, RE_NOT_BELOW_D, RE_CARSTATE, RE_AGE, RE_STOPPED, RE_IN_FLIGHT, RE_SETTLE,
+ RE_LOW_SPEED) = (1 << i for i in range(11))
 # liveCapEnvMask: one bit per failing row of section 4.3
 (CE_RESTORE_ROWS, CE_AGE, CE_BAND, CE_D_MIN, CE_LEAD_CONT, CE_LOCKOUT, CE_BLINKER, CE_SOURCE, CE_INPUTS, CE_FLOOR, CE_OFFSET,
  CE_BUDGET, CE_GAS, CE_EGO_FLOOR, CE_NO_CAP) = (1 << i for i in range(15))
@@ -460,7 +461,10 @@ class LiveCore:
              | (0 if settled else RE_SETTLE))
     if D is not None and dash + self._unconfirmed_up() >= D:
       rmask |= RE_IN_FLIGHT           # the accel-in-flight rule, the same the bridge keeps against R
-    common_ok = not (rmask & ~(RE_NOT_BELOW_D | RE_IN_FLIGHT | RE_GAS))
+    if b.standstill or not (ego >= L.LIVE_UP_MIN_MPH):
+      rmask |= RE_LOW_SPEED           # review S3, the bridge's row (BR_ACCEL_MIN_MPH) held 2 mph tighter. Taps down have
+                                      # their own speed rows in the cap envelope, so it is not part of common_ok
+    common_ok = not (rmask & ~(RE_NOT_BELOW_D | RE_IN_FLIGHT | RE_GAS | RE_LOW_SPEED))
     up_ok = rmask == 0
     waiting = any(not p.missed for p in self.pending)   # one tap in flight: the next waits for its result
 

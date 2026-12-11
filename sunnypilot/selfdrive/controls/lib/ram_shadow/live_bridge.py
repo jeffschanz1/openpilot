@@ -36,7 +36,7 @@ SPEED_BUTTON_TYPES = (3, 4, 5, 9, 10)   # car.CarState.ButtonEvent.Type: accelCr
 # refusal rows (refusalMask bit = 1 << row)
 (BR_ROW_LATCHED, BR_ROW_STOPPED, BR_ROW_NOT_ARMED, BR_ROW_ACC, BR_ROW_DRIVER, BR_ROW_STALE, BR_ROW_CEILING, BR_ROW_OFFSET,
  BR_ROW_FLOOR, BR_ROW_RATE, BR_ROW_ACCEL_IN_FLIGHT, BR_ROW_BUDGET, BR_ROW_TEST, BR_ROW_TIMING, BR_ROW_DIRECTION,
- BR_ROW_BUSY) = range(16)
+ BR_ROW_BUSY, BR_ROW_LOW_SPEED) = range(17)
 # latch causes
 (BL_NONE, BL_MISREAD, BL_BUDGET, BL_UNKNOWN_TWICE, BL_ACC_DROP, BL_ACC_FAULT, BL_TX_BLOCKED, BL_SEQ_FAULTS, BL_TIMING,
  BL_ICBM, BL_GATE) = range(11)
@@ -55,6 +55,7 @@ class BridgeStep:
   gas: bool = False
   blinker: bool = False
   v_ego_mph: float = 0.
+  standstill: bool = False      # cruiseState.standstill (the module holds the truck at a stop) or carState.standstill
   dash: int = 0                 # dash set speed, whole mph
   button: bool = False          # a physical speed or cancel button: a bit in this step's wheel frame or an edge event
   cancel_button: bool = False   # the physical cancel among them
@@ -153,6 +154,13 @@ class BridgeCore:
       return not s.gas and not s.blinker
     return L.BR_ACCEL_UNDER_GAS or not s.gas
 
+  def _low_speed(self, s: BridgeStep, direction: int) -> bool:
+    """Review S3. No tap in either direction while the truck stands or is held at a stop, and no accel tap with the
+    truck under BR_ACCEL_MIN_MPH (the decel floor of 50 mph is its own row). Nobody knows what the module does with
+    an accel frame at a standstill, and the controller has no reason to send one: a dash lowered by a tap is at 50
+    or more, and the restore keeps it within 8 mph of the truck. Written so that a NaN speed refuses."""
+    return bool(s.standstill or (direction > 0 and not (s.v_ego_mph >= L.BR_ACCEL_MIN_MPH)))
+
   def _unconfirmed_up(self) -> int:
     """Own accel taps that have not been seen to land. Each one counts against R for as long as R stands, however
     long ago it was sent: a module that answers late, or a tap whose answer the bridge could not attribute, can
@@ -174,6 +182,8 @@ class BridgeCore:
       return BR_ROW_DIRECTION
     if not self._acc_ok(s):
       return BR_ROW_ACC
+    if self._low_speed(s, direction):
+      return BR_ROW_LOW_SPEED
     if not self._driver_ok(s, direction):
       return BR_ROW_DRIVER
     if self._dash_ref != dash or (now - self._dash_t) < L.BR_DASH_SETTLE_S:
@@ -297,7 +307,7 @@ class BridgeCore:
         self._tap = None
       elif gap > L.BR_STEP_GAP_MAX_S or (adv is not None and adv > 1) or (now - t0) > L.BR_TAP_MAX_S:
         self._end_tap(timing=True)
-      elif (s.button or self.latch != BL_NONE or not self.armed or self.stopped or not self._acc_ok(s)
+      elif (s.button or self.latch != BL_NONE or not self.armed or self.stopped or not self._acc_ok(s) or s.standstill
             or (direction < 0 and (s.gas or s.blinker))):
         self._end_tap(timing=False)
       elif adv == 1:
@@ -309,7 +319,7 @@ class BridgeCore:
         self._start = None
         self._refuse(now, BR_ROW_TIMING, direction)
       elif (self.latch != BL_NONE or not self.armed or self.stopped or not self._acc_ok(s) or not self._driver_ok(s, direction)
-            or (direction > 0 and dash >= self.R) or gap > L.BR_STEP_GAP_MAX_S):
+            or self._low_speed(s, direction) or (direction > 0 and dash >= self.R) or gap > L.BR_STEP_GAP_MAX_S):
         self._start = None
         self._refuse(now, BR_ROW_ACC, direction)
       elif adv == 1:
@@ -412,6 +422,7 @@ class TapBridge:
       now=now, counter=int(CI.CS.button_counter), enabled=bool(cruise.enabled), available=bool(cruise.available),
       acc_faulted=bool(CS.accFaulted), non_adaptive=bool(cruise.nonAdaptive), brake=bool(CS.brakePressed),
       gas=bool(CS.gasPressed), blinker=bool(CS.leftBlinker) or bool(CS.rightBlinker), v_ego_mph=v_ego * C.MS_TO_MPH,
+      standstill=bool(cruise.standstill) or bool(CS.standstill),
       dash=to_units(float(cruise.speedCluster) or float(cruise.speed), False), button=button, cancel_button=cancel,
       cs_valid=bool(CS.canValid) and math.isfinite(v_ego), cc_enabled=bool(CC.enabled), cc_cancel=bool(CC.cruiseControl.cancel),
       cc_resume=bool(CC.cruiseControl.resume),

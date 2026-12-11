@@ -40,6 +40,9 @@ LIVE_BAND_ENTER_S = 5.0         # ... held this long
 LIVE_BAND_LEAVE_MPH = 50.0      # ... leave below 50 mph. Also: no tap down with the truck under this
 LIVE_D_MIN_MPH = 55             # the driver's target must be at least this for a cap
 LIVE_FLOOR_MPH = 50             # T never below, no tap down with the dash at or below
+LIVE_UP_MIN_MPH = 42            # review S3: no tap up with the truck under this or at a standstill (bridge: 40). It is
+                                # LIVE_FLOOR_MPH minus LIVE_WATCHDOG_MAX_OVER_MPH, the lowest speed at which the pace
+                                # rules below could ask for one anyway, made a rule of its own
 LIVE_OFFSET_MAX_MPH = 10        # D minus dash never more than this
 LIVE_LEAD_CONT_S = 2.0          # the lead must have been valid without a break this long before a cap can start
 LIVE_BLINKER_HOLD_S = 3.0       # no tap down with the blinker on or within this long of it
@@ -100,6 +103,11 @@ BR_ENGAGE_AGE_S = 5.0           # no tap in the first 5 s of an engagement
 BR_BUTTON_QUIET_S = 1.5         # no tap within this long of a physical cruise button; R is retaken at its end
 BR_FLOOR_MPH = 50               # no decel tap with the dash at or below this, or the truck under it
 BR_OFFSET_MAX_MPH = 10          # no decel tap with the dash this far or more below R
+BR_ACCEL_MIN_MPH = 40           # review S3: no accel tap with the truck under this, and no tap at all at a standstill
+                                # (cruiseState.standstill or carState.standstill). Where the number comes from: a dash
+                                # lowered by a tap is at BR_FLOOR_MPH or more, and the controller's restore and watchdog
+                                # keep the dash at most 8 mph above the truck, so the real controller never asks for an
+                                # accel tap under 42 mph (LIVE_UP_MIN_MPH). 2 mph of room for the two clocks
 BR_ACCEL_UNDER_GAS = True       # revision 2026-12-10: the gas pedal blocks decel taps only. False: it blocks every tap
 BR_MIN_GAP_S = 0.30             # between the start of two taps
 BR_MAX_DOWN_PER_S = 2
