@@ -597,3 +597,41 @@ def test_the_low_speed_pair_is_ordered():
   # the rule costs the real controller nothing: its own pace rules never ask for a tap up below this speed
   assert L.LIVE_FLOOR_MPH - L.LIVE_WATCHDOG_MAX_OVER_MPH >= L.LIVE_UP_MIN_MPH
   assert L.LIVE_FLOOR_MPH - (L.LIVE_RESTORE_MARGIN_MPH - 1) >= L.LIVE_UP_MIN_MPH
+
+
+# ------------------------------------------------------------------------------------------ review nits N1 and N2
+def test_an_acc_drop_after_a_tap_is_judged_even_if_acc_is_on_again_at_once():
+  """Nit N1: the engagement edge cleared a pending drop before it was judged, so a drop within 2 s of a tap that
+  was followed by a new engagement inside 0.5 s latched nothing, in either process."""
+  w = World(v_mph=62., dash=70, lead=Lead(40., 60.))
+  w.run(6.3)
+  assert w.frames
+  w.run(0.2, enabled=False)                     # ACC drops with no brake and no cancel button ...
+  w.run(3., enabled=True)                       # ... and is on again 0.2 s later
+  assert w.core.hard_latch == LC.SC_ACC_DROP_AFTER_TAP and w.bridge.latch != BL_NONE and any_message(w)
+  n = len(w.frames)
+  w.run(30.)
+  assert len(w.frames) == n
+
+
+def test_a_drop_by_his_brake_or_cancel_is_still_his_when_he_is_back_at_once():
+  for what in ("brake", "cancel"):
+    w = World(v_mph=62., dash=70, lead=Lead(40., 60.))
+    w.run(6.3)
+    assert w.frames
+    if what == "brake":
+      w.run(0.2, brake=True)
+      w.brake = False
+    else:
+      w.run(0.2, button="cancel")
+      w.button = None
+    w.run(3., enabled=True)
+    assert w.core.hard_latch == LC.SC_NONE and w.bridge.latch == BL_NONE, what
+
+
+def test_the_drop_constants_are_a_pair():
+  assert L.BR_DRIVER_DROP_S <= L.LIVE_DRIVER_DROP_S and L.BR_DROP_AFTER_TAP_S >= L.LIVE_DROP_AFTER_TAP_S
+  import inspect
+  from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import live_bridge as B
+  src = inspect.getsource(B.BridgeCore)
+  assert "L.LIVE_" not in src and "C.LOG_" not in src      # nit N2: the bridge core reads BR_* names only

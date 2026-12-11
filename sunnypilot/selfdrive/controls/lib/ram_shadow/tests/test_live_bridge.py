@@ -632,3 +632,33 @@ def test_s5_a_slow_wheel_counter_ends_the_tap_on_the_150_ms_rule_alone():
   r = b.raised()[n0:]
   assert 3 <= len(r) <= 4 and r[-1][0] - r[0][0] <= L.BR_TAP_MAX_S + 1e-6
   assert b.core.timing_ended == 1 and b.core.step_gap_max <= 0.0101 and b.core.latch == B.BL_NONE
+
+
+# ---- fix-up of 2026-12-11, review nit N5: the first exception of the hook is kept and logged once
+def test_tap_bridge_keeps_the_first_exception_and_logs_it_once_from_the_params_thread(tmp_path, monkeypatch):
+  from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.tests import planner_harness  # noqa: F401  (installs the laptop stubs)
+  from openpilot.common import swaglog
+  from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.live_arming import Arming
+  arm = tmp_path / "armed"
+  arm.write_bytes(b"keep")
+  tb = B.TapBridge(Arming(str(arm), str(tmp_path / "kill")))
+  logged = []
+  monkeypatch.setattr(swaglog.cloudlog, "error", lambda *a, **k: logged.append(a))
+  tb.params_tick()
+  assert tb.error == "" and not logged
+
+  def boom(lst, now):
+    raise ZeroDivisionError("first")
+  tb.core.gate.check = boom
+  with pytest.raises(ZeroDivisionError):                   # card's own try catches this and clears alive
+    tb.after_apply([])
+  with pytest.raises(AttributeError):                      # a second, different failure does not replace the first
+    tb.before_apply(None, None, None, None, None, 0, False)
+  assert tb.error == "ZeroDivisionError: first"
+  tb.params_tick()
+  tb.params_tick()
+  assert len(logged) == 1 and "ZeroDivisionError: first" in str(logged[0])
+  monkeypatch.setattr(swaglog.cloudlog, "error", boom)     # a logger that raises changes nothing
+  tb._error_logged = False
+  tb.params_tick()
+  assert tb._error_logged

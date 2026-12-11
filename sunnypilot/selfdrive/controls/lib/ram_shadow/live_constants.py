@@ -131,6 +131,10 @@ BR_UNKNOWN_LATCH_N = 2
 BR_SEQ_FAULT_LATCH_N = 3
 BR_TIMING_END_LATCH_N = 3
 BR_DROP_AFTER_TAP_S = 2.0
+BR_DRIVER_DROP_S = 1.0          # an ACC drop within this long of a brake press or a physical cancel is the driver's
+BR_DROP_JUDGE_S = 0.5           # ... judged this long after the drop, when the brake has had time to show (or at once,
+                                # if ACC is engaged again before that). Review nit N2: the bridge read LIVE_DRIVER_DROP_S
+                                # and the shadow's LOG_BRAKE_EXIT_S for these two
 BR_REQUEST_MAX_AGE_S = 0.2      # a longitudinalPlanSP message older than this asks for nothing
 BR_START_WAIT_S = 0.05          # an accepted request must meet a wheel-counter step within this long, or it lapses
 BR_FRAMES_PER_TAP = 5           # the frame gate's count of pressed frames really in the frame list closes the tap

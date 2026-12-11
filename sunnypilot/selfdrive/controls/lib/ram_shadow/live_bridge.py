@@ -154,6 +154,9 @@ class BridgeCore:
       return not s.gas and not s.blinker
     return L.BR_ACCEL_UNDER_GAS or not s.gas
 
+  def _drop_was_drivers(self) -> bool:
+    return bool(self._brake_t >= self._drop_t - L.BR_DRIVER_DROP_S or self._cancel_t >= self._drop_t - L.BR_DRIVER_DROP_S)
+
   def _driver_ends_tap(self, s: BridgeStep, direction: int) -> bool:
     """The pedal or the blinker coming on in the middle of a tap (a physical button is checked apart)."""
     if direction < 0:
@@ -253,16 +256,20 @@ class BridgeCore:
       self._up_open = []
       self._dash_ref = None
       self._r_pending = False
-      self._drop_t = None
+      if self._drop_t is not None:
+        # ACC is on again before the drop after a tap was judged (review nit N1): judge it now, on what is known
+        if not self._drop_was_drivers():
+          self._set_latch(BL_ACC_DROP)
+        self._drop_t = None
     if self._eng and not eng:
       self.R = None
       if (now - self._last_frame_t) <= L.BR_DROP_AFTER_TAP_S:
         self._drop_t = now              # whose doing it was is settled below, when the brake had time to show
     self._eng = eng
     if self._drop_t is not None:
-      if self._brake_t >= self._drop_t - L.LIVE_DRIVER_DROP_S or self._cancel_t >= self._drop_t - L.LIVE_DRIVER_DROP_S:
+      if self._drop_was_drivers():
         self._drop_t = None
-      elif (now - self._drop_t) >= C.LOG_BRAKE_EXIT_S:
+      elif (now - self._drop_t) >= L.BR_DROP_JUDGE_S:
         self._drop_t = None
         self._set_latch(BL_ACC_DROP)
     if s.acc_faulted and not self._fault_prev and (now - self._last_frame_t) <= L.BR_DROP_AFTER_TAP_S:
@@ -408,9 +415,26 @@ class TapBridge:
     self._plan_mono = None
     self._level = 0
     self._now = 0.
+    self.error = ""                     # the first exception of either half (review nit N5). card only clears alive,
+    self._error_logged = False          # so without this the one trace of a dead hook is alive=False in the log
+
+  def _failed(self, e: Exception) -> None:
+    if not self.error:
+      try:
+        self.error = ("%s: %s" % (type(e).__name__, e))[:200]
+      except Exception:
+        self.error = "exception"
 
   def before_apply(self, CS, CC, CC_SP_car, sm, CI, now_nanos: int, is_metric: bool):
-    """First half. Returns the SendButtonState for this step's CarControlSP copy, or None to leave it alone."""
+    """First half. Returns the SendButtonState for this step's CarControlSP copy, or None to leave it alone. An
+    exception is kept as text and raised again: card's own try around this call switches the hook off."""
+    try:
+      return self._before_apply(CS, CC, CC_SP_car, sm, CI, now_nanos, is_metric)
+    except Exception as e:
+      self._failed(e)
+      raise
+
+  def _before_apply(self, CS, CC, CC_SP_car, sm, CI, now_nanos: int, is_metric: bool):
     self._level = 0
     self.core.armed = bool(self.arming.armed)
     now = now_nanos * 1e-9
@@ -447,7 +471,11 @@ class TapBridge:
   def after_apply(self, can_sends):
     """Second half: the frame gate on the list CI.apply returned. The identity on every frame that is not an accel
     or decel CRUISE_BUTTONS frame on bus 2."""
-    return self.core.gate.check(can_sends, self._now)
+    try:
+      return self.core.gate.check(can_sends, self._now)
+    except Exception as e:
+      self._failed(e)
+      raise
 
   def params_tick(self) -> None:
     """From card's 0.1 s params thread, never from the control step: the mid-drive disarm of a keep arming (and the
@@ -455,6 +483,13 @@ class TapBridge:
     try:
       self.arming.poll()
       self.arming.consume()
+    except Exception:
+      pass
+    try:
+      if self.error and not self._error_logged:
+        self._error_logged = True       # once, and from this thread: nothing is logged from the control step
+        from openpilot.common.swaglog import cloudlog
+        cloudlog.error("ram live cap: tap bridge switched off for the drive after %s", self.error)
     except Exception:
       pass
 

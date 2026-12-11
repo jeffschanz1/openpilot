@@ -333,7 +333,15 @@ class LiveCore:
       self._dash_ref = None
       self._below_t = None
       self._capT_below_t = None
-      self._drop = None
+      if self._drop is not None:
+        # engaged again before the drop was judged (review nit N1): judge it now, on what is known
+        t_drop, low, since_tap = self._drop
+        self._drop = None
+        if not ((self.brake_t >= t_drop - L.LIVE_DRIVER_DROP_S) or (self.cancel_t >= t_drop - L.LIVE_DRIVER_DROP_S)):
+          if since_tap <= L.LIVE_DROP_AFTER_TAP_S:
+            self._latch(t, SC_ACC_DROP_AFTER_TAP)
+          elif low:
+            self._message(t)
       self._retake_d = False
       if self._msg_next_eng:
         self._msg_next_eng = False
