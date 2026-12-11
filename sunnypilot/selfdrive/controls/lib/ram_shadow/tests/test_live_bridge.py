@@ -419,3 +419,61 @@ def test_tap_bridge_reads_a_non_finite_speed_as_car_state_not_valid(tmp_path):
     sm = type("SM", (dict,), {"logMonoTime": {"longitudinalPlanSP": 1}})(sm)
     assert tb.before_apply(CS, CC, CC_SP, sm, ns(CS=ns(button_counter=0, button_states={})), 2_000_000_000, False) is None
   assert [s.cs_valid for s in seen] == [True, False, False]
+
+
+# ---- review S2 (and the accel-in-flight test of S5): an accel tap that is not answered keeps counting against R
+def accel_flood(latency):
+  """Two taps down that land at once, then a module that answers accel taps `latency` late and a controller that
+  asks for another accel tap every 1.1 s for a minute, whatever the dash shows."""
+  seqs = [(0, 0)] * 3 + [(1, -1)] * 30 + [(2, -1)] * 30
+  for k in range(3, 60):
+    seqs += [(k, +1)] * 22
+  w = ready(Script(seqs))
+  w.run(3.1)
+  assert w.dash == 63 and w.bridge.R == 65 and len(w.taps()) == 2
+  w.latency = latency
+  w.run(70.)
+  return w
+
+
+@pytest.mark.parametrize("latency", [0.08, 1.5, 2.3, 2.5, 3.5, 4.0, 9.0, 30.0])
+def test_a_wrong_controller_and_a_slow_module_never_end_above_r(latency):
+  """The review's probe: with the ceiling forgetting an unanswered accel tap after 2.15 s the dash ended at R plus 1
+  for a module that answers after 2.3 s, plus 2 at 3.5 s, plus 3 at 5.0 s. And at 1.5 s (review S5): the dash must end
+  exactly at R with the row in the refusal mask, which no test showed before."""
+  w = accel_flood(latency)
+  assert max(r["dash"] for r in w.trace) == 65 == w.bridge.R and w.dash == 65
+  assert sum(1 for _, d, _, _ in w.taps() if d > 0) == 2   # two accel taps for 2 mph of room, never a third
+  if latency > 0.5:
+    assert w.bridge.refusal_mask & (1 << B.BR_ROW_ACCEL_IN_FLIGHT)
+
+
+def test_an_unanswered_accel_tap_counts_until_r_is_taken_again():
+  b = engaged(below=2)                                     # R 65, dash 63
+  assert b.tap(+1, lands=False)
+  b.run(120.)                                              # two minutes later it still counts: one more fits, not two
+  assert b.tap(+1, lands=False)
+  b.run(300.)
+  assert not b.tap(+1) and b.core.last_refusal == B.BR_ROW_ACCEL_IN_FLIGHT
+  assert b.tap(-1) and b.tap(+1) and not b.tap(+1)         # a tap down makes room for one that lands; the two still count
+  assert b.kw["dash"] == 63 and b.core.R == 65 and b.core.latch == B.BL_NONE and not b.core.stopped
+  # a new engagement takes a new R and starts the count again
+  b.run(1., enabled=False)
+  b.run(6., enabled=True)
+  assert b.core.R == 63 and b.tap(-1) and b.tap(-1)
+  assert b.tap(+1) and b.tap(+1) and b.kw["dash"] == 63
+
+
+def test_a_physical_press_takes_r_again_and_empties_the_count():
+  b = engaged(below=3)                                     # R 65, dash 62
+  assert b.tap(+1, lands=False) and b.tap(+1, lands=False) and b.tap(+1, lands=False)
+  assert not b.tap(+1)
+  b.run(0.1, button=True)                                  # he presses: whatever the dash shows when he stops is R
+  b.run(2., button=False)
+  assert b.core.R == 62 and b.tap(-1) and b.tap(+1) and b.kw["dash"] == 62
+
+
+def test_a_tap_seen_to_land_blocks_nothing():
+  b = engaged(below=3)
+  assert b.tap(+1) and b.tap(+1) and b.tap(+1) and b.kw["dash"] == 65 and b.core.refusals == 0
+  assert not b.tap(+1) and b.core.last_refusal == B.BR_ROW_CEILING

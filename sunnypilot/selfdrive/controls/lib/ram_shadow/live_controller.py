@@ -38,7 +38,7 @@ SK_NONE, SK_PAUSE, SK_CAP_OUT, SK_ENGAGEMENT, SK_HARD_LATCH, SK_DISARMED = range
 # liveStopCause
 (SC_NONE, SC_TWO_MISSED, SC_MISREAD, SC_DASH_ABOVE_D, SC_UNKNOWN_TWICE, SC_UNKNOWN_CHANGE, SC_ACC_DROP_AFTER_TAP,
  SC_ACC_DROP, SC_ACC_FAULT_AFTER_TAP, SC_ICBM_ON, SC_EXCEPTION, SC_BUDGET, SC_BUDGET_DRIVE, SC_PLANNER_GAP, SC_DISARM,
- SC_TEST_DRIVER, SC_TEST_MISSED, SC_TEST_END_WRONG, SC_METRIC, SC_BUTTON, SC_GAS) = range(21)
+ SC_TEST_DRIVER, SC_TEST_MISSED, SC_TEST_END_WRONG, SC_METRIC, SC_BUTTON, SC_GAS, SC_UP_UNANSWERED) = range(22)
 # liveTapPurpose
 TP_NONE, TP_CAP, TP_RESTORE, TP_WATCHDOG, TP_TEST, TP_CAP_WATCHDOG = range(6)
 
@@ -139,6 +139,7 @@ class LiveCore:
     self.eng_stopped = False
     self._drop = None               # (t, dash_low, since_tap_s) of an ACC drop whose cause is not settled yet
     self._fault_prev = False
+    self._up_unanswered = 0         # accel taps of this engagement written off without ever being seen to land (review S2)
     # dash reading
     self._dash_raw = None
     self._dash_same = 0
@@ -208,6 +209,7 @@ class LiveCore:
     """Taps in flight are nobody's business any more (the driver pressed, the engagement ended, a latch)."""
     self.pending.clear()
     self._outcome.clear()
+    self._up_unanswered = 0
 
   def _resolve(self, t: float, tap, landed: bool) -> None:
     """One tap's result. Misses are judged in the order the taps were sent, not in the order their results became
@@ -237,7 +239,10 @@ class LiveCore:
     return sum(p.dir for p in self.pending if not p.missed)
 
   def _unconfirmed_up(self) -> int:
-    return sum(1 for p in self.pending if p.dir > 0)
+    """Accel taps not seen to land: those still waiting, and those written off earlier in this engagement. The
+    bridge counts its own the same way against R, with no time limit (review S2), and this side must never count
+    fewer, or it would ask for a tap the bridge refuses."""
+    return sum(1 for p in self.pending if p.dir > 0) + self._up_unanswered
 
   # ------------------------------------------------------------------------------------------ dash attribution
   def _dash_change(self, t: float, li: LiveInputs, delta: int, btn_recent: bool) -> None:
@@ -321,7 +326,7 @@ class LiveCore:
       self.eng_t = t
       self.D = None
       self.eng_stopped = False
-      if self.hard_latch == SC_NONE and self.stop_cause in (SC_UNKNOWN_CHANGE, SC_ACC_DROP):
+      if self.hard_latch == SC_NONE and self.stop_cause in (SC_UNKNOWN_CHANGE, SC_ACC_DROP, SC_UP_UNANSWERED):
         self.stop_cause = SC_NONE
       self._forget_taps()
       self._dash_ref = None
@@ -381,6 +386,7 @@ class LiveCore:
           if self.hard_latch == SC_NONE and not self.eng_stopped:
             self.D = dash
             self.chosen = dash
+            self._up_unanswered = 0     # the number is his again: the bridge takes R and empties its own count here too
     D = self.D
 
     # ---- missed taps
@@ -394,6 +400,8 @@ class LiveCore:
         self._resolve(t, p, False)
       if p in self.pending and (t - p.t) > L.LIVE_TAP_EXPIRE_S + slack:
         self.pending.remove(p)
+        if p.dir > 0:
+          self._up_unanswered += 1    # never seen to land: it keeps counting against D (see _unconfirmed_up)
 
     # ---- a planner cycle that came late, or a clock that jumped: no request, cap taps out for a full window
     if bad_cycle and eng:
@@ -513,11 +521,24 @@ class LiveCore:
       self._capT_below_t = None
     out.t_live = Tu
 
+    # ---- review S2: accel taps that were never answered have used up the room under D. No tap up can be asked for
+    # any more (the bridge would refuse it), so this is the "stopped with a message" state of section 6 and not a
+    # dash left low in silence. A press of the driver, or the next engagement, starts the count again.
+    if (eng and D is not None and dash < D and self._up_unanswered > 0 and dash + self._up_unanswered >= D
+        and not any(p.dir > 0 for p in self.pending) and not (cap_active and Tu < D)
+        and self.hard_latch == SC_NONE and not self.eng_stopped and li.armed):
+      self.eng_stopped = True
+      self.stop_cause = SC_UP_UNANSWERED
+      self._message(t)
+      want = 0
+
     requested = False
     if want != 0 and not waiting and not bad_cycle:
       direction = 1 if want > 0 else -1
       interval = interval_up if direction > 0 else L.LIVE_DOWN_INTERVAL_S
       ok = (t - self.last_tap_t) >= max(L.LIVE_REQUEST_MIN_S, interval) - 1e-9
+      # the bridge classifies a dash change BR_DASH_SETTLE_S after it and refuses a request that arrives sooner
+      ok = ok and self._dash_same >= L.LIVE_REQUEST_DASH_STEADY_CYCLES
       if purpose == TP_TEST:
         ok = ok and (up_ok if direction > 0 else self._test_down_ok(t, li, common_ok, ego, dash))
       else:

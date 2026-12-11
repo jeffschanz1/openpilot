@@ -478,7 +478,66 @@ def test_controller_is_at_least_as_strict_as_the_bridge():
   assert L.LIVE_REQUEST_MIN_S >= L.BR_MIN_GAP_S + 0.1 + 0.05     # a tap is 0.1 s long and may start 0.05 s late
   assert min(L.LIVE_DOWN_INTERVAL_S, L.LIVE_UP_INTERVAL_S) >= 1.0 >= 1.0 / L.BR_MAX_UP_PER_S
   assert L.LIVE_BUDGET_TAPS + L.LIVE_OFFSET_MAX_MPH <= L.BR_BUDGET_60S
-  assert L.LIVE_CONFIRM_UP_S >= L.BR_UNCONFIRMED_S and L.LIVE_TAP_EXPIRE_S >= L.BR_OWN_TAP_WINDOW_S
+  assert L.LIVE_TAP_EXPIRE_S >= L.BR_OWN_TAP_WINDOW_S
+  assert (L.LIVE_REQUEST_DASH_STEADY_CYCLES - 1) * 0.05 >= L.BR_DASH_SETTLE_S + 0.04   # steady on card's clock first
+  assert not hasattr(L, "BR_UNCONFIRMED_S")                     # review S2: an unanswered accel tap counts with no time limit
   assert L.LIVE_TAPS_UP_UNDER_GAS == L.BR_ACCEL_UNDER_GAS
   assert len([x for x in L.TEST_SCRIPT if x]) == L.BR_TEST_MAX_TAPS
   assert L.ARM_WORDS == {"test": L.ARM_TEST, "once": L.ARM_ONCE, "keep": L.ARM_KEEP} and L.ARM_NONE == 0
+
+
+# ------------------------------------------------------------------------------------------ review S2
+def restoring(drop_at_dash):
+  """Capped at 63 under D 70, the road clears, and the module ignores the accel tap sent with the dash at
+  `drop_at_dash`."""
+  w = capped()
+  w.lead = None
+  while w.dash < drop_at_dash or any(p.dir > 0 for p in w.core.pending):
+    w.step()
+    assert w.t < 200.
+  w.drop_taps = 1
+  return w
+
+
+def test_an_unanswered_accel_tap_is_never_topped_up_and_the_stop_shows_the_message():
+  """An accel tap the module did not answer still counts against D (the bridge counts it against R with no time
+  limit). The controller does not ask for the tap the bridge would refuse, and the dash left 1 mph under the
+  driver's number is a stop with the message, not a silent state."""
+  w = restoring(66)
+  i0 = len(w.outs)
+  w.run(60.)
+  assert w.dash == 69 and w.out.d == 70 and w.out.chosen == 70
+  assert w.core.n_miss == 1 and w.core.hard_latch == LC.SC_NONE
+  assert w.out.state == LC.LS_ENG_STOPPED and w.out.stop_cause == LC.SC_UP_UNANSWERED and any_message(w, i0)
+  assert w.bridge.refusals == 0 and w.bridge.latch == BL_NONE      # the converse rule: it never asked for the refused tap
+  assert max(r["dash"] for r in w.trace) == 70
+  n = len(w.frames)
+  w.run(60.)
+  assert len(w.frames) == n                                        # nothing more in this engagement
+
+
+def test_after_that_stop_his_press_or_a_new_engagement_starts_clean():
+  w = restoring(66)
+  w.run(60.)
+  assert w.out.state == LC.LS_ENG_STOPPED
+  w.press("cancel")
+  w.run(1.)
+  i0 = len(w.outs)
+  w.run(8., enabled=True)                                          # he resumes: a new engagement, D is the dash
+  assert any_message(w, i0)                                        # the guaranteed second showing
+  assert w.out.d == 69 and w.core._up_unanswered == 0 and w.out.state != LC.LS_ENG_STOPPED
+  w.lead = Lead(40., 60.)
+  w.run(40.)
+  assert w.out.state == LC.LS_CAPPING and w.dash < 69              # and the cap works again
+  w.lead = None
+  w.run(60.)
+  assert w.dash == 69 and w.bridge.refusals == 0 and w.core.hard_latch == LC.SC_NONE
+
+
+def test_an_accel_tap_that_lands_late_inside_its_window_costs_nothing():
+  w = capped()
+  w.lead = None
+  w.latency = 1.6                                                  # slow, but inside the 2 s the controller waits
+  w.run(120.)
+  assert w.dash == 70 and w.out.state == LC.LS_WAITING and w.core._up_unanswered == 0
+  assert w.bridge.refusals == 0 and w.core.n_miss == 0 and not any_message(w)

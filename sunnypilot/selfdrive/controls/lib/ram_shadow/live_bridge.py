@@ -100,6 +100,8 @@ class BridgeCore:
     self._dash_ref = None
     self.taps = deque()                 # (t, dir) of own taps, 10 minutes
     self._unshown = []                  # [t, dir] of own taps of the last BR_OWN_TAP_WINDOW_S not yet seen on the dash
+    self._up_open = []                  # start time of every own accel tap not yet SEEN to land. No time limit (review
+                                        # S2): emptied only when R is taken (engagement, or 1.5 s after a physical press)
     self._last_frame_t = -1e9           # last step in which the level was raised
     self.unknown_n = 0
     self.seq_faults = 0
@@ -151,8 +153,12 @@ class BridgeCore:
       return not s.gas and not s.blinker
     return L.BR_ACCEL_UNDER_GAS or not s.gas
 
-  def _unconfirmed_up(self, now: float) -> int:
-    return sum(1 for u in self._unshown if u[1] > 0 and (now - u[0]) <= L.BR_UNCONFIRMED_S)
+  def _unconfirmed_up(self) -> int:
+    """Own accel taps that have not been seen to land. Each one counts against R for as long as R stands, however
+    long ago it was sent: a module that answers late, or a tap whose answer the bridge could not attribute, can
+    never be topped up past R by a controller that keeps asking (review S2). The 2 s window of _unshown is for
+    attribution only and loosens nothing here."""
+    return len(self._up_open)
 
   def _row(self, s: BridgeStep, direction: int):
     """The first row of section 7.1 that forbids a tap in this direction now, or None. From carState, the clock
@@ -188,7 +194,7 @@ class BridgeCore:
     same = sum(1 for x in self.taps if (now - x[0]) < L.BR_RATE_WINDOW_S and x[1] == direction)
     if same >= (L.BR_MAX_DOWN_PER_S if direction < 0 else L.BR_MAX_UP_PER_S):
       return BR_ROW_RATE
-    if direction > 0 and dash + self._unconfirmed_up(now) >= self.R:
+    if direction > 0 and dash + self._unconfirmed_up() >= self.R:
       return BR_ROW_ACCEL_IN_FLIGHT
     if self.word == L.ARM_TEST and self.tap_id >= L.BR_TEST_MAX_TAPS:
       return BR_ROW_TEST
@@ -228,6 +234,7 @@ class BridgeCore:
       self.R = None
       self.stopped = False
       self._unshown = []
+      self._up_open = []
       self._dash_ref = None
       self._r_pending = False
       self._drop_t = None
@@ -268,6 +275,7 @@ class BridgeCore:
           self.R = dash                 # 1.5 s after the last physical press: the number is his. Never changed otherwise
           self._r_pending = False
           self._unshown = []
+          self._up_open = []
 
     # ---- the request (section 7.2)
     want = self._request(s) if s.req_new else 0
@@ -311,6 +319,8 @@ class BridgeCore:
         self._tap = [direction, now, 1]
         self.taps.append((now, direction))
         self._unshown.append([now, direction])
+        if direction > 0:
+          self._up_open.append(now)
         out = direction
     if out != 0:
       self._last_frame_t = now
@@ -326,6 +336,8 @@ class BridgeCore:
     own = next((u for u in self._unshown if u[1] == sign), None)
     if abs(delta) == 1 and own is not None:
       self._unshown.remove(own)         # the tap landed. A tap seen to land blocks nothing
+      if sign > 0 and self._up_open:
+        self._up_open.pop(0)
     elif self.taps and (now - self.taps[-1][0]) <= L.BR_OWN_TAP_WINDOW_S + L.BR_DASH_SETTLE_S + 0.05:
       self._set_latch(BL_MISREAD)       # more than 1 mph, or against the tap's direction, within 2 s of an own tap
     else:

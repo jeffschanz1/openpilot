@@ -51,6 +51,11 @@ LIVE_INPUT_MAX_AGE_S = 0.2      # carState, radarState and modelV2 must each be 
 LIVE_INPUT_BAD_CAP_OUT_S = 1.0  # stale or invalid radarState or modelV2 for longer than this ends the cap
 LIVE_PLANNER_GAP_S = 0.15       # a planner cycle longer than this: no request, cap taps out for LIVE_BUDGET_OUT_S
 LIVE_DASH_SETTLE_CYCLES = 2     # the dash must read the same for this many planner cycles before a change is classified
+LIVE_REQUEST_DASH_STEADY_CYCLES = 4   # ... and for this many before a tap is asked for. The bridge classifies a change
+                                # BR_DASH_SETTLE_S (0.1 s) after it on card's clock and refuses a request that comes
+                                # sooner; two cycles can be as little as 0.05 s. Found in the fix-up of review S2: with a
+                                # module that answers after 1.6 s the next request left in the cycle that confirmed the
+                                # last tap and was refused as stale, and a refused accel request now counts for good
 
 # --- taps, attribution and latches (sections 5, 8 and 10) -----------------------------------
 LIVE_CONFIRM_DOWN_S = 1.0       # the next tap down waits for confirmation or this long
@@ -58,6 +63,9 @@ LIVE_CONFIRM_UP_S = 2.0         # the next tap up waits for confirmation or this
 LIVE_TAP_EXPIRE_S = 2.0         # a tap with no matching dash change after this long is a missed tap (either direction)
 LIVE_MISSES_IN_A_ROW = 2        # hard latch
 LIVE_UNKNOWN_LATCH_N = 2        # a second unknown dash change in one drive is a hard latch
+# Review S2: an accel tap that was never seen to land counts against D for the rest of the engagement (the bridge
+# counts it against R the same way). When that leaves the dash under D with no tap up left to ask for, the engagement
+# is stopped with the message. There is no constant for it: the count has no time limit.
 LIVE_DROP_AFTER_TAP_S = 2.0     # ACC dropping or faulting this soon after a tap, not by the driver, is a hard latch
 LIVE_DRIVER_DROP_S = 1.0        # an ACC drop within this long of a brake press or a physical cancel is the driver's
 LIVE_BUDGET_TAPS = 30           # cap budget: this many cap taps ...
@@ -100,7 +108,8 @@ BR_RATE_WINDOW_S = 1.03         # the "per second" of the two limits above, on t
                                 # step the level was raised, and the stock sender can put the first frame on the bus one
                                 # wheel frame (20 ms) later, so a window of exactly 1.0 s let two accel taps start 0.98 s
                                 # apart on the bus (found by the independent oracle, tests/test_live_oracles.py)
-BR_UNCONFIRMED_S = 2.0          # own accel taps younger than this that have not shown on the dash count against R
+# (review S2: there is no BR_UNCONFIRMED_S any more. An own accel tap that has not been seen to land counts against R
+# until R is taken again, with no time limit.)
 BR_OWN_TAP_WINDOW_S = 2.0       # a dash change this soon after an own tap is that tap's (or a misread)
 BR_BUDGET_60S = 45
 BR_BUDGET_600S = 200
