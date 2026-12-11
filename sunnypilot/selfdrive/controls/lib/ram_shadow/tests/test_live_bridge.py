@@ -297,3 +297,125 @@ def test_the_real_controller_sees_a_bridge_that_is_off_as_missed_taps_and_hard_l
   seq = w.core.seq
   w.run(30.)
   assert w.core.seq == seq
+
+
+# ------------------------------------------------------------------------------------------ the core alone, step by step
+class Bench:
+  """BridgeCore alone, one BridgeStep per call, with the clock, the wheel counter and the message stream in the
+  test's hands (the World of live_sim.py fixes all three). An armed fresh message of one session arrives on every
+  fifth step. ask=-1 or +1 makes this step's message the one whose sequence number rose by one. Nothing moves the
+  dash but the test (tap() lets the tap it asked for land)."""
+
+  def __init__(self, dash=65, v_mph=65., word=L.ARM_ONCE):
+    self.core = B.BridgeCore(word)
+    self.t, self.n, self.counter, self.seq, self.dir = 100., 0, 0, 0, 0
+    self.kw = dict(enabled=True, dash=dash, v_ego_mph=v_mph)
+    self.levels = []                                       # (t, level) of every step
+
+  def step(self, dt=DT_CARD, adv=None, ask=0, age=0.01, msg=None, **kw):
+    self.kw.update(kw)
+    self.n += 1
+    self.t = round(self.t + dt, 6)
+    self.counter = (self.counter + ((1 if self.n % 2 == 0 else 0) if adv is None else adv)) & 0xF
+    if ask:
+      self.seq, self.dir = self.seq + 1, ask
+    new = bool(ask) or (self.n % 5 == 0 if msg is None else msg)
+    s = B.BridgeStep(now=self.t, counter=self.counter, req_new=new, req_age=age, req_armed=True, req_session=5,
+                     req_seq=self.seq, req_dir=self.dir, req_dash=self.kw["dash"], **self.kw)
+    level = self.core.step(s)
+    self.levels.append((self.t, level))
+    return level
+
+  def run(self, seconds, **kw):
+    for _ in range(int(round(seconds / DT_CARD))):
+      self.step(**kw)
+    return self
+
+  def raised(self, since=0.):
+    return [(t, lv) for t, lv in self.levels if lv and t >= since]
+
+  def tap(self, direction, lands=True):
+    """Ask for one tap, let it run, and (lands) let the dash answer it 0.2 s after the request."""
+    n = len(self.raised())
+    self.step(ask=direction)
+    self.run(0.2)
+    got = len(self.raised()) > n
+    if got and lands:
+      self.kw["dash"] += direction
+    self.run(1.2)
+    return got
+
+
+def engaged(dash=65, v_mph=65., below=0, **kw):
+  """A bench past the engagement age with R at `dash`, and the dash `below` mph under R by the bridge's own taps."""
+  b = Bench(dash=dash, v_mph=v_mph, **kw)
+  b.run(6.)
+  assert b.core.R == dash and not b.raised()
+  for _ in range(below):
+    assert b.tap(-1)
+  assert b.kw["dash"] == dash - below and b.core.R == dash and b.core.latch == B.BL_NONE and not b.core.stopped
+  return b
+
+
+def test_the_bench_gets_a_tap_in_each_direction_when_nothing_is_wrong():
+  b = engaged(below=2)
+  assert b.tap(+1) and b.tap(-1) and b.core.refusals == 0
+  # six raised steps and not five: with no frame gate counting frames the first half closes on its own count
+  assert [lv for _, lv in b.raised()].count(1) == L.BR_STEPS_PER_TAP_MAX and b.kw["dash"] == 63
+
+
+# ---- review S1: a truck speed that is not a number
+@pytest.mark.parametrize("v", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("direction", [-1, +1])
+def test_a_truck_speed_that_is_not_a_finite_number_never_gets_a_tap(v, direction):
+  """NaN compares False with everything, so 'speed under 50' written as v < 50 let a NaN truck speed through the
+  floor. Not finite is refused in both directions."""
+  b = engaged(below=2)
+  n = len(b.raised())
+  b.run(1., v_ego_mph=v)
+  assert not b.tap(direction) and len(b.raised()) == n
+  assert b.core.refusals == 1 and b.core.latch == B.BL_NONE
+  b.run(1., v_ego_mph=65.)
+  assert b.tap(direction)                                  # and nothing is left latched when the speed is a number again
+
+
+def test_the_floor_row_itself_refuses_a_nan_speed(monkeypatch):
+  """The same with the validity check taken away: the comparison of the floor row is written so that NaN refuses."""
+  monkeypatch.setattr(B.math, "isfinite", lambda x: True)
+  b = engaged(below=2)
+  b.run(1., v_ego_mph=float("nan"))
+  assert not b.tap(-1) and b.core.last_refusal == B.BR_ROW_FLOOR
+
+
+def test_a_speed_that_stops_being_a_number_ends_an_open_tap():
+  b = engaged(below=2)
+  n = len(b.raised()) + 2
+  b.step(ask=-1)
+  while len(b.raised()) < n:                               # two raised steps into the tap
+    b.step()
+  b.run(1., v_ego_mph=float("nan"))
+  assert len(b.raised()) == n and b.core.timing_ended == 0
+
+
+def test_tap_bridge_reads_a_non_finite_speed_as_car_state_not_valid(tmp_path):
+  import types
+  from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow.live_arming import Arming
+  arm = tmp_path / "armed"
+  arm.write_bytes(b"once")
+  tb = B.TapBridge(Arming(str(arm), str(tmp_path / "kill")))
+  assert tb.arming.armed
+  seen = []
+  tb.core.step = lambda s: seen.append(s) or 0
+  ns = types.SimpleNamespace
+  none = B.SendButtonState.none
+  for v in (29.0, float("nan"), float("inf")):
+    CS = ns(buttonEvents=[], accFaulted=False, brakePressed=False, gasPressed=False, leftBlinker=False, rightBlinker=False,
+            vEgo=v, canValid=True, standstill=False,
+            cruiseState=ns(enabled=True, available=True, nonAdaptive=False, speedCluster=29.0, speed=29.0, standstill=False))
+    CC = ns(enabled=True, cruiseControl=ns(cancel=False, resume=False))
+    CC_SP = ns(intelligentCruiseButtonManagement=ns(sendButton=none))
+    sm = {"longitudinalPlanSP": ns(ramShadow=ns(liveArmed=True, liveSessionId=1, liveTapSeq=0, liveTapDir=0, liveTapDashMph=65)),
+          "pandaStates": []}
+    sm = type("SM", (dict,), {"logMonoTime": {"longitudinalPlanSP": 1}})(sm)
+    assert tb.before_apply(CS, CC, CC_SP, sm, ns(CS=ns(button_counter=0, button_states={})), 2_000_000_000, False) is None
+  assert [s.cs_valid for s in seen] == [True, False, False]

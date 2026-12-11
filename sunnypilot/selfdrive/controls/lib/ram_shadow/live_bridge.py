@@ -18,6 +18,7 @@ frame list and removes any that breaks a rule.
 BridgeCore is pure (plain values in, a direction out) so the tests, the oracle and the simulator run it without
 card. TapBridge reads the values out of card's objects. This file imports no CAN builder and sends nothing.
 """
+import math
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -137,9 +138,11 @@ class BridgeCore:
         self._set_latch(BL_TIMING)
 
   def _acc_ok(self, s: BridgeStep) -> bool:
+    # A truck speed that is not a finite number is read as carState not valid: no tap in either direction, and an
+    # open tap ends (review S1). Every speed comparison in _row is also written so that NaN refuses on its own.
     return bool(self._eng and self.R is not None and (s.now - self._eng_t) >= L.BR_ENGAGE_AGE_S and s.available
                 and not s.acc_faulted and not s.non_adaptive and not s.brake and s.cc_enabled and not s.cc_cancel
-                and not s.cc_resume and s.cs_valid and not s.metric)
+                and not s.cc_resume and s.cs_valid and not s.metric and math.isfinite(s.v_ego_mph))
 
   def _driver_ok(self, s: BridgeStep, direction: int) -> bool:
     if s.button or (s.now - self._btn_t) <= L.BR_BUTTON_QUIET_S:
@@ -174,7 +177,7 @@ class BridgeCore:
     offset_max = L.BR_TEST_OFFSET_MAX_MPH if self.word == L.ARM_TEST else L.BR_OFFSET_MAX_MPH
     if direction < 0 and (self.R - dash) >= offset_max:
       return BR_ROW_OFFSET
-    if direction < 0 and (dash <= L.BR_FLOOR_MPH or s.v_ego_mph < L.BR_FLOOR_MPH):
+    if direction < 0 and (dash <= L.BR_FLOOR_MPH or not (s.v_ego_mph >= L.BR_FLOOR_MPH)):
       return BR_ROW_FLOOR
     if self._tap is not None or self._start is not None:
       return BR_ROW_BUSY
@@ -392,12 +395,13 @@ class TapBridge:
     self._plan_mono = plan_mono
     rs = sm['longitudinalPlanSP'].ramShadow
     cruise = CS.cruiseState
+    v_ego = float(CS.vEgo)
     s = BridgeStep(
       now=now, counter=int(CI.CS.button_counter), enabled=bool(cruise.enabled), available=bool(cruise.available),
       acc_faulted=bool(CS.accFaulted), non_adaptive=bool(cruise.nonAdaptive), brake=bool(CS.brakePressed),
-      gas=bool(CS.gasPressed), blinker=bool(CS.leftBlinker) or bool(CS.rightBlinker), v_ego_mph=float(CS.vEgo) * C.MS_TO_MPH,
+      gas=bool(CS.gasPressed), blinker=bool(CS.leftBlinker) or bool(CS.rightBlinker), v_ego_mph=v_ego * C.MS_TO_MPH,
       dash=to_units(float(cruise.speedCluster) or float(cruise.speed), False), button=button, cancel_button=cancel,
-      cs_valid=bool(CS.canValid), cc_enabled=bool(CC.enabled), cc_cancel=bool(CC.cruiseControl.cancel),
+      cs_valid=bool(CS.canValid) and math.isfinite(v_ego), cc_enabled=bool(CC.enabled), cc_cancel=bool(CC.cruiseControl.cancel),
       cc_resume=bool(CC.cruiseControl.resume),
       icbm_button=CC_SP_car.intelligentCruiseButtonManagement.sendButton != SendButtonState.none, metric=bool(is_metric),
       tx_blocked=sum(int(ps.safetyTxBlocked) for ps in sm['pandaStates']),
