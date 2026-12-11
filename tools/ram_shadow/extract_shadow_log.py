@@ -89,6 +89,8 @@ def extract(paths, out_csv, with_can=False):
       if row["computeTimeUs"]:
         compute.append(int(row["computeTimeUs"]))
       health[f"dasmTapState:{row.get('dasmTapState', 0) or 0}"] += 1   # 0 off or an older log, 1 running, 2 no socket, 3 errors, 4 over budget
+      if int(row.get("dasmFlags", 0) or 0) & 64:    # review N5: the tap counted a fault on this row and runs on
+        health["dasmTapFaultRows"] += 1
       if str(row.get("dasmTapState", "")) == "1":
         dasm_us.append(int(row["dasmTapUs"] or 0))
         health["dasmTapDropped_last"] = int(row["dasmTapDropped"] or 0)

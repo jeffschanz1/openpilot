@@ -735,12 +735,17 @@ struct RamShadowLog {
   dasmFlags @168 :UInt8;            # bit 0 = DAS_4 byte 3 mask 0x40 (DBC bit 30, the module has a target), bit 1 = DAS_4 byte 5
                                     # mask 0x04 (DBC bit 42, target inside about 80 m), bit 2 = a DAS_4 frame arrived this cycle,
                                     # bit 3 = a DAS_5 frame arrived this cycle, bit 4 = DAS_4 byte 5 mask 0x01 (the distance
-                                    # setting), bit 5 = target present by the tools' rule (range under 254, frame not all zero)
+                                    # setting), bit 5 = target present by the tools' rule (range under 254, frame not all zero),
+                                    # bit 6 = the tap counted a fault in this cycle and runs on (a bad message, a raising
+                                    # socket); the values of the row are good ones. Rows with bit 6 = faults of the tap
   dasmRangeAgeMs @169 :UInt16;      # age of the DAS_4 frame behind the values, ms; 65535 = none seen yet
   dasmSpeedAgeMs @170 :UInt16;      # age of the DAS_5 frame, the same
-  dasmTapState @171 :UInt8;         # 0 off (shadow off, or no tap in this process), 1 running, 2 no socket, 3 a fault on this row
-                                    # or switched off after DASM_ERROR_LIMIT faults, 4 switched off over its time budget.
-                                    # Once switched off (3 or 4) it stays off for the drive
+  dasmTapState @171 :UInt8;         # 0 off (shadow off, or no tap in this process), 1 running, 2 no socket, 3 switched off after
+                                    # DASM_ERROR_LIMIT faults (every later row, values 0), 4 switched off over its time budget.
+                                    # 3 is also the row of a fault that got past the tap and was caught by the guard in
+                                    # shadow.py (counted in errorCount, lastError "dasm: ..."). A fault counted inside the
+                                    # tap leaves the state at 1 and sets dasmFlags bit 6 on its row. Once switched off (3 or
+                                    # 4) it stays off until plannerd starts again, whatever the kill file does
   dasmTapEvents @172 :UInt8;        # `can` messages decoded this cycle (most are skipped undecoded: neither frame in them)
   dasmTapDropped @173 :UInt16;      # cumulative `can` messages left undecoded by the DASM_MAX_EVENTS bound (a planner stall); wraps
   dasmTapUs @174 :UInt16;           # time the tap took this cycle, microseconds, saturates at 65535

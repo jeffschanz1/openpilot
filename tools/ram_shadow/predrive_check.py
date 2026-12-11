@@ -158,6 +158,12 @@ def dasm_report(tap_rows, events, stubs, real="not asked") -> list:
       failures.append(f"dasm tap did not stay running on the synthetic drive: {dict(states)}")
     if both < 0.9 * len(tap_rows) or fresh < 0.9 * len(tap_rows):
       failures.append("dasm tap: the frames of the synthetic feed were not read on most cycles")
+    # review N5: a fault the tap counted shows as flag bit 6 on its row. The synthetic feed holds exactly two messages
+    # that are no `can` event, in two different cycles
+    fault_rows = sum(1 for r in tap_rows if r[1] & D.FL_FAULT)
+    print(f"dasm tap: rows with a counted fault (dasmFlags bit 6) {fault_rows} (the synthetic feed injects 2)")
+    if fault_rows != 2:
+      failures.append(f"dasm tap: {fault_rows} fault rows on the synthetic drive, the feed injects exactly 2")
     # worst case: every one of the ten kept messages decoded (each holds both frame headers, cut short, so none is usable)
     sock = H.FakeCanSock()
     tap = D.DasmTap(sock=sock, clock=lambda: 0)

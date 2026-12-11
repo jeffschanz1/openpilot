@@ -186,10 +186,11 @@ def test_bytes_that_are_not_a_capnp_message_are_set_aside_without_a_decode():
   sock.q += [good, bytes([0xFF]) * 64 + H._frame_word(C.DASM_DAS4_ADDR) + bytes(24)]
   s = tap.poll()
   assert tap.errors == 1 and len(n) == 1 == s.events and s.range_m == 31 and s.state == D.TS_RUNNING
+  assert s.flags & D.FL_FAULT and not tap.poll().flags & D.FL_FAULT   # review N5: the call that counted the fault says so, the next not
   # bytes that are framed and still not a message the decode accepts: caught, counted, never raised
   sock.q.append((0).to_bytes(4, "little") + (2).to_bytes(4, "little") + H._frame_word(C.DASM_DAS4_ADDR) + bytes([0xFF]) * 8)
   s = tap.poll()
-  assert tap.errors == 2 and s.state == D.TS_RUNNING and s.range_m == 31
+  assert tap.errors == 2 and s.state == D.TS_RUNNING and s.range_m == 31 and s.flags & D.FL_FAULT
 
 
 def test_a_message_of_another_kind_is_one_fault_and_costs_no_exception():
@@ -201,6 +202,7 @@ def test_a_message_of_another_kind_is_one_fault_and_costs_no_exception():
     s = tap.poll()
     assert tap.errors == k
     if k < C.DASM_ERROR_LIMIT:
+      assert s.flags & D.FL_FAULT
       assert s.state == D.TS_RUNNING and s.range_m == 30 + k and s.events == 2   # the older message of the cycle is still read
   assert s.state == D.TS_ERRORS and s.range_m == 0 and tap._sock is None
 
@@ -687,6 +689,45 @@ def test_a_tap_that_is_off_stays_off_across_a_kill_file_toggle(how, monkeypatch)
     assert rs._dasm is None and rs._dasm_dead
   else:
     assert rs._dasm is tap and tap._sock is None
+
+
+def test_a_single_fault_of_the_tap_shows_on_its_row_and_the_tap_runs_on():
+  """Review N5. One bad message left no trace: the state stays 1 and the tap's own count is logged nowhere. The row
+  of a fault now carries dasmFlags bit 6, with good values, and the next row does not. The third fault switches the
+  tap off: every later row says state 3 with the values and the flags at 0."""
+  at = (10, 20, 30)
+
+  def mutate(planner):
+    tap = planner.ram_shadow._dasm
+    inner, n = tap._poll, [0]
+
+    def _poll(s):
+      n[0] += 1
+      if n[0] in at:
+        raise OSError("injected fault inside the tap")
+      return inner(s)
+    tap._poll = _poll
+
+  planner, rows = drive(40, mutate=mutate)
+  rs = planner.ram_shadow
+  assert rs._dasm.errors == 3 and rs.error_count == 0 and not rs._dasm_dead    # the tap's own faults, not the guard's
+  assert [r["dasmTapState"] for r in rows] == [D.TS_RUNNING] * 29 + [D.TS_ERRORS] * 11
+  assert [i + 1 for i, r in enumerate(rows) if r["dasmFlags"] & D.FL_FAULT] == [10, 20]
+  for i in (9, 19):
+    r, before = rows[i], rows[i - 1]
+    assert before["dasmRangeM"] > 0
+    assert (r["dasmRangeM"], r["dasmTargetKph"]) == (before["dasmRangeM"], before["dasmTargetKph"])
+    assert r["dasmTapEvents"] == 0 and not r["dasmFlags"] & (D.FL_DAS4_NEW | D.FL_DAS5_NEW)
+    assert r["dasmFlags"] & 0x33 == before["dasmFlags"] & 0x33 and r["dasmRangeAgeMs"] < 65535 and r["errorCount"] == 0
+  for r in rows[29:]:
+    assert not any(r[f] for f in ("dasmRangeM", "dasmTargetKph", "dasmFlags", "dasmTapEvents", "dasmNeededDecel"))
+    assert r["dasmRangeAgeMs"] == r["dasmSpeedAgeMs"] == 65535
+  # the scenario's own two bad messages (45 and 46 s) are the only fault rows of a clean drive, and no row before them
+  _, rows = drive(int(round(47.0 / H.DT)))
+  assert [i for i, r in enumerate(rows) if r["dasmFlags"] & D.FL_FAULT] == [int(round(45.0 / H.DT)), int(round(46.0 / H.DT))]
+  assert {r["dasmTapState"] for r in rows} == {D.TS_RUNNING}
+  from openpilot.tools.ram_shadow.shadow_csv import MASK_BITS, decode_masks
+  assert MASK_BITS["dasmFlags"][6] == "fault" and decode_masks({"dasmFlags": D.FL_FAULT | D.FL_TARGET})["dasmFlags_fault"] == 1
 
 
 def test_no_tap_at_all_leaves_every_field_at_zero():

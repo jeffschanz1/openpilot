@@ -94,7 +94,8 @@ The shadow also listens to the `can` service with one read-only subscriber of it
 design `docs/dasm_logging_design.md` option C) and logs the camera and radar module's own target from two frames on
 bus 2: `dasmRangeM` (DAS_4 byte 7, metres, 254 or 255 = no target), `dasmTargetKph` (DAS_5 byte 3), `dasmFlags`
 (bit 0 the module has a target, bit 1 target inside about 80 m, bits 2 and 3 a new DAS_4 or DAS_5 frame this cycle,
-bit 4 the distance setting, bit 5 target present), the age of each frame, and `dasmNeededDecel`. No decision reads
+bit 4 the distance setting, bit 5 target present, bit 6 the tap counted a fault in this cycle and runs on), the age
+of each frame, and `dasmNeededDecel`. No decision reads
 any of it: the shadow decides exactly as v0.5. `dasmTapState` says what the tap is doing: 1 running, 2 no socket,
 3 a fault (after three, off for the drive), 4 switched off because its own cost went over budget (median above 2 ms
 per planner cycle over 10 s, or three single calls over 10 ms), 0 off with the shadow. `dasmTapUs` is its cost on
@@ -106,7 +107,7 @@ if the file is removed in between. The pre-drive check runs the tap over a synth
 feed of the truck's shape, prints its cost per cycle on that machine, and fails if the median is above the budget
 or if the real `can` subscriber cannot be opened on the device. It opens that subscriber once and lets it go at
 once, and with the device onroad it does not open it at all. Run it offroad, as the install script does. `extract_shadow_log.py` prints the `dasmTapState`
-histogram and the median, 99th percentile and maximum of `dasmTapUs`. An offline replay has no tap (its dasm columns
+histogram, the count of rows with a tap fault (`dasmTapFaultRows`, flag bit 6; the rlog has every row, the qlog every tenth) and the median, 99th percentile and maximum of `dasmTapUs`. An offline replay has no tap (its dasm columns
 are 0).
 
 ## Reading the log

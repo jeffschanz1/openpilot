@@ -41,6 +41,10 @@ from openpilot.sunnypilot.selfdrive.controls.lib.ram_shadow import constants as 
 TS_OFF, TS_RUNNING, TS_NO_SOCKET, TS_ERRORS, TS_OVER_BUDGET = 0, 1, 2, 3, 4
 # dasmFlags
 FL_BIT30, FL_BIT42, FL_DAS4_NEW, FL_DAS5_NEW, FL_DISTANCE, FL_TARGET = 1, 2, 4, 8, 16, 32
+FL_FAULT = 64                   # this call counted a fault and the tap runs on (review N5). Without it one bad message
+                                # left no trace in the log: the state stays 1 until DASM_ERROR_LIMIT of them, and the
+                                # tap's own count is logged nowhere. The values of such a row are good ones (the last, or
+                                # this cycle's from the messages that could be read); the bit only marks the row
 
 AGE_NONE_MS = 65535
 _PAT4 = int(C.DASM_DAS4_ADDR).to_bytes(4, "little")
@@ -191,12 +195,13 @@ class DasmTap:
         s.poll_us = 0
         return s
       t0 = self._perf()
+      s.flags &= ~FL_FAULT
       try:
         self._poll(s)
       except Exception:
         self.errors += 1
         s.events = 0
-        s.flags &= ~(FL_DAS4_NEW | FL_DAS5_NEW)
+        s.flags = (s.flags & ~(FL_DAS4_NEW | FL_DAS5_NEW)) | FL_FAULT
         if self.errors >= C.DASM_ERROR_LIMIT:
           self._disable(TS_ERRORS)
       us = (self._perf() - t0) // 1000
@@ -285,6 +290,7 @@ class DasmTap:
     s.events = decoded
     if bad:
       self.errors += 1                            # something on the `can` socket that is not a `can` event: one fault
+      s.flags |= FL_FAULT
       if self.errors >= C.DASM_ERROR_LIMIT:
         self._disable(TS_ERRORS)
         return

@@ -152,7 +152,7 @@ MASK_BITS = {
   "capGateMask": ("noLead", "timeGap", "notEnterGap", "cleared", "accelHold", "lostTimer", "egoLimit", "driverLimit"),
   "moveBlockMask": ("hysteresis", "dwell", "reversal", "firstSetHeld", "coastNoUp", "floor", "yield", "openWait",   # 7: v0.5
                     "tapGap", "cadence", "accelNotAllowed", "schedFloor"),
-  "dasmFlags": ("bit30", "bit42", "das4New", "das5New", "distance", "target"),   # the DASM tap, log only
+  "dasmFlags": ("bit30", "bit42", "das4New", "das5New", "distance", "target", "fault"),   # the DASM tap, log only
 }
 
 
