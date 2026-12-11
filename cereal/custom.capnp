@@ -577,7 +577,7 @@ struct RamShadowLog {
   # ---- v0.3 logging additions (append-only; every field reads 0 / none / false on a v0.1 or v0.2 log)
   # version
   logicVersion @92 :UInt16;         # 0 = v0.1 or v0.2 (tell apart by initData.gitBranch); 30 = v0.3 before its review (never driven), 31 = v0.3;
-                                    # 38, 39 = v0.4 in the making (never driven), 40 = v0.4
+                                    # 38, 39 = v0.4 in the making (never driven), 40 = v0.4; 47 = v0.5 in the making (never driven)
   constantsCrc @93 :UInt32;         # zlib.crc32 of the sorted "NAME=repr(value)" lines of the numeric constants, computed once
 
   # episodes (an episode is one stay in trafficCap, earlyCoast or restore)
@@ -597,7 +597,9 @@ struct RamShadowLog {
                                     # v0.4 adds two candidate triggers that are LOGGED ONLY and start nothing: bit4 lead speed drop
                                     # (filtered lead speed 2.0 m/s under its highest value of the last 1.5 s, same lead, time gap
                                     # at most 1.5 s), bit5 tight gap (time gap at most 0.9 s with closing at least 1.5 m/s).
-                                    # rawTrigger and triggerHeldS only ever name bits 0 to 3
+                                    # rawTrigger and triggerHeldS only ever name bits 0 to 3.
+                                    # v0.5, log only: bit6 the range-collapse condition was present and the blinker rule held it
+                                    # back (blinker on, or off for less than CUTIN_BLINKER_HOLD_S); bit3 is clear on such a row
   coastGateMask @104 :UInt16;       # which coast tests failed or held the policy this cycle, see bits below
   capGateMask @105 :UInt8;          # what kept the cap out, or limits its target, see bits below
   moveBlockMask @106 :UInt16;       # why the target or a tap did not move, see bits below
@@ -640,6 +642,9 @@ struct RamShadowLog {
                                     # true; a cap may start at CAP_ENTER_PERSIST_S. Runs on every row, saturates at 60
   offsetDiscardCount @128 :UInt16;  # cumulative count of non-zero virtual offsets thrown away by a reset (driver button, cancel,
                                     # disengage, restore complete, shadow switched off); offsetDiscardedMph holds the last one; wraps
+
+  # ---- v0.5 additions (append-only; every field reads 0 / false on a v0.4 or older log)
+  blinkerOn @129 :Bool;             # carState.leftBlinker or rightBlinker this cycle, the policy input behind the blinker rules
 
   # coastGateMask bits: 0 lead not valid, 1 time gap above COAST_TIME_GAP_MAX_S, 2 lead faster than ego plus margin,
   #   3 lead prob below COAST_PROB_MIN, 4 lead decel under its threshold, 5 closing under its threshold,

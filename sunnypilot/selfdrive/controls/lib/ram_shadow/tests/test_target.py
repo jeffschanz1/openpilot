@@ -1450,6 +1450,100 @@ class TestRangeCollapse:
     assert len(policy._gap_hist) == 0
 
 
+class TestBlinkerHoldsCutIn:
+  """v0.5: the range-collapse condition is false while the truck's own blinker is on and for CUTIN_BLINKER_HOLD_S
+  after it goes off (the driver's own lane change into a shorter gap). The slide is TestRangeCollapse's: 37 m to
+  18 m in 2.5 s at 68 mph, which without a blinker starts a coastCutIn coast."""
+
+  V = TestRangeCollapse.V
+  KW = TestRangeCollapse.KW
+
+  def _slide(self, step, **kw):
+    return TestRangeCollapse()._collapse(step, 37., 18., 2.5, **kw)
+
+  def _follow(self, step, seconds, **kw):
+    return step(seconds, self.V, self.V - 3.4, lead_d_rel=37., **self.KW, **kw)
+
+  def test_no_cut_in_while_the_blinker_is_on(self):
+    _, step = _policy_steps(v_set_mph=72)
+    self._follow(step, 5)
+    ds = self._slide(step, blinker_on=True)
+    assert not any(x.cut_in or x.state == State.earlyCoast for x in ds)
+    held = [x for x in ds if x.raw_conditions & T.RAW_CUTIN_BLINKER]
+    # the condition itself was there for the last half second of the slide, as in test_cut_in_starts_a_coast
+    assert len(held) >= 10 and held[-1] is ds[-1]
+    assert all(not (x.raw_conditions & T.RAW_CUT_IN) and x.cutin_held_s == 0. and x.raw_trigger == Reason.none for x in held)
+
+  def test_the_same_slide_without_a_blinker_coasts(self):
+    _, step = _policy_steps(v_set_mph=72)
+    self._follow(step, 5)
+    ds = self._slide(step)
+    assert any(x.state == State.earlyCoast and x.reason == Reason.coastCutIn for x in ds)
+    assert not any(x.raw_conditions & T.RAW_CUTIN_BLINKER for x in ds)
+
+  def test_held_for_two_seconds_after_the_blinker_goes_off(self):
+    """A quicker slide (37 m to 18 m in 1.0 s, the condition from about 0.8 s) right after the blinker goes off is
+    held back; the same slide starting CUTIN_BLINKER_HOLD_S after the blinker went off is not."""
+    for wait_s, coasts in ((0., False), (C.CUTIN_BLINKER_HOLD_S, True)):
+      _, step = _policy_steps(v_set_mph=72)
+      self._follow(step, 5, blinker_on=True)
+      if wait_s:
+        self._follow(step, wait_s)
+      ds = TestRangeCollapse()._collapse(step, 37., 18., 1.0)
+      assert any(x.state == State.earlyCoast and x.reason == Reason.coastCutIn for x in ds) == coasts, wait_s
+      assert any(x.raw_conditions & T.RAW_CUTIN_BLINKER for x in ds) == (not coasts), wait_s
+
+  def test_hold_ends_exactly_at_the_constant(self):
+    policy, step = _policy_steps(v_set_mph=72)
+    self._follow(step, 5, blinker_on=True)
+    t_off = policy._blinker_t                      # the last cycle the blinker was on
+    d = self._follow(step, C.DT_PLANNER)
+    n = 1
+    while policy._blinker_recent(ShadowInputs(t=t_off + n * C.DT_PLANNER), C.CUTIN_BLINKER_HOLD_S):
+      n += 1
+    assert n == int(round(C.CUTIN_BLINKER_HOLD_S / C.DT_PLANNER)) and d is not None
+
+  def test_the_other_triggers_are_not_held(self):
+    """A lead that brakes while the blinker is on is still answered: only the range collapse is held back."""
+    _, step = _policy_steps(v_set_mph=72)
+    self._follow(step, 5, blinker_on=True)
+    d = step(1.0, self.V, self.V - 3.4, lead_d_rel=37., lead_v_rel=-1.5, lead_a=-1.5, blinker_on=True)
+    assert d.state == State.earlyCoast and d.reason == Reason.coastLeadDecel
+
+  def test_blinker_seen_while_disengaged_still_counts(self):
+    _, step = _policy_steps(v_set_mph=72)
+    self._follow(step, 5)
+    self._follow(step, 0.5, blinker_on=True, cruise_enabled=False)
+    ds = TestRangeCollapse()._collapse(step, 37., 18., 1.0)       # the condition comes inside the 2 s hold
+    assert any(x.raw_conditions & T.RAW_CUTIN_BLINKER for x in ds) and not any(x.cut_in for x in ds)
+
+  def test_negative_hold_switches_the_rule_off(self, monkeypatch):
+    monkeypatch.setattr(C, "CUTIN_BLINKER_HOLD_S", -1.)
+    _, step = _policy_steps(v_set_mph=72)
+    self._follow(step, 5)
+    ds = self._slide(step, blinker_on=True)
+    assert any(x.state == State.earlyCoast and x.reason == Reason.coastCutIn for x in ds)
+    assert not any(x.raw_conditions & T.RAW_CUTIN_BLINKER for x in ds)
+
+  def test_zero_hold_means_only_while_the_blinker_is_on(self, monkeypatch):
+    monkeypatch.setattr(C, "CUTIN_BLINKER_HOLD_S", 0.)
+    policy, step = _policy_steps(v_set_mph=72)
+    self._follow(step, 1, blinker_on=True)
+    assert policy._blinker_recent(ShadowInputs(t=policy._blinker_t, blinker_on=True), 0.)
+    assert not policy._blinker_recent(ShadowInputs(t=policy._blinker_t + C.DT_PLANNER), 0.)
+
+  def test_clock_jump_forgets_the_blinker(self):
+    policy, step = _policy_steps(v_set_mph=72)
+    self._follow(step, 5, blinker_on=True)
+    assert policy._blinker_t > 0.
+    policy.update(ShadowInputs(t=1., cruise_enabled=True, v_ego=30., v_cluster=32., v_driver=32.))
+    assert policy._blinker_t == -1e9
+
+  def test_a_policy_without_the_input_behaves_as_before(self):
+    """blinker_on defaults to False, so inputs recorded before v0.5 (the replay caches) replay as v0.4."""
+    assert ShadowInputs(t=0.).blinker_on is False
+
+
 def test_policy_is_deterministic_and_pure():
   """Two policies fed the same inputs produce identical decisions (no hidden global state)."""
   a, b = ShadowPolicy(), ShadowPolicy()

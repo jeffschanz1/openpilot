@@ -87,6 +87,9 @@ RAW_DECEL, RAW_CLOSING, RAW_PREDICTED, RAW_CUT_IN = 1 << 0, 1 << 1, 1 << 2, 1 <<
 RAW_TRIGGER_BITS = RAW_DECEL | RAW_CLOSING | RAW_PREDICTED | RAW_CUT_IN   # the four conditions that can start a coast
 # v0.4: two candidate triggers that are computed and logged only (_log_candidates). Nothing but the log reads them.
 RAW_SPEED_DROP, RAW_TIGHT_GAP = 1 << 4, 1 << 5
+# v0.5, log only: the range-collapse condition was present this cycle and the blinker rule held it back
+# (CUTIN_BLINKER_HOLD_S). Bit 3 is clear on such a cycle. Nothing but the log reads this bit.
+RAW_CUTIN_BLINKER = 1 << 6
 # coastGateMask
 CG_NO_LEAD, CG_TIME_GAP, CG_LEAD_FASTER, CG_LOW_PROB = 1 << 0, 1 << 1, 1 << 2, 1 << 3
 CG_DECEL_UNDER, CG_CLOSING_UNDER, CG_PRED_UNDER, CG_PERSISTENCE = 1 << 4, 1 << 5, 1 << 6, 1 << 7
@@ -146,6 +149,8 @@ class ShadowInputs:
 
   virtual_offset_units: int = 0  # from the scheduler: virtual dash = cluster + offset
 
+  blinker_on: bool = False       # v0.5: carState.leftBlinker or rightBlinker (the driver's own lane change or turn)
+
 
 @dataclass
 class ShadowDecision:
@@ -182,6 +187,7 @@ class ShadowDecision:
   # ---- log-only outputs (v0.3 logging). Written by the policy, copied to the log by shadow.py, read by nothing else.
   lead_decel_threshold: float = 0.   # m/s2, positive: the lead-decel threshold in force (near or far)
   raw_conditions: int = 0            # RAW_* bits: every raw coast condition present this cycle, plus the two v0.4 candidates
+                                     # and the v0.5 blinker bits
   coast_gate_mask: int = 0           # CG_* bits: which coast tests failed or which gate held the policy this cycle
   cap_gate_mask: int = 0             # KG_* bits: what keeps the cap out or limits its target
   move_block_mask: int = 0           # MB_* bits: why the target did not move
@@ -310,6 +316,7 @@ class ShadowPolicy:
     self._accel_hold = False
     self._accel_press_t = -1e9
     self._cap_wanted_s = 0.         # consecutive seconds _cap_wanted() has been true, for CAP_ENTER_PERSIST_S (v0.4)
+    self._blinker_t = -1e9          # last cycle the blinker was on, engaged or not (v0.5)
     self._last_t = None
     # ---- log-only bookkeeping (v0.3 logging). Written here and in _fill_log, never read by a decision. The three
     # counters outlive a kill-switch rebuild of the policy through copy_counters().
@@ -368,6 +375,7 @@ class ShadowPolicy:
       self._accel_hold = False
       self._accel_press_t = -1e9
       self._cap_wanted_s = 0.
+      self._blinker_t = -1e9
       self._engaged_t = None
       self._episode_t = t
       self._lead_event_t = -1e9
@@ -493,6 +501,11 @@ class ShadowPolicy:
         bits |= RAW_TIGHT_GAP
     return bits
 
+  def _blinker_recent(self, inp: ShadowInputs, hold_s: float) -> bool:
+    """The blinker is on, or went off less than hold_s ago (v0.5). A negative hold_s switches the rule that asks
+    off. The blinker time is kept on every cycle, engaged or not, and forgotten on a clock jump."""
+    return hold_s >= 0. and (inp.blinker_on or (inp.t - self._blinker_t) < hold_s)
+
   def _lead_slower_than_driver(self, inp: ShadowInputs, d: ShadowDecision, gap_mph: float) -> bool:
     """Cap enter and exit test on the slower-filtered lead speed (CAP_LEAD_FILTER_TAU_S). Route 1b at 445 to 456 s:
     with the 0.5 s filter a lead 2 to 4 mph under the set speed flipped the cap in and out every few seconds on a
@@ -605,6 +618,12 @@ class ShadowPolicy:
     cut_in = (C.CUTIN_GAP_RATIO > 0. and d.gap_ref > 0. and inp.lead_d_rel <= C.CUTIN_GAP_RATIO * d.gap_ref
               and d.time_gap <= C.CUTIN_TIME_GAP_MAX_S and d.closing >= C.CUTIN_CLOSING_MIN_MS
               and inp.lead_prob >= C.COAST_PROB_MIN)
+    # Own lane change (v0.5): while the blinker is on, and for CUTIN_BLINKER_HOLD_S after, a range collapse is the
+    # truck moving in behind another car, not a car cutting in, and the driver chose that gap. The condition is
+    # dropped before persistence, so its accumulator sees nothing. The other three conditions are untouched.
+    if cut_in and self._blinker_recent(inp, C.CUTIN_BLINKER_HOLD_S):
+      cut_in = False
+      d.raw_conditions |= RAW_CUTIN_BLINKER   # log only
     # log only: which of the tests above failed
     d.coast_gate_mask |= ((0 if not_faster else CG_LEAD_FASTER) | (CG_LOW_PROB if inp.lead_prob < C.COAST_PROB_MIN else 0)
                           | (0 if inp.lead_a <= -decel_min else CG_DECEL_UNDER) | (0 if closing else CG_CLOSING_UNDER)
@@ -748,6 +767,8 @@ class ShadowPolicy:
     self._check_time(inp.t)
     self._now = inp.t
     self._derive(inp, d)
+    if inp.blinker_on:
+      self._blinker_t = inp.t
     engaged = (inp.platform_ok and inp.param_on and inp.cruise_enabled
                and not inp.brake_pressed and not inp.cancel_pressed)   # none of the "disabled" gates below
     self._engaged_now = engaged   # log only

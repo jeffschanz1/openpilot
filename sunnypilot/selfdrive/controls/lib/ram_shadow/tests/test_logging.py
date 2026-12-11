@@ -30,8 +30,11 @@ N_OLD_FIELDS = 92
 V03_COMMIT = "998643906"        # ram-shadow-v0.3: RamShadowLog fields 0 to 126
 N_V03_FIELDS = 127
 V04_FIELDS = ["capEntryHeldS", "offsetDiscardCount"]  # appended by v0.4, in ordinal order from 127
+V04_COMMIT = "f3abc32dc"        # ram-shadow-v0.4: RamShadowLog fields 0 to 128
+N_V04_FIELDS = 129
+V05_FIELDS = ["blinkerOn"]      # appended by v0.5, in ordinal order from 129
 N_CYCLES = 400
-PINNED = (40, 0x2342F4FD)       # (LOGIC_VERSION, constants CRC) of v0.4. v0.3 with its review fixes was (31, 0x0522BC68)
+PINNED = (47, 0x310C274C)       # (LOGIC_VERSION, constants CRC). v0.4 was (40, 0x2342F4FD), v0.3 with its review fixes (31, 0x0522BC68)
 
 
 def _field_table(struct_schema):
@@ -135,6 +138,7 @@ def _old_schema_run(tmp_path_factory, shadow_rows, commit):
   rs.cutInHeldS = 1.25
   rs.rawConditions = 0x3F          # v0.4 uses bits 4 and 5 of this v0.3 field
   rs.capEntryHeldS = 0.75          # v0.4
+  rs.blinkerOn = True              # v0.5
   (tmp / "new.hex").write_text((raw[pick] + b"\x00SPLIT\x00" + new.to_bytes()).hex())
 
   env = dict(os.environ)
@@ -156,6 +160,11 @@ def old_schema_run(tmp_path_factory, shadow_rows):
 @pytest.fixture(scope="module")
 def v03_schema_run(tmp_path_factory, shadow_rows):
   return _old_schema_run(tmp_path_factory, shadow_rows, V03_COMMIT)
+
+
+@pytest.fixture(scope="module")
+def v04_schema_run(tmp_path_factory, shadow_rows):
+  return _old_schema_run(tmp_path_factory, shadow_rows, V04_COMMIT)
 
 
 def test_schema_is_append_only(old_schema_run):
@@ -190,11 +199,52 @@ def test_v04_schema_only_appends_to_v03(v03_schema_run):
   for name, spec in old.items():
     assert new.get(name) == spec, (name, spec, new.get(name))
   added = sorted((v[0], k) for k, v in new.items() if k not in old)
-  assert added == list(enumerate(V04_FIELDS, N_V03_FIELDS)), added
+  assert added == list(enumerate(V04_FIELDS + V05_FIELDS, N_V03_FIELDS)), added
   S = custom.RamShadowLog
   assert set(res["enums"]) == {"State", "Reason", "Press", "ExitCause"}
   for enum_name, old_enum in res["enums"].items():
     assert _enum_table(getattr(S, enum_name).schema) == old_enum, enum_name
+
+
+def test_v05_schema_only_appends_to_v04(v04_schema_run):
+  """Every v0.4 field keeps its name, ordinal, type and data offset, the v0.5 fields follow from ordinal 129 in the
+  order listed here, and v0.5 adds no enumerant: the prebuilt release and a v0.4 reader read a v0.5 log."""
+  res, _ = v04_schema_run
+  old = {k: tuple(v) for k, v in res["fields"].items()}
+  new = _field_table(custom.RamShadowLog.schema)
+  assert len(old) == N_V04_FIELDS and sorted(v[0] for v in old.values()) == list(range(N_V04_FIELDS))
+  for name, spec in old.items():
+    assert new.get(name) == spec, (name, spec, new.get(name))
+  added = sorted((v[0], k) for k, v in new.items() if k not in old)
+  assert added == list(enumerate(V05_FIELDS, N_V04_FIELDS)), added
+  S = custom.RamShadowLog
+  assert set(res["enums"]) == {"State", "Reason", "Press", "ExitCause"}
+  for enum_name, old_enum in res["enums"].items():
+    assert _enum_table(getattr(S, enum_name).schema) == old_enum, enum_name
+
+
+def test_v04_reader_reads_a_v05_message_and_this_reader_a_v04_one(v04_schema_run):
+  """A reader built from the v0.4 schema gets every v0.4 field of a v0.5 message back unchanged (rawConditions with
+  the v0.5 bits as a plain number), and a message written with the v0.4 schema reads here with every v0.5 field 0
+  and every v0.5 column in the extractor's row."""
+  from openpilot.tools.ram_shadow.shadow_csv import COLUMNS, flatten, decode_masks
+  res, row = v04_schema_run
+  got = res["read"][0]
+  assert got["enabled"] is True and got["state"] == "earlyCoast" and got["reason"] == row["reason"]
+  for k in ("vEgo", "frame", "vShadowTarget", "virtualMph", "triggerHeldS", "logicVersion", "episodeId", "rawConditions",
+            "capGateMask", "cutInHeldS", "leadSwitchCount"):
+    assert got[k] == pytest.approx(row[k]), k
+  assert got["logicVersion"] == C.LOGIC_VERSION and res["read"][1]["reason"] == "capHold"
+  with log.Event.from_bytes(bytes.fromhex(res["old_message_hex"])) as ev:
+    rs = ev.longitudinalPlanSP.ramShadow
+    assert rs.frame == 1234 and str(rs.reason) == "coastLeadDecel" and rs.triggerHeldS == pytest.approx(0.75)
+    d = rs.to_dict()
+    old_row = flatten(rs, ev.logMonoTime)
+  for name in V05_FIELDS:
+    assert d[name] in (0, 0.0, False), (name, d[name])
+    assert name in COLUMNS and name in old_row, name
+  assert decode_masks({"rawConditions": "64"})["rawConditions_cutInBlinkerHeld"] == 1
+  assert decode_masks({"rawConditions": "63"})["rawConditions_cutInBlinkerHeld"] == 0
 
 
 def test_v03_reader_reads_a_v04_message(v03_schema_run):

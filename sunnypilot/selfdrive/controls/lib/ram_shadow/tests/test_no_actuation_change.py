@@ -196,11 +196,24 @@ def test_shadow_was_actually_active(runs):
   assert n_drop >= 40 and n_tight >= 8, (n_drop, n_tight)
   for r in rows:
     assert (r['rawTrigger'] != 'none') == bool(r['rawConditions'] & T.RAW_TRIGGER_BITS)
-    assert r['rawConditions'] < 64
+    assert not (r['rawConditions'] & 128)
   only = [r for r in rows if r['rawConditions'] and not (r['rawConditions'] & T.RAW_TRIGGER_BITS)]
   assert len(only) >= 30 and all(r['rawTrigger'] == 'none' and r['triggerHeldS'] == 0. for r in only)
   assert sum(1 for r in only if r['state'] == 'idle' and r['plannedTaps'] == 0 and r['intendedPress'] == 'none') >= 30
   assert not any(r['state'] == 'earlyCoast' and r['episodeAgeS'] == 0. for r in only)   # none of them starts a coast
+  # v0.5, phase 4: the blinker input is read (blinkerOn is the scenario's blinker, row for row) and the range collapse
+  # of the truck's own lane change at 101.5 s is held back by it: the condition is present (bit 6) for half a second
+  # or more with bit 3 clear and its persistence at zero, and no coast starts, where the same collapse at 52 s without
+  # a blinker started one. Bit 6 is log only like bits 4 and 5: rawTrigger does not follow it (checked above).
+  assert [i for i, r in enumerate(rows) if r['blinkerOn']] == [i for i in range(len(rows)) if H.Scenario.blinker(i * H.DT)]
+  i_p4 = int(round(100.0 / H.DT))
+  held_back = [i for i, r in enumerate(rows) if r['rawConditions'] & T.RAW_CUTIN_BLINKER]
+  assert len(held_back) >= 10 and held_back[0] >= i_p4, (len(held_back), held_back[:1])
+  assert all(not (rows[i]['rawConditions'] & T.RAW_CUT_IN) and rows[i]['cutInHeldS'] == 0. for i in held_back)
+  assert all(rows[i]['blinkerOn'] or (i - max(k for k in range(i) if rows[k]['blinkerOn'])) * H.DT < C.CUTIN_BLINKER_HOLD_S
+             for i in held_back)
+  assert not any(r['episodeEntryReason'] == 'coastCutIn' and r['state'] == 'earlyCoast' for r in rows[i_p4:i_p4 + 200])
+  assert any(r['episodeEntryReason'] == 'coastCutIn' and r['state'] == 'earlyCoast' for r in rows[:i_p4])
   # the other v0.4 log fields moved: offsets were thrown away and counted, the brake relabel has nothing to do here
   assert rows[-1]['offsetDiscardCount'] >= 3 and 'driverBrake' not in {r['lastExitCause'] for r in rows}
   # the cap's exits and the coast's exits that were reached, as logged

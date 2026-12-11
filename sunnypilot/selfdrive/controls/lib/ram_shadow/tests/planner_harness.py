@@ -98,7 +98,7 @@ def _event(service, mono_ns):
   return e
 
 
-N_CYCLES_FULL = 2000   # 100 s: all three phases of the Scenario below
+N_CYCLES_FULL = 2200   # 110 s: all four phases of the Scenario below
 
 
 class Scenario:
@@ -118,7 +118,11 @@ class Scenario:
   second (v0.3 started a cap on its first frame, v0.4 must not), and from 62 s a slower lead stays (the cap starts
   once the entry test has held for CAP_ENTER_PERSIST_S). A third "+" tap at 66 s holds the cap out behind that lead,
   which neither speeds up nor goes away, so this hold ends by its time limit (CAP_ACCEL_HOLD_S after the press, v0.3
-  review nit 3 of the fix-up review) and the cap comes back at once."""
+  review nit 3 of the fix-up review) and the cap comes back at once.
+  Phase 4, 100 s on (v0.5, the blinker rules): inside the cap of phase 3 the blinker is on from 101.0 to 103.5 s and
+  from 101.5 s the range falls from 45 m to 20 m in 1.5 s behind a slower car, the truck's own lane change. The
+  range-collapse condition is present and held back (rawConditions bit 6), so no coast starts, where the same
+  collapse at 52 s without a blinker started one."""
 
   def __init__(self, n_cycles=400):
     self.n = n_cycles
@@ -127,9 +131,24 @@ class Scenario:
     self.toggle = 0
 
   @staticmethod
+  def blinker(t):
+    """The truck's own blinker (phase 4)."""
+    return 101.0 <= t < 103.5
+
+  @staticmethod
+  def _phase4_lead(t):
+    """(present, d_rel, v_lead, a_lead) for t >= 100 s. a_lead is reported as 0 throughout, like at the cut-in of
+    phase 2, and the slower car's closing speed stays under the closing trigger."""
+    if t < 101.5:
+      return True, 45., 60. * MPH, 0.
+    return True, max(20., 45. - 25. * (t - 101.5) / 1.5), 52. * MPH, 0.
+
+  @staticmethod
   def _phase2_lead(t):
     """(present, d_rel, v_lead, a_lead) for t >= 20 s. a_lead is reported as 0 while the lead drops back at 44 s and
     at the cut-in, so that the lead-deceleration trigger stays out and the cap and the range collapse are what act."""
+    if t >= 100.0:
+      return Scenario._phase4_lead(t)
     if t >= 57.0:
       # phase 3: nothing, a 0.5 s glimpse of a car 17 mph under the set speed, nothing, then a lead that stays
       if 60.0 <= t < 60.5:
@@ -215,6 +234,7 @@ class Scenario:
     CS.cruiseState.speed = float(self.v_set)
     CS.cruiseState.speedCluster = float(self.v_set)
     CS.gasPressed = gas
+    CS.leftBlinker = self.blinker(t)
     CS.gearShifter = "drive"
     CS.steeringAngleDeg = 2.0
     be = CS.init('buttonEvents', len(button_events))

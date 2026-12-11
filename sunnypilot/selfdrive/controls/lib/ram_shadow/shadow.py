@@ -10,7 +10,7 @@ to anything that can reach CAN. Every exception is caught, counted and reported 
 Inputs are sanitized before use: non-finite or implausible values are replaced and counted in
 inputsClamped, and every integer written to the message is range-clamped to its capnp type.
 
-The v0.3 and v0.4 logging fields (custom.capnp ordinals 92 and up) are written by their own guarded calls: a fault there is
+The v0.3, v0.4 and v0.5 logging fields (custom.capnp ordinals 92 and up) are written by their own guarded calls: a fault there is
 counted in errorCount with a "log: " prefix on lastError and leaves the row's decision data as it is.
 """
 import math
@@ -281,6 +281,7 @@ class RamShadowController:
     inp.v_cluster = san(CS.cruiseState.speedCluster, SPEED) or san(CS.cruiseState.speed, SPEED)  # older logs lack speedCluster
     v_cruise_kph = san(CS.vCruise, (0., 1000.))
     inp.v_driver = v_cruise_kph * C.KPH_TO_MS if 0. < v_cruise_kph < C.V_CRUISE_UNSET else inp.v_cluster
+    inp.blinker_on = bool(CS.leftBlinker) or bool(CS.rightBlinker)   # v0.5, read only like every other input
     self._buttons(sm, inp, msg)
 
     l1 = rs.leadOne
@@ -453,7 +454,7 @@ class RamShadowController:
       pass
 
   def _fill_log_fields(self, inp: ShadowInputs, d: ShadowDecision, tap: TapOutput, msg) -> None:
-    """The v0.3 and v0.4 logging fields: copies of what the policy and the scheduler already computed, plus three
+    """The v0.3, v0.4 and v0.5 logging fields: copies of what the policy and the scheduler already computed, plus three
     values kept here. Counters are written modulo 65536 so a difference between two rows survives one wrap."""
     if d.reset_offset:
       self._note_discard(inp.virtual_offset_units)
@@ -492,6 +493,7 @@ class RamShadowController:
     msg.cutInHeldS = f32(d.cutin_held_s, 0., 1e4)
     msg.capEntryHeldS = f32(d.cap_entry_held_s, 0., 1e4)   # v0.4
     msg.offsetDiscardCount = clamp_int(self._offset_discard_count, U16)
+    msg.blinkerOn = bool(inp.blinker_on)   # v0.5
 
   def _fill_log_safe(self, inp: ShadowInputs, d: ShadowDecision, tap: TapOutput, msg) -> None:
     try:

@@ -129,11 +129,14 @@ SCALARS = [
   "virtualOffsetPendingMph", "offsetDiscardedMph", "forcedReleaseCount", "gapRef", "gapRatio", "cutInHeldS",
   # v0.4: read 0 on a v0.3 or older log (logicVersion below 38 says so)
   "capEntryHeldS", "offsetDiscardCount",
+  # v0.5: reads 0 on a v0.4 or older log (logicVersion below 47 says so)
+  "blinkerOn",
 ]
 
 # Bit names of the three v0.3 masks, lowest bit first (None = unused). See the comments in cereal/custom.capnp.
 MASK_BITS = {
-  "rawConditions": ("leadDecel", "closing", "predicted", "cutIn", "speedDropCand", "tightGapCand"),   # 4, 5: v0.4, log only
+  "rawConditions": ("leadDecel", "closing", "predicted", "cutIn", "speedDropCand", "tightGapCand",   # 4, 5: v0.4, log only
+                    "cutInBlinkerHeld"),                                                               # 6: v0.5, log only
   "coastGateMask": ("noLead", "timeGap", "leadFaster", "lowProb", "decelUnder", "closingUnder", "predUnder",
                     "persistence", "driverPause", "belowMinSpeed", "farThreshold"),
   "capGateMask": ("noLead", "timeGap", "notEnterGap", "cleared", "accelHold", "lostTimer", "egoLimit", "driverLimit"),

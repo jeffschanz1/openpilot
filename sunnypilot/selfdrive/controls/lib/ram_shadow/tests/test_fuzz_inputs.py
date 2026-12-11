@@ -48,6 +48,8 @@ def _fuzz(seed: int, n: int):
     CS.standstill = rnd.random() < 0.05
     CS.gasPressed = rnd.random() < 0.05
     CS.brakePressed = rnd.random() < 0.02
+    CS.leftBlinker = rnd.random() < 0.1
+    CS.rightBlinker = rnd.random() < 0.1
     CS.cruiseState.enabled = rnd.random() < 0.95
     CS.cruiseState.available = True
     CS.cruiseState.speed = _rv(rnd, 30.)

@@ -173,6 +173,14 @@ CUTIN_TIME_GAP_MAX_S = 1.0      # [batch 3] and the collapsed gap no longer than
 CUTIN_PERSIST_S = 0.25          # [guess] presence needed before the trigger may start a coast; the three events were called 0.7,
                                 # 0.9 and 1.45 s ahead of the stock brake, which comes one to two seconds after the cut-in.
 CUTIN_HISTORY_MAX = 128         # samples kept for the reference: 2.5 s at 20 Hz is 50. A hard bound on the buffer whatever dt is.
+CUTIN_BLINKER_HOLD_S = 2.0      # [batch 5, batch 6] the range-collapse condition is false while the truck's own blinker is on and
+                                # for this long after it goes off: a range that collapses during Jeff's own lane change is the gap
+                                # he chose. Replay over 92 routes (docs/v0.6_recommendations.md section 4.1): cut-in coasts 20 to
+                                # 12, their noise coasts 8 to 2, moves 1.75 to 1.72 and reversals 0.69 to 0.66 per ACC minute, no
+                                # exit line moves; all six blinker events on the batch 6 video were his own lane changes. 0 s
+                                # and 2 s replay the same; 2 s covers a blinker that cancels as the wheel straightens. The other
+                                # three coast triggers are not held (stopping every trigger under a blinker lost six scored
+                                # coasts and one called onset). A negative value switches the rule off.
 COAST_PROB_MIN = 0.7            # [guess] stricter than LEAD_PROB_MIN for the lead-decel trigger.
 COAST_PRED_DROP_MS = 1.0        # [guess] model predicts the lead to lose this much speed over the next 2 s (leadsV3 v[2 s] - v[0]).
                                 # Uses the model's own delta, not its absolute speed: in the 2021 Toyota replay logs the model's lead
@@ -203,9 +211,10 @@ DRIVER_PRESS_HOLDOFF_S = 1.5    # [drive 1] Jeff's own decel runs come at 4 to 5
                                 # above ICBM's 0.4 s re-entry; the resumed target uses the new cluster speed as the driver target.
 
 # --- logging (v0.3, v0.4) ------------------------------------------------------------------
-LOGIC_VERSION = 40              # logged as logicVersion: 30 = v0.3.0 (the build before its review, never driven), 31 = v0.3 with
+LOGIC_VERSION = 47              # logged as logicVersion: 30 = v0.3.0 (the build before its review, never driven), 31 = v0.3 with
                                 # the review fixes, the first v0.3 on the truck. 38 and 39 = v0.4 in the making (38 the cap entry
-                                # wait, 39 with the 30 s hold limit; never driven). 40 = v0.4: both, plus the logging fixes. 0 is what a v0.1 or v0.2 log reads, so it is
+                                # wait, 39 with the 30 s hold limit; never driven). 40 = v0.4: both, plus the logging fixes. 47 = v0.5 in the making (the blinker input and the
+                                # cut-in trigger held back under it; never driven). 0 is what a v0.1 or v0.2 log reads, so it is
                                 # never a valid version. Bump it with every change to the logic or to a constant in this file:
                                 # tests/test_logging.py pins the pair (LOGIC_VERSION, constants CRC) and fails otherwise.
 LOG_LEAD_JUMP_M = 4.0           # [batch 3, batch 4] smallest range step that is logged as a lead switch, and the one-cycle step
