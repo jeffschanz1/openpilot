@@ -605,6 +605,26 @@ def test_the_release_waits_for_the_dash_to_have_stood_at_r_and_for_the_bridge_to
   assert len(b.core._down_open) == 1 and b.core.down_released == 1    # the first only: the second is 6 s old
 
 
+def test_the_quiet_time_runs_from_the_last_change_of_the_dash_not_only_from_the_last_own_frame():
+  """A tap up that the unit answers 1.8 s late: the dash is back at R 1.8 s after the bridge's last frame. The old
+  tap is released 5 s after the dash changed, not 5 s after the frame."""
+  b = engaged()
+  assert b.tap(-1, lands=False) and b.tap(-1) and b.kw["dash"] == 64
+  b.run(70.)
+  n = len(b.raised())
+  b.step(ask=+1)
+  b.run(1.8)
+  assert len(b.raised()) > n
+  t_frame = b.raised()[-1][0]
+  b.kw["dash"] = 65                                        # the landing, inside the 2 s in which it is still the tap's
+  t_change = b.t
+  b.run(t_frame + L.BR_DOWN_RELEASE_QUIET_S + 0.3 - b.t)   # 5.3 s after the last frame, 3.6 s after the change
+  assert b.core.latch == B.BL_NONE and not b.core.stopped and b.core._up_open == []
+  assert len(b.core._down_open) == 1 and b.core.down_released == 0
+  b.run(t_change + L.BR_DOWN_RELEASE_QUIET_S + 0.3 - b.t)
+  assert b.core._down_open == [] and b.core.down_released == 1
+
+
 @pytest.mark.parametrize("what", ["stopped", "latched", "button", "disarmed", "acc off"])
 def test_nothing_is_released_while_the_bridge_is_out_or_the_driver_is_at_the_buttons(what):
   b = engaged()
