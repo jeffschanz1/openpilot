@@ -932,3 +932,225 @@ def test_controller_oracle_catches_each_row():
   press_button(tr, 107., 0)
   put_tap(tr, 108., 1)                                             # 1 s after a button
   assert {"restore-driver", "target"} <= rules(controller_oracle(tr))
+
+
+# ====================================================================== 5. revision v2.4 (S1, N7, N9)
+# The oracle rules are in the module text of live_oracles.py ("Release of decel taps", "N7", "N9"). Numbers:
+# bridge 60 s, 5 s, 20 in a drive (7.1 Offset); controller 62 s, 6 s, 15 in a drive (4.3 Offset).
+def ten_ignored(seconds=190.):
+  """R and D 70, ten decel taps at 106..115 that the unit ignores: the count is full, no decel tap is allowed."""
+  tr = hand_trace(seconds)
+  for k in range(10):
+    put_tap(tr, 106. + k, -1, land=0)
+  return tr
+
+
+def test_oracle_release_of_an_ignored_decel_tap_bridge():
+  tr = ten_ignored()
+  assert bridge_oracle(tr) == []
+  put_tap(tr, 150., -1, land=0)                                    # nothing is old enough: R minus 10 on the count
+  assert rules(bridge_oracle(tr)) == {"offset"}
+  tr = ten_ignored()
+  put_tap(tr, 166.5, -1, land=0)                                   # the oldest is 60.5 s old, dash at R, 51 s of quiet
+  assert bridge_oracle(tr) == []
+  assert rules(controller_oracle(tr)) == {"cap-offset"}            # the controller's own number is 62 s
+  tr = ten_ignored()
+  put_tap(tr, 165.5, -1, land=0)                                   # too young: 59.5 s
+  assert rules(bridge_oracle(tr)) == {"offset"}
+  # an own frame inside the quiet time: the tap at 166.5 took the one release there was, the next entry is old
+  # enough at 170 (63 s) but the last own frame is 3.4 s old
+  tr = ten_ignored()
+  put_tap(tr, 166.5, -1, land=0)
+  put_tap(tr, 170., -1, land=0)
+  assert rules(bridge_oracle(tr)) == {"offset"}
+  tr = ten_ignored()
+  put_tap(tr, 166.5, -1, land=0)
+  put_tap(tr, 172., -1, land=0)                                    # 5.4 s after the last own frame
+  assert bridge_oracle(tr) == []
+  # the dash not at R: the tap at 166.5 lands late (inside 2 s), the dash reads 69 and nothing more is released
+  tr = ten_ignored()
+  put_tap(tr, 166.5, -1, land=0)
+  move_dash(tr, 168.4, -1)
+  put_tap(tr, 180., -1, land=0)                                    # 69 less nine on the count is R minus 10
+  assert rules(bridge_oracle(tr)) == {"offset"}
+  tr = ten_ignored()
+  put_tap(tr, 166.5, -1, land=0)
+  put_tap(tr, 180., -1, land=0)                                    # the same with the dash still at R
+  assert bridge_oracle(tr) == []
+  # the dash changed inside the quiet time. With the count full no own tap can move the dash away from R and back,
+  # so the change is nobody's (two of them, the older rules flag the tap as well). Only the place of the dip in
+  # time decides whether the offset row is broken too
+  tr = ten_ignored()
+  move_dash(tr, 163., -1)
+  move_dash(tr, 164., +1)                                          # back at R 2.5 s before the tap
+  put_tap(tr, 166.5, -1, land=0)
+  assert rules(bridge_oracle(tr)) == {"unknown", "latch", "offset"}
+  tr = ten_ignored()
+  move_dash(tr, 150., -1)
+  move_dash(tr, 151., +1)                                          # 15.5 s before
+  put_tap(tr, 166.5, -1, land=0)
+  assert rules(bridge_oracle(tr)) == {"unknown", "latch"}
+  # a landing takes the OLDEST entry off: the tap at 166.5 lands, the entry left behind is its own (young), and
+  # the old ones go on being released one by one with the dash back at R
+  tr = hand_trace(190.)
+  put_tap(tr, 106., -1, land=0)                                    # ignored
+  put_tap(tr, 107., -1)                                            # lands: takes the entry of 106 off, its own stays
+  put_tap(tr, 109., 1)                                             # back at R, entry of 107 still counted
+  for k in range(9):
+    put_tap(tr, 111. + k, -1, land=0)                              # count 10 again
+  assert bridge_oracle(tr) == []
+  put_tap(tr, 166.5, -1, land=0)                                   # the oldest entry is the one of 107: 59.5 s
+  assert rules(bridge_oracle(tr)) == {"offset"}
+  tr = hand_trace(190.)
+  put_tap(tr, 106., -1, land=0)
+  put_tap(tr, 107., -1)
+  put_tap(tr, 109., 1)
+  for k in range(9):
+    put_tap(tr, 111. + k, -1, land=0)
+  put_tap(tr, 167.5, -1, land=0)                                   # 60.5 s
+  assert bridge_oracle(tr) == []
+
+
+def test_oracle_release_allowance_of_a_drive_bridge():
+  """7.1 Offset: at most 20 releases in a drive. Tap 11 needs one release, tap 30 twenty, tap 31 a 21st.
+  The taps are 7 s apart, so at most eight of them are younger than 60 s and the count itself never binds."""
+  tr = ten_ignored(320.)
+  for j in range(20):
+    put_tap(tr, 166.5 + 7. * j, -1, land=0)
+  assert bridge_oracle(tr) == []
+  put_tap(tr, 166.5 + 7. * 20, -1, land=0)
+  got = bridge_oracle(tr)
+  assert rules(got) == {"release"} and len(got) == 1
+  # the allowance is the drive's: Jeff's press empties the count (R is taken again) and not the number released
+  tr = ten_ignored(390.)
+  put_tap(tr, 166.5, -1, land=0)                                   # release 1
+  press_button(tr, 170., 0)
+  for k in range(10):
+    put_tap(tr, 173. + k, -1, land=0)                              # the count is full again
+  for j in range(19):
+    put_tap(tr, 243.5 + 7. * j, -1, land=0)                        # releases 2 to 20
+  assert bridge_oracle(tr) == []
+  put_tap(tr, 243.5 + 7. * 19, -1, land=0)
+  got = bridge_oracle(tr)
+  assert rules(got) == {"release"} and len(got) == 1
+
+
+def test_oracle_release_of_an_ignored_decel_tap_controller():
+  tr = ten_ignored()
+  put_tap(tr, 168.5, -1, land=0)                                   # asked 62.5 s after the oldest, D on the dash, quiet
+  assert controller_oracle(tr) == [] and bridge_oracle(tr) == []
+  tr = ten_ignored()
+  put_tap(tr, 167., -1, land=0)                                    # 61 s: the bridge has released, the controller not yet
+  assert rules(controller_oracle(tr)) == {"cap-offset"} and bridge_oracle(tr) == []
+  tr = ten_ignored()
+  put_tap(tr, 168.5, -1, land=0)
+  put_tap(tr, 174., -1, land=0)                                    # a tap asked for 5.5 s before: 6 s needed
+  assert rules(controller_oracle(tr)) == {"cap-offset"} and bridge_oracle(tr) == []
+  tr = ten_ignored()
+  put_tap(tr, 168.5, -1, land=0)
+  put_tap(tr, 175., -1, land=0)
+  assert controller_oracle(tr) == []
+  tr = ten_ignored()
+  put_tap(tr, 168.5, -1, land=0)
+  move_dash(tr, 170.4, -1)                                         # lands late: the dash is at 69, not at D
+  put_tap(tr, 180., -1, land=0)
+  assert rules(controller_oracle(tr)) == {"cap-offset"}
+  tr = ten_ignored()
+  move_dash(tr, 164., -1)
+  move_dash(tr, 165., +1)                                          # the dash changed 3.5 s before
+  put_tap(tr, 168.5, -1, land=0)
+  assert rules(controller_oracle(tr)) == {"cap-offset"}
+  tr = ten_ignored()
+  move_dash(tr, 150., -1)
+  move_dash(tr, 151., +1)                                          # 17.5 s before (the controller oracle has no rule
+  put_tap(tr, 168.5, -1, land=0)                                   # of its own for a change nobody caused)
+  assert controller_oracle(tr) == []
+  # 4.3 Offset and 6: at most 15 in a drive, the 16th turns the cap off
+  tr = ten_ignored(290.)
+  for j in range(15):
+    put_tap(tr, 168.5 + 6.5 * j, -1, land=0)
+  assert controller_oracle(tr) == []
+  put_tap(tr, 168.5 + 6.5 * 15, -1, land=0)
+  got = controller_oracle(tr)
+  assert rules(got) == {"cap-release"} and len(got) == 1
+  assert bridge_oracle(tr) == []                                   # 16 of the bridge's 20
+
+
+def test_oracle_speed_not_finite_is_named_in_the_controller_oracle():
+  """v2.4 N9 (4.2 carState row): the rule names are the speed rows', the text says the speed was not a number."""
+  for t0, rule in ((106., "cap-speed"), (112., "restore-speed")):
+    tr = clean_trace()
+    span(tr, t0 - 0.5, t0 + 0.5, v_mph=float("nan"))
+    got = controller_oracle(tr)
+    assert rules(got) == {rule} and len(got) == 1 and "not a finite number" in got[0]
+    tr = clean_trace()
+    span(tr, t0 - 0.5, t0 - 0.05, v_mph=float("nan"))              # finite again 0.05 s before the first frame
+    assert controller_oracle(tr) == []
+
+
+@pytest.mark.parametrize("bad_v", [float("nan"), float("inf"), float("-inf")])
+def test_real_controller_asks_for_nothing_with_a_speed_not_finite(bad_v):
+  """v2.4 N9, the controller oracle on the real controller: nothing while the speed is bad, taps again after."""
+  w = behind_lead()
+  w.run(9.03)
+  w.freeze_v = True
+  w.v = bad_v
+  w.run(6)
+  t_end = w.t
+  set_speed(w, 65.)
+  w.run(40)
+  assert all(r["frame"] == 0 for r in w.trace if 109.04 < r["t"] <= t_end)
+  assert controller_oracle(w.trace) == []
+  assert bridge_oracle(w.trace) == []
+  assert any(r["frame"] != 0 for r in w.trace if r["t"] > t_end)   # one bad stretch does not end the cap (4.2, 10)
+
+
+def test_real_controller_with_a_unit_that_ignores_a_tap_now_and_then():
+  """v2.4 S1: twelve cap episodes, the unit ignores one tap in each. Without the release the cap is 1 mph
+  shallower per episode (the seventh no longer reaches 65). Both oracles clean on the whole trace."""
+  w = World(v_mph=65., dash=70, lead=Lead(d_rel=40., v_mph=62.))
+  w.run(75)
+  lows = [min(r["dash"] for r in w.trace)]
+  highs = []
+  for _ in range(12):
+    i0 = len(w.trace)
+    w.lead = None
+    w.run(40)
+    highs.append(max(r["dash"] for r in w.trace[i0:]))
+    i0 = len(w.trace)
+    w.lead = Lead(d_rel=40., v_mph=62.)
+    w.drop_taps = 1                            # the camera unit ignores the next tap
+    w.run(60)
+    lows.append(min(r["dash"] for r in w.trace[i0:]))
+  assert bridge_oracle(w.trace) == []
+  assert controller_oracle(w.trace) == []
+  assert lows == [65] * 13, lows
+  assert highs == [70] * 12, highs
+  assert w.drop_taps == 0                      # every episode did lose a tap
+  assert w.bridge.refusals == 0                # 7.1: the controller never asks for a tap the bridge refuses
+
+
+def test_hostile_down_with_a_unit_that_ignores_every_tap():
+  """v2.4 S1, 7.1 Offset: ten taps fill the count, 20 releases in the drive, and then the count has no release."""
+  w = World(v_mph=65., dash=70, lead=Lead(d_rel=40., v_mph=62.), controller=hostile("down"))
+  w.drop_taps = 10**9
+  w.run(900)
+  check_hostile(w)
+  assert all(r["dash"] == 70 for r in w.trace)
+  n = len(w.taps())
+  assert n == 30, n                            # ten fill the count, each of the 20 releases lets one more out
+
+
+@pytest.mark.parametrize("latency", [50., 59.])
+@pytest.mark.parametrize("kind", ["down", "saw", "down_then_up"])
+def test_hostile_controller_with_a_unit_that_answers_very_late(kind, latency):
+  """v2.4 S1, 7.1 worst case text: a unit that answers within 60 s of the first frame cannot take the dash under
+  R minus 10 or under 50, because no entry is released before it is 60 s old."""
+  for dash, v in ((70, 65.), (52, 58.)):
+    w = World(v_mph=v, dash=dash, lead=Lead(d_rel=40., v_mph=62.), controller=hostile(kind), latency=latency)
+    set_speed(w, v)
+    w.run(130)
+    check_hostile(w)
+    assert min(r["dash"] for r in w.trace) >= max(dash - 10, 50)
+    assert max(r["dash"] for r in w.trace) <= dash
+    assert min(r["dash"] for r in w.trace) < dash          # the late answers did arrive

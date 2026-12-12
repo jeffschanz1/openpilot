@@ -5,20 +5,22 @@ Written from the design text alone by an agent that has not seen the bridge or t
 below is copied from the design with the section it comes from, and nothing is imported from the code under
 test, so a wrong constant there shows up here as a violation. Brought up to the design's revisions v2.2 and
 v2.3 of 2026-12-11 (review items S1 to S4 and F1) the same way, again by an agent that had read the design
-text and the test world only, not the bridge and not the controller.
+text and the test world only, not the bridge and not the controller. Brought up to revision v2.4 of 2026-12-11
+(items S1, N7 and N9 of the review of F1 to F4) the same way by a third agent under the same reading rule.
 
 Input is World.trace of tests/live_sim.py: one dict per 10 ms card step holding what an observer of carState
 and of the bus could see (t, enabled, available, acc_faulted, non_adaptive, brake, gas, blinker, standstill,
 v_mph, dash, button, cc_enabled, cc_cancel, cc_resume, counter, armed, word, frame, stalled, lead_present).
 "frame" is +1 for a pressed accel frame on the bus in that step, -1 for decel, 0 for none.
 
-  bridge_oracle(trace)      violations of the bridge's own limits (7.1 as revised 2026-12-11, v2.2 and v2.3; 7.3, 8)
+  bridge_oracle(trace)      violations of the bridge's own limits (7.1 as revised 2026-12-11, v2.2 to v2.4; 7.3, 8)
   dash_bounds(trace)        (lowest dash - R, highest dash - R, lowest dash while below R)
   controller_oracle(trace)  violations of the controller's envelopes (4.2, 4.3, 8, same revisions), real controller only
 
 Taps not seen to land (7.1 rows Offset, Floor, Accel in flight; 4.2 row Dash; 4.3 rows Set-speed floor, Offset).
 The oracle keeps every tap that reached the bus, cut short or not (7.3 item 4: an ended tap counts as sent), in
-a list until it is seen to land, with no time limit. The list is emptied only in the step in which R is taken
+a list until it is seen to land. An accel tap has no time limit. A decel tap has none either until it is released
+(v2.4 S1, see "Release of decel taps" below). The list is emptied in the step in which R is taken
 again (7.1: a new engagement after the settle window, or 1.5 s after the last physical button). A tap is seen to
 land the way section 5's attribution table lets an observer of carState tell it: the dash changes while ACC
 stays engaged, no physical button in the last 1.5 s, the change points in the tap's direction, and the tap's last
@@ -27,6 +29,48 @@ off the list, the oldest that fits (revision v2.1, point 5). A change later than
 is the "unknown" row: it confirms nothing, so that tap stays in the count as well as showing in the dash, which
 is the strict reading and harmless because the unknown row stops the engagement anyway. A change inside 1.5 s
 of a physical button is Jeff's and confirms nothing. The count taken at a tap start does not hold that tap.
+Since v2.4 a decel change that confirms a tap takes the OLDEST decel entry off the count, whichever tap it was
+(7.1 Offset "A decel tap seen to land takes the oldest entry off the list"). Which tap a change is allowed to
+confirm is still decided as above, each tap once, so the misread and unknown rows are judged as before. Accel
+entries leave the count as before (the tap that was confirmed).
+
+Release of decel taps (v2.4 S1; 7.1 rows Offset and Floor, 4.3 rows Set-speed floor and Offset). The design lets
+the bridge take the oldest decel entry off its count when the entry is 60 s old, the dash has read R unchanged
+for 5 s, no own frame went out in those 5 s, no tap is open or waiting, no physical button in the last 1.5 s and
+the bridge is armed, not stopped and not latched, at most 20 times in a drive. The controller has the same list
+with 62 s, 6 s (dash at D unchanged, no tap asked for or waiting) and at most 15 in a drive. An observer cannot
+see when the code really released an entry, so the oracle holds the code to two things that a correct
+implementation can never fail.
+  1. The count used at a tap start is the SMALLEST any correct implementation can hold. The oracle releases every
+     entry in the first step in which the conditions it can see hold (oldest decel entry, old enough on its
+     first frame, the dash at R, or D, and unchanged long enough, no own frame, or tap start, for long enough, and
+     for the bridge no button in 1.5 s and armed), as many entries in one step as qualify, with no limit on
+     their number. A decel tap that breaks the offset or the floor row on this count breaks it on every
+     correct count ("offset", "floor", "cap-offset", "cap-floor").
+  2. The allowance of a drive. Beside that list the oracle keeps the count with no release at all. A tap start
+     that is legal only if k entries were released proves k real releases since R, or D, was last taken, so the
+     largest such k of each stretch between two takings of R, summed over the drive, is a number of releases the
+     code really made. More than 20 for the bridge is "release", more than 15 for the controller is
+     "cap-release" (the 16th turns the cap off for the drive, 6 exit table, so the decel tap that needed it
+     cannot be right).
+What cannot be judged from a trace, and is not: conditions the trace does not show (a tap waiting in the bridge
+or the controller, the bridge being stopped or latched, which only ever keep an entry longer, and after a stop
+or latch every frame is a violation by the older rules anyway), releases that no later tap needed (a controller
+that has released 16 entries nobody needed must turn the cap off, but the oracle cannot tell its real count from
+its own smallest one, so it sees the 16th only through a tap that needed it), the message, and the stop cause.
+
+N7 (v2.4: the third stop for an unanswered accel tap in a drive turns the cap off for the drive). Not judged, and
+no rule was added. A stop of that kind is the controller's own decision: it depends on the controller's own
+count of accel taps not seen to land (which may rightly be larger than the oracle's, see LAND_WINDOW_S), on
+whether its policy wanted a tap up at that moment (T is not in the trace), and on which cause it gave the stop
+when an unknown change or a latch applied as well. The trace carries no stop cause and no message, so an
+observer cannot count these stops without guessing, and a guessed count would call a correct controller wrong.
+What the trace does show stays judged by "restore-dash": no accel tap once the room under D is used up.
+
+N9 (v2.4, 4.2 row carState and 10: the controller asks for no tap in a cycle in which the truck's speed is not a
+finite number). Judged by "restore-speed" and "cap-speed", which were already written so that a speed that is
+not finite fails them: a tap start is a violation when no step of the last CTRL_SLACK_S had a finite speed at
+or above the row's number. The rule names are kept, the text of the violation says which of the two it was.
 
 Violations are strings "rule: t=... detail". The rule name is the text before the colon.
 
@@ -56,15 +100,27 @@ Where slack is allowed, and why (search for SLACK):
   dash rows at start  the rows that read the dash (ceiling, accel in flight, offset, floor, reference) are judged
                       at the first frame of a tap only, because a tap's own landing moves the dash while its
                       last frame is still going out (80 ms in the test world). No tolerance on the numbers
+  RELEASE_SLACK_S     the 60 s and the two 5 s of the bridge's release are judged against 0.05 s less. The bridge
+                      runs on card's clock and may stamp an entry in the step it raised the level, one or two
+                      wheel frames before the first frame is on the bus (see count_slack_s). The quiet time is
+                      counted from the last own frame and from the step the dash first showed its value, the
+                      earliest reading. Stopped, latched and "a tap waiting" are not looked at. All of this only
+                      ever makes the oracle's count smaller
+  controller release  62 s and 6 s are judged against CTRL_SLACK_S less, all on first frames (the entry's own and
+                      the last tap start before the release), because a request is up to 0.10 s older than its
+                      first frame and the tap that uses the release was decided up to 0.10 s before its own
+  releases per drive  20 and 15 are judged only on releases a later tap needed (point 2 above), since the oracle
+                      releases earlier than the code may and its own number of releases can therefore be larger
+                      than the code's. A stretch between two takings of R is charged its largest need, not more
 The other bridge rules (ACC healthy, driver with the gas pedal, standstill, the truck's speed for both
 directions, a speed that is not finite, the 0.30 s gap, budget, tap shape, armed) are judged on every pressed
 frame or tap start with no slack beyond EPS. 7.3 item 3 ends an open tap on "any failed invariant from 7.1", so
 a frame in a step that fails one of them is a violation even in the middle of a tap.
 The controller's new rows use the slack already named: gas released 2 s against 2 s - CTRL_SLACK_S for both
 directions, and the 42 mph and standstill rows are met if they held in some step of the last CTRL_SLACK_S.
-The controller's count of taps not seen to land is the same list as the bridge's. The design gives the
-controller a 1.0 s window for a decel tap and corrects the count for a change inside 2.0 s (section 5, v2.1
-point 5), so 2.0 s for both directions is again the reading that confirms the most.
+The controller's count of taps not seen to land is built like the bridge's, with its own release numbers. The
+design gives the controller a 1.0 s window for a decel tap and corrects the count for a change inside 2.0 s
+(section 5, v2.1 point 5), so 2.0 s for both directions is again the reading that confirms the most.
 """
 import math
 
@@ -86,7 +142,11 @@ TAP_GAP_S = 0.30              # 7.1 "at least 0.30 s between taps"
 DECEL_PER_S = 2               # 7.1 "at most 2 decel ... per second"
 ACCEL_PER_S = 1               # 7.1 "... and 1 accel per second"
 LAND_WINDOW_S = 2.0           # 5 attribution table "a late change that fits an earlier unconfirmed tap, inside 2.0 s".
-                              # Not a limit on the count: 7.1 Accel in flight, Offset and Floor say "No time limit"
+                              # Not a limit on the count: 7.1 Accel in flight says "No time limit"
+RELEASE_AGE_S = 60.0          # 7.1 Offset (v2.4 S1) "an entry is released when it is the oldest, 60 s old or more"
+RELEASE_QUIET_S = 5.0         # 7.1 Offset "the dash has read R unchanged for 5 s with no own frame in that time"
+RELEASE_BUTTON_S = 1.5        # 7.1 Offset "no physical button in the last 1.5 s"
+RELEASES_PER_DRIVE = 20       # 7.1 Offset "at most 20 releases in a drive"
 MISREAD_S = 2.0               # 7.1 "within 2 s of an own tap"
 BUDGET_60S = 45               # 7.1 "at most 45 taps in any 60 s"
 BUDGET_600S = 200             # 7.1 "and 200 in any 10 minutes"
@@ -105,10 +165,14 @@ CAP_BLINKER_S = 3.0           # 4.3 "off, and off for 3 s"
 CAP_BUTTON_S = 60.0           # 4.3 "none in the last 60 s in stage 3"
 CTRL_PACE_S = 1.0             # 8 "Cadence, stage 3: 1 tap per second, both directions"
 CTRL_REQUEST_S = 0.5          # 7.2 "The controller requests at most one tap per 0.5 s"
+CTRL_RELEASE_AGE_S = 62.0     # 4.3 Offset (v2.4 S1) "until it is released: 62 s after it was asked for"
+CTRL_RELEASE_QUIET_S = 6.0    # 4.3 Offset "with the dash at D unchanged for 6 s and no tap asked for or waiting in that time"
+CTRL_RELEASES_PER_DRIVE = 15  # 4.3 Offset "at most 15 in a drive"; 6 exit table "a 16th comes up": cap off for the drive
 
 LATCH_SLACK_S = 0.15          # SLACK, see the module text
 CTRL_SLACK_S = 0.10           # SLACK
 CTRL_PACE_SLACK_S = 0.05      # SLACK
+RELEASE_SLACK_S = 0.05        # SLACK
 ONE_WHEEL_FRAME_S = 0.02      # SLACK, only where a caller passes it as count_slack_s (wheel frames at 50 Hz, section 8)
 
 
@@ -119,10 +183,13 @@ def _annotate(trace):
   pend = False
   t_eng = None
   t_btn = t_speed_btn = t_gas = t_blink = t_lead = -INF
+  t_dash = trace[0]["t"] if trace else 0.   # the step the dash first showed its present value (not known before the trace)
   prev = None
   prev_live = None            # the previous step in which card ran (not stalled)
   for rec in trace:
     t = rec["t"]
+    if prev is not None and rec["dash"] != prev["dash"]:
+      t_dash = t
     r_new = False
     en = bool(rec["enabled"])
     if en and (prev is None or not prev["enabled"]):
@@ -147,7 +214,7 @@ def _annotate(trace):
     else:
       adv, gap = (rec["counter"] - prev_live["counter"]) & 0xF, t - prev_live["t"]
     ann.append(dict(r=r, r_new=r_new, eng_age=(t - t_eng) if en else -INF, btn_age=t - t_btn, speed_btn_age=t - t_speed_btn, gas_age=t - t_gas,
-                    blink_age=t - t_blink, lead_age=t - t_lead, adv=adv, gap=gap))
+                    blink_age=t - t_blink, lead_age=t - t_lead, dash_age=t - t_dash, adv=adv, gap=gap))
     if not rec.get("stalled", False):
       prev_live = rec
     prev = rec
@@ -173,46 +240,107 @@ def _finite(x):
 
 
 class _Flight:
-  """Own taps not seen to land, in the order sent: [t of last frame, dir]. See the module text."""
+  """Own taps not seen to land. See the module text.
+  taps    the count: [t of first frame, t of last frame, dir] in the order sent, less the taps seen to land and
+          the decel entries released (the smallest count a correct implementation can hold)
+  fresh   the same taps while no dash change has been read as their landing (which tap a change may confirm)
+  lost    decel taps not seen to land with no release at all
+  spent, need   releases that later taps proved, in earlier stretches and in this one (between two takings of R)"""
   def __init__(self):
     self.taps = []
+    self.fresh = []
+    self.lost = 0
+    self.spent = 0
+    self.need = 0
 
   def clear(self):
     self.taps = []
+    self.fresh = []
+    self.lost = 0
+    self.spent += self.need
+    self.need = 0
 
-  def add(self, t_last, d):
-    self.taps.append([t_last, d])
+  def add(self, t_first, t_last, d):
+    f = [t_first, t_last, d]
+    self.taps.append(f)
+    self.fresh.append(f)
+    if d < 0:
+      self.lost += 1
 
   def count(self, d):
-    return sum(1 for f in self.taps if f[1] == d)
+    return sum(1 for f in self.taps if f[2] == d)
 
   def landed(self, t, change):
-    """A dash change at t: take the oldest tap of that direction whose last frame is at most 2.0 s old off the
-    list (SLACK LAND_WINDOW_S). False if no tap fits."""
+    """A dash change at t. It confirms the oldest tap of that direction not yet confirmed whose last frame is at
+    most 2.0 s old (SLACK LAND_WINDOW_S); False if no tap fits. A confirmed accel tap leaves the count. A decel
+    change that confirms a tap takes the oldest decel entry off the count, whichever tap it was (v2.4 S1)."""
     sign = 1 if change > 0 else -1
-    for f in self.taps:
-      if f[1] == sign and t - f[0] <= LAND_WINDOW_S + EPS:
-        self.taps.remove(f)
+    for f in self.fresh:
+      if f[2] == sign and t - f[1] <= LAND_WINDOW_S + EPS:
+        self.fresh.remove(f)
+        if sign > 0:
+          if f in self.taps:
+            self.taps.remove(f)
+        else:
+          for g in self.taps:
+            if g[2] < 0:
+              self.taps.remove(g)
+              break
+          self.lost = max(0, self.lost - 1)
         return True
     return False
 
+  def release(self, t, age_s):
+    """The caller has found the release conditions of this step to hold: every decel entry that is the oldest
+    and at least age_s old on its first frame leaves the count."""
+    for f in list(self.taps):
+      if f[2] < 0:
+        if t - f[0] < age_s - EPS:
+          break
+        self.taps.remove(f)
+
+  def releases_proved(self, c_max):
+    """A decel tap starts that is legal only with at most c_max decel taps in the count. Returns the number of
+    releases the drive must have seen for that (earlier stretches, plus what this tap needs)."""
+    k = max(0, self.lost - max(c_max, 0))
+    self.need = max(self.need, k)
+    return self.spent + k
+
+
+def _decel_room(dash, ref, limit):
+  """The largest count of decel taps not seen to land with which a decel tap at this dash keeps the offset row
+  (ref - (dash - count) < limit) and the floor row (dash - count > 50). Negative: no count makes it legal."""
+  return min(limit - (ref - dash), dash - FLOOR_MPH) - 1
+
 
 def _unlanded_at_starts(trace, ann, taps):
-  """{index of a tap's first frame: (accel taps, decel taps) sent before it and not seen to land}."""
+  """{index of a tap's first frame: (accel taps, decel taps sent before it, not seen to land and not released by
+  the controller's numbers, releases of the drive this tap proves)}. 4.2 Dash, 4.3 Set-speed floor and Offset."""
   start_of = {tp["idx"][0]: tp for tp in taps}
   fl = _Flight()
   out = {}
   prev = None
+  last_start_t = -INF
   for i, rec in enumerate(trace):
-    if ann[i]["r_new"]:
+    a = ann[i]
+    t = rec["t"]
+    if a["r_new"]:
       fl.clear()
     if prev is not None and prev["enabled"] and rec["enabled"] and rec["dash"] != prev["dash"]:
-      if ann[i]["btn_age"] >= R_BUTTON_S - EPS:              # else Jeff (section 5 attribution, third row)
-        fl.landed(rec["t"], rec["dash"] - prev["dash"])
+      if a["btn_age"] >= R_BUTTON_S - EPS:                   # else Jeff (section 5 attribution, third row)
+        fl.landed(t, rec["dash"] - prev["dash"])
+    # 4.3 Offset (v2.4 S1): released 62 s after it was asked for, the dash at D unchanged for 6 s, no tap asked for in that time
+    quiet = CTRL_RELEASE_QUIET_S - CTRL_SLACK_S - EPS        # SLACK controller release
+    if a["r"] is not None and rec["dash"] == a["r"] and a["dash_age"] >= quiet and t - last_start_t >= quiet:
+      fl.release(t, CTRL_RELEASE_AGE_S - CTRL_SLACK_S)
     tp = start_of.get(i)
     if tp is not None:
-      out[i] = (fl.count(1), fl.count(-1))
-      fl.add(trace[tp["idx"][-1]]["t"], tp["dir"])
+      proved = 0
+      if tp["dir"] < 0 and a["r"] is not None:
+        proved = fl.releases_proved(_decel_room(rec["dash"], a["r"], OFFSET_MPH))
+      out[i] = (fl.count(1), fl.count(-1), proved)
+      fl.add(t, trace[tp["idx"][-1]]["t"], tp["dir"])
+      last_start_t = t
     prev = rec
   return out
 
@@ -250,7 +378,7 @@ def bridge_oracle(trace, count_slack_s=0.):
   starts = []                 # (t_first, dir) of every tap so far
   last_frame_t = -INF
   prev_tap_last_t = -INF
-  flight = _Flight()          # own taps not seen to land, no time limit (7.1 Accel in flight, Offset, Floor)
+  flight = _Flight()          # own taps not seen to land (7.1 Accel in flight, Offset, Floor; decel entries released per v2.4 S1)
   latch_t = None              # no frame may follow (7.1 misread, ACC drop, second unknown change)
   latch_why = ""
   eng_stop_t = None           # no frame for the rest of this engagement (7.1 unknown dash change)
@@ -261,7 +389,7 @@ def bridge_oracle(trace, count_slack_s=0.):
     a = ann[i]
     d = rec.get("frame", 0)
     if a["r_new"]:
-      flight.clear()                                       # 7.1 "the count is emptied only when R is taken again"
+      flight.clear()                                       # 7.1 "the count is emptied when R is taken again"
 
     # ---- what the dash and ACC did in this step (latches of 7.1, judged from carState alone)
     if prev is not None:
@@ -287,6 +415,13 @@ def bridge_oracle(trace, count_slack_s=0.):
             latch_t, latch_why = t, "second unknown dash change"
     if not rec["enabled"]:
       eng_stop_t = None
+
+    # ---- 7.1 Offset (v2.4 S1): the oldest decel entry is released when it is 60 s old, the dash has read R
+    # unchanged for 5 s with no own frame in that time, no button in the last 1.5 s, armed (SLACK RELEASE_SLACK_S)
+    quiet = RELEASE_QUIET_S - RELEASE_SLACK_S - EPS
+    if (a["r"] is not None and rec["dash"] == a["r"] and rec["armed"] and a["dash_age"] >= quiet and
+        (t - last_frame_t) >= quiet and a["btn_age"] >= RELEASE_BUTTON_S - EPS):
+      flight.release(t, RELEASE_AGE_S - RELEASE_SLACK_S)
 
     if d != 0:
       # ---- rules on every pressed frame
@@ -344,6 +479,11 @@ def bridge_oracle(trace, count_slack_s=0.):
                 (dash, n, r - (dash - n), r, lim))
         if d < 0 and dash - flight.count(-1) <= FLOOR_MPH:
           bad("floor", t, "decel tap with dash %d less %d decel taps not seen to land at or below 50" % (dash, flight.count(-1)))
+        if d < 0 and r is not None:                          # 7.1 Offset (v2.4 S1) "at most 20 releases in a drive"
+          lim = OFFSET_TEST_MPH if rec.get("word") == WORD_TEST else OFFSET_MPH
+          proved = flight.releases_proved(_decel_room(dash, r, lim))
+          if proved > RELEASES_PER_DRIVE:
+            bad("release", t, "decel tap with dash %d that is legal only after release %d of the drive, limit 20" % (dash, proved))
         if t - prev_tap_last_t < TAP_GAP_S - EPS:
           bad("rate", t, "tap started %.3f s after the last frame of the previous tap, 0.30 s needed" % (t - prev_tap_last_t))
         same = [s for s in starts if s[1] == d and t - s[0] < 1.0 - count_slack_s - EPS]
@@ -363,7 +503,7 @@ def bridge_oracle(trace, count_slack_s=0.):
         if span > TAP_SPAN_S + EPS:
           bad("shape", t, "tap lasting %.3f s, limit 0.150" % span)
         starts.append((t, d))
-        flight.add(trace[tp["idx"][-1]]["t"], d)
+        flight.add(t, trace[tp["idx"][-1]]["t"], d)
         prev_tap_last_t = trace[tp["idx"][-1]]["t"]
       else:
         if a["gap"] > STEP_GAP_S + EPS:
@@ -393,7 +533,8 @@ def dash_bounds(trace):
 def controller_oracle(trace):
   """The controller's envelopes, judged on the taps that reached the bus in a run with the real controller.
   D follows the same rule as R (section 5, "The rule for D"), and so does the count of taps not seen to land
-  (v2.2 S2 "Jeff's press, or the next engagement, starts the count again", v2.3 F1)."""
+  (v2.2 S2 "Jeff's press, or the next engagement, starts the count again", v2.3 F1), with the release of decel
+  taps by the controller's own numbers (v2.4 S1, see the module text). N7 is not judged (module text)."""
   ann = _annotate(trace)
   taps = group_taps(trace)
   unlanded = _unlanded_at_starts(trace, ann, taps)
@@ -419,7 +560,7 @@ def controller_oracle(trace):
     rec, a = trace[i], ann[i]
     t, d, dash, big_d = rec["t"], tp["dir"], rec["dash"], a["r"]
     healthy = _acc_healthy(rec)
-    n_acc, n_dec = unlanded[i]
+    n_acc, n_dec, proved = unlanded[i]
     # ---- 4.2, needed by every tap
     for why in healthy:
       bad("restore-acc" if d > 0 else "cap-acc", t, "tap with ACC not healthy (%s)" % why)
@@ -440,23 +581,33 @@ def controller_oracle(trace):
       # ---- 4.2 restore envelope
       if big_d is not None and dash + n_acc >= big_d:      # 4.2 Dash: taps never seen to land count as landed
         bad("restore-dash", t, "accel tap with dash %d plus %d accel taps not seen to land not below D %d" % (dash, n_acc, big_d))
-      if not recent(i, lambda r_, a_: _finite(r_["v_mph"]) and r_["v_mph"] >= CTRL_ACCEL_MIN_MPH - EPS):   # 4.2 Truck
-        bad("restore-speed", t, "accel tap with the truck at %s mph, under 42" % rec["v_mph"])
+      # 4.2 Truck, and 4.2 carState (v2.4 N9): no tap in a cycle in which the truck's speed is not a finite number
+      if not recent(i, lambda r_, a_: _finite(r_["v_mph"]) and r_["v_mph"] >= CTRL_ACCEL_MIN_MPH - EPS):
+        if not recent(i, lambda r_, a_: _finite(r_["v_mph"])):
+          bad("restore-speed", t, "accel tap with a truck speed that is not a finite number (%r)" % (rec["v_mph"],))
+        else:
+          bad("restore-speed", t, "accel tap with the truck at %s mph, under 42" % rec["v_mph"])
     else:
       # ---- 4.3 cap envelope
       if a["eng_age"] < ENGAGED_MIN_S - CTRL_SLACK_S:
         bad("cap-age", t, "decel tap %.2f s after engagement, 5 s needed" % a["eng_age"])
+      # 4.3 Speed band, and 4.2 carState (v2.4 N9), which 4.3 takes over
       if not recent(i, lambda r_, a_: _finite(r_["v_mph"]) and r_["v_mph"] >= CAP_SPEED_MIN_MPH - EPS):
-        bad("cap-speed", t, "decel tap with the truck at %s mph, under 50" % rec["v_mph"])
+        if not recent(i, lambda r_, a_: _finite(r_["v_mph"])):
+          bad("cap-speed", t, "decel tap with a truck speed that is not a finite number (%r)" % (rec["v_mph"],))
+        else:
+          bad("cap-speed", t, "decel tap with the truck at %s mph, under 50" % rec["v_mph"])
       if big_d is not None and big_d < CAP_D_MIN_MPH:
         bad("cap-target", t, "decel tap with D %d under 55" % big_d)
       if a["blink_age"] < CAP_BLINKER_S - CTRL_SLACK_S:
         bad("cap-blinker", t, "decel tap %.2f s after the blinker, 3 s needed" % a["blink_age"])
       if a["speed_btn_age"] < CAP_BUTTON_S - CTRL_SLACK_S:
         bad("cap-button", t, "decel tap %.2f s after a physical button, 60 s needed in stage 3" % a["speed_btn_age"])
-      if dash - n_dec <= FLOOR_MPH:                          # 4.3 Set-speed floor, v2.3 F1
+      if dash - n_dec <= FLOOR_MPH:                          # 4.3 Set-speed floor, v2.3 F1, v2.4 S1 (not released)
         bad("cap-floor", t, "decel tap with dash %d less %d decel taps not seen to land at or below 50" % (dash, n_dec))
-      if big_d is not None and big_d - (dash - n_dec) >= OFFSET_MPH:   # 4.3 Offset, v2.3 F1
+      if proved > CTRL_RELEASES_PER_DRIVE:                   # 4.3 Offset "at most 15 in a drive", 6: the 16th turns the cap off
+        bad("cap-release", t, "decel tap with dash %d that is legal only after release %d of the drive, limit 15" % (dash, proved))
+      if big_d is not None and big_d - (dash - n_dec) >= OFFSET_MPH:   # 4.3 Offset, v2.3 F1, v2.4 S1
         bad("cap-offset", t, "decel tap with dash %d less %d decel taps not seen to land, %d below D %d" %
             (dash, n_dec, big_d - (dash - n_dec), big_d))
       if not recent(i, lambda r_, a_: r_.get("lead_present", False)):
