@@ -684,6 +684,73 @@ def test_a_unit_that_answers_later_than_the_release_age_is_bounded_and_stops_the
     assert lo == 54 and w.bridge.down_released == 1        # one tap released at 60 s, the first landing at 61 s stops it
 
 
+def timed(events, flood_from=None, flood_dir=-1, cycles=4000):
+  """A Script from (seconds after the script starts, direction) pairs: the sequence number rises by one in that
+  planner cycle. From flood_from on it rises every 0.55 s in flood_dir."""
+  at = {int(round(t / 0.05)): d for t, d in events}
+  seqs, seq, direction = [], 0, 0
+  for i in range(cycles):
+    if i in at:
+      seq, direction = seq + 1, at[i]
+    elif flood_from is not None and i >= int(round(flood_from / 0.05)) and (i - int(round(flood_from / 0.05))) % 11 == 0:
+      seq, direction = seq + 1, flood_dir
+    seqs.append((seq, direction))
+  return Script(seqs)
+
+
+def test_two_slow_taps_half_a_minute_apart_do_not_get_a_tap_released_that_can_still_land():
+  """Why a landing takes the OLDEST entry off the list (live_constants, at BR_DOWN_RELEASE_AGE_S). A unit that
+  answers decel taps after 45 s. Tap A at 0 s lands at 45 s, half a second after tap B was sent, and the bridge can
+  only read that landing as B's. A tap up brings the dash back to R. At 60 s A's own entry would be old enough,
+  but the tap really still out is B, 16 s old. Taking the newest entry off at the landing left A's entry, released
+  it at 60 s, and a controller that then floods got ten more taps through on top of B: R minus 11."""
+  w = ready(timed([(1.0, -1), (45.5, -1), (51.0, +1)], flood_from=60.0), latency=45.0)
+  w.run(46.4)                                              # A has landed (46.0 s after the script started), B is out
+  assert w.dash == 64 and len(w.bridge._down_open) == 1
+  assert w.bridge._down_open[0] > w.t - 2.0                # ... and the entry left is B's time, not A's
+  w.latency = 0.08
+  w.run(6.0)                                               # the tap up lands at once: the dash is back at R
+  assert w.dash == 65 and len(w.bridge._down_open) == 1
+  w.latency = 45.0
+  w.run(160.)
+  assert not w._landing and w.bridge.R == 65
+  assert min(r["dash"] for r in w.trace) >= 65 - L.BR_OFFSET_MAX_MPH, min(r["dash"] for r in w.trace)
+  assert w.bridge.down_released == 0 and w.bridge.stopped    # B's landing at 90 s was nobody's: the engagement stopped
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_a_unit_that_ignores_taps_at_random_and_a_controller_that_floods_after_every_release(seed):
+  """The release of S1 under a controller that is wrong on purpose: it taps down until the bridge refuses, taps up
+  until the bridge refuses, waits long enough for every old tap to be released, and starts again. The unit ignores
+  each decel tap with probability 0.3 and answers every other tap after 0.05 to 0.9 s. Own taps never take the dash under R
+  minus 10 or above R, at any step, and the release does happen."""
+  import random
+  rnd = random.Random(seed)
+  seqs, seq = [(0, 0)] * 3, 0
+  for _ in range(4):
+    for direction, n in ((-1, 14), (+1, 14)):
+      for _k in range(n):
+        seq += 1
+        seqs += [(seq, direction)] * 24                    # one request every 1.2 s
+    seqs += [(seq, +1)] * int(75. / 0.05)                  # quiet for 75 s
+  w = ready(Script(seqs))
+  frame = w._module_frame
+
+  def module(t, dr):
+    before = len(w._landing)
+    w.latency = rnd.uniform(0.05, 0.9)                     # under the 1.2 s between requests: two landings never fall
+                                                           # into one settle window, which the bridge reads as a misread
+    frame(t, dr)
+    if dr < 0 and len(w._landing) > before and rnd.random() < 0.3:
+      w._landing.pop()                                     # this decel tap is ignored
+  w._module_frame = module
+  for _ in range(int(len(seqs) * 0.05 / DT_CARD)):
+    w.step()
+    assert 65 - L.BR_OFFSET_MAX_MPH <= w.dash <= 65, (w.t, w.dash)
+  assert w.bridge.R == 65 and w.bridge.latch == B.BL_NONE and not w.bridge.stopped and len(w.taps()) > 40
+  assert w.bridge.down_released >= 4, w.bridge.down_released
+
+
 # ---- review S3: standstill and low speed
 @pytest.mark.parametrize("direction", [-1, +1])
 def test_no_tap_in_either_direction_at_a_standstill(direction):
